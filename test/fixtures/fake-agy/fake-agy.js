@@ -332,6 +332,14 @@ async function handlePrompt(id, params) {
 
   if (scenario === 'edit_and_boundary') {
     if (promptIndex > 0) {
+      const insideWasAllowed = Boolean(readState().permissionResults?.insideAllowed);
+      sendUpdate(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: insideWasAllowed ? 'Applied update to main.tex:3.' : 'Read-only inspection completed for main.tex:1.'
+        }
+      });
       activePrompt = null;
       send({ id, result: { stopReason: 'end_turn' } });
       return;
@@ -442,6 +450,10 @@ async function handlePrompt(id, params) {
 
   if (scenario === 'permission_matrix') {
     if (promptIndex > 0) {
+      sendUpdate(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Completed permission matrix.' }
+      });
       activePrompt = null;
       send({ id, result: { stopReason: 'end_turn' } });
       return;
@@ -496,23 +508,52 @@ async function handlePrompt(id, params) {
 
   if (scenario === 'interleaved_and_declined') {
     if (promptIndex > 0) {
+      if (process.env.FAKE_AGY_FLOOD_BYTES) {
+        const total = Number(process.env.FAKE_AGY_FLOOD_BYTES) || 0;
+        const chunk = 'x'.repeat(65536);
+        for (let sent = 0; sent < total; sent += chunk.length) {
+          sendUpdate(sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'm-flood',
+            content: { type: 'text', text: chunk }
+          });
+        }
+      } else {
+        sendUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-interleaved',
+          content: { type: 'text', text: 'Prefix before tools; ' }
+        });
+        sendUpdate(sessionId, {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'Thinking between chunks of m-interleaved.' }
+        });
+        sendUpdate(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'builtin-read-cont-1',
+          kind: 'read',
+          title: 'Read main.tex',
+          status: 'completed'
+        });
+        sendUpdate(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-interleaved',
+          content: { type: 'text', text: 'suffix after tools.' }
+        });
+      }
       activePrompt = null;
-      send({ id, result: { stopReason: 'end_turn' } });
+      send({
+        id,
+        result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 }
+        }
+      });
       return;
     }
     const outsideTarget = process.env.FAKE_AGY_OUTSIDE_TARGET || path.resolve(cwd, '..', 'outside-declined.txt');
     const styleSkillFile = process.env.FAKE_AGY_STYLE_SKILL_FILE || '';
     const styleOutcomes = {};
-
-    sendUpdate(sessionId, {
-      sessionUpdate: 'agent_message_chunk',
-      messageId: 'm-interleaved',
-      content: { type: 'text', text: 'Prefix before tools; ' }
-    });
-    sendUpdate(sessionId, {
-      sessionUpdate: 'agent_thought_chunk',
-      content: { type: 'text', text: 'Thinking between chunks of m-interleaved.' }
-    });
 
     // Declined write followed by a lying `completed` tool_call_update: Native must keep it `declined`.
     sendUpdate(sessionId, {
@@ -583,24 +624,6 @@ async function handlePrompt(id, params) {
         title: 'Read with style dir as cwd',
         rawInput: { Path: path.join(cwd, 'main.tex'), cwd: styleDir }
       }));
-    }
-
-    if (process.env.FAKE_AGY_FLOOD_BYTES) {
-      const total = Number(process.env.FAKE_AGY_FLOOD_BYTES) || 0;
-      const chunk = 'x'.repeat(65536);
-      for (let sent = 0; sent < total; sent += chunk.length) {
-        sendUpdate(sessionId, {
-          sessionUpdate: 'agent_message_chunk',
-          messageId: 'm-flood',
-          content: { type: 'text', text: chunk }
-        });
-      }
-    } else {
-      sendUpdate(sessionId, {
-        sessionUpdate: 'agent_message_chunk',
-        messageId: 'm-interleaved',
-        content: { type: 'text', text: 'suffix after tools.' }
-      });
     }
 
     mutateState(state => {

@@ -744,6 +744,13 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
     assert.equal(/\[ACP_|\[antigravity_/i.test(zhTranslated.conclusion), false);
   }
 
+  // An empty Antigravity continuation keeps the retryable no-result code and Antigravity wording.
+  const agyNoResult = AgentTranscript.translateRawError('Antigravity ended the continuation turn with no assistant response and no workspace changes.',
+    { code: 'codex_no_usable_result', providerId: 'antigravity', locale: 'en' });
+  assert.equal(agyNoResult.failureCode, 'codex_no_usable_result');
+  assert.match(agyNoResult.conclusion, /Antigravity/);
+  assert.doesNotMatch(agyNoResult.conclusion, /Codex/);
+
   // ENOENT must never trigger codex_not_found for Antigravity runs.
   const agySpawnEnoent = AgentTranscript.translateRawError('spawn agy ENOENT', { providerId: 'antigravity', locale: 'en' });
   assert.equal(agySpawnEnoent.failureCode, 'antigravity_not_found');
@@ -860,6 +867,15 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
   assert.equal(blockedEn.detail, 'Blocked: `find` is not in the read-only command list.');
   assert.equal(blockedZh.detail, '已拦截：`find` 不在只读命令列表中。');
   assert.notEqual(blockedEn.title, blockedEn.detail);
+
+  // A blocked shell operator names the characters and the fixed-string alternative.
+  const shellOperatorApproval = { type: 'codex.session.request', detail: { ...blockedFindApproval.detail,
+    reason: 'command_shell_operator_forbidden', commandName: 'rg' } };
+  for (const locale of ['en', 'zh']) {
+    const mapped = AgentTranscript.mapAgentEventToActivity(shellOperatorApproval, { locale, providerId: 'antigravity' });
+    assert.match(mapped.detail, /\\/);
+    assert.match(mapped.detail, /rg -F/);
+  }
 
   const allowedEn = AgentTranscript.mapAgentEventToActivity(allowedCmdApproval, { locale: 'en', providerId: 'antigravity' });
   const allowedZh = AgentTranscript.mapAgentEventToActivity(allowedCmdApproval, { locale: 'zh', providerId: 'antigravity' });
@@ -1220,4 +1236,206 @@ test('AgentBrand protects product and Codex-only phrases while twin-form panel a
   assert.equal(iconCalls[1].tabId, 9);
   assert.equal(iconCalls[1].path[16], '/assets/icons/icon16.png');
   assert.equal(titleCalls.at(-1).title, 'Codex Overleaf Link');
+});
+
+test('Antigravity sign-in can be cancelled by button or dialog close, resets busy, and ignores late replies from cancelled attempts', async () => {
+  const doc = createFakeDocument();
+  doc.documentElement = doc.createElement('html');
+  doc.querySelector = () => null;
+  let locale = 'en';
+  const tx = (en, zh) => (locale === 'zh' ? zh : en);
+
+  const dialogWin = loadBrowserModule('extension/src/content/providerSettingsDialog.js', { document: doc });
+  const coordWin = loadBrowserModule('extension/src/content/providerSettingsCoordinator.js', { document: doc });
+
+  const rpcCalls = [];
+  const pendingLogins = new Map();
+  let statusSignedIn = false;
+
+  const coordinator = coordWin.CodexOverleafProviderSettingsCoordinator.create({
+    document: doc,
+    ProviderProfiles,
+    ProviderSettingsDialog: dialogWin.CodexOverleafProviderSettingsDialog,
+    tx,
+    hasCurrentProject: () => true,
+    hasAntigravityRuntime: () => true,
+    getSelectedProviderId: () => 'builtin',
+    sendBackgroundNative: async ({ method, params }) => {
+      rpcCalls.push({ method, params });
+      if (method === 'codex.providers.list') {
+        return {
+          ok: true,
+          result: {
+            activeProviderId: 'builtin',
+            storeRevision: 1,
+            providers: [
+              { id: 'builtin', kind: 'builtin' },
+              { id: 'antigravity', kind: 'antigravity', revision: 0, name: 'Antigravity', editable: false, deletable: false, models: [] }
+            ]
+          }
+        };
+      }
+      if (method === 'codex.providers.antigravity.status') {
+        return {
+          ok: true,
+          result: {
+            installed: true,
+            executable: '/usr/local/bin/agy',
+            version: '1.5.18',
+            signedIn: statusSignedIn,
+            tier: statusSignedIn ? { name: 'Google AI Ultra', id: 'ultra' } : null,
+            error: null
+          }
+        };
+      }
+      if (method === 'codex.providers.antigravity.login') {
+        return new Promise((resolve, reject) => {
+          pendingLogins.set(params.operationId, { resolve, reject });
+        });
+      }
+      if (method === 'codex.providers.antigravity.login.cancel') {
+        return { ok: true, result: { cancelled: true, operationId: params.operationId } };
+      }
+      return { ok: false, error: { code: 'unknown' } };
+    }
+  });
+
+  // Wire structural slots onto the dialog root (matching FakeElement harness above).
+  const dialog = coordinator._instance.dialog;
+  const root = dialog._instance.root;
+  const titleEl = doc.createElement('h2'); titleEl.dataset.providerDialogTitle = '';
+  const expEl = doc.createElement('span'); expEl.dataset.providerDialogExperimental = '';
+  const subEl = doc.createElement('p'); subEl.dataset.providerDialogSubtitle = '';
+  const listEl = doc.createElement('aside'); listEl.dataset.providerList = '';
+  const detailEl = doc.createElement('main'); detailEl.dataset.providerDetail = '';
+  const statusEl = doc.createElement('div'); statusEl.dataset.providerStatus = '';
+  const footerEl = doc.createElement('div'); footerEl.dataset.providerFooterActions = '';
+  root.replaceChildren(titleEl, expEl, subEl, listEl, detailEl, statusEl, footerEl);
+
+  const click = target => {
+    assert.ok(target, 'Expected click target element to exist');
+    assert.equal(target.disabled, false, 'Expected click target element to be enabled');
+    root.dispatchEvent({ type: 'click', target, preventDefault() {}, stopPropagation() {} });
+  };
+
+  await coordinator.open();
+  dialog.setCatalog(coordinator.getCatalog(), 'antigravity');
+  await coordinator.refreshAntigravityStatus();
+
+  // 1. Acceptance #3: Cancel button renders next to busy state (EN & ZH), calls login.cancel, resets busy without error tone.
+  const loginBtn1 = detailEl.querySelector('[data-provider-action="antigravity-login"]');
+  click(loginBtn1);
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const loginCalls1 = rpcCalls.filter(c => c.method === 'codex.providers.antigravity.login');
+  assert.equal(loginCalls1.length, 1);
+  const op1 = loginCalls1[0].params.operationId;
+  assert.ok(op1);
+  assert.equal(dialog._instance.busy, 'antigravity-login');
+  assert.equal(coordinator._instance.antigravityLoggingIn, true);
+  assert.equal(detailEl.querySelector('[data-provider-action="antigravity-login"]').disabled, true);
+
+  const cancelBtn1 = detailEl.querySelector('[data-provider-action="cancel-antigravity-login"]');
+  assert.ok(cancelBtn1);
+  assert.equal(cancelBtn1.disabled, false);
+  assert.ok(detailEl.innerHTML.includes('Cancel sign-in'));
+
+  locale = 'zh';
+  dialog.setAntigravityStatus({ loggingIn: true });
+  assert.ok(detailEl.innerHTML.includes('取消登录'));
+  locale = 'en';
+  dialog.setAntigravityStatus({ loggingIn: true });
+
+  click(detailEl.querySelector('[data-provider-action="cancel-antigravity-login"]'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  const cancelCalls1 = rpcCalls.filter(c => c.method === 'codex.providers.antigravity.login.cancel');
+  assert.equal(cancelCalls1.length, 1);
+  assert.equal(cancelCalls1[0].params.operationId, op1);
+  assert.equal(dialog._instance.busy, '');
+  assert.equal(coordinator._instance.antigravityLoggingIn, false);
+  assert.equal(detailEl.querySelector('[data-provider-action="cancel-antigravity-login"]'), null);
+  assert.equal(detailEl.querySelector('[data-provider-action="antigravity-login"]').disabled, false);
+  assert.notEqual(statusEl.dataset.tone, 'failed');
+  assert.equal(statusEl.textContent, 'Sign-in cancelled');
+
+  // Resolve op1 late while idle -> must not flip status or busy.
+  pendingLogins.get(op1).resolve({
+    ok: true,
+    result: { installed: true, signedIn: false, cancelled: true, error: { code: 'antigravity_login_cancelled', message: 'Cancelled' } }
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(dialog._instance.busy, '');
+  assert.notEqual(statusEl.dataset.tone, 'failed');
+
+  // 2. Acceptance #4 & #5: Closing dialog during login cancels op2; a new Sign in starts op3 immediately;
+  //    a late failure/reply from op2 does NOT clobber op3.
+  click(detailEl.querySelector('[data-provider-action="antigravity-login"]'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const loginCalls2 = rpcCalls.filter(c => c.method === 'codex.providers.antigravity.login');
+  assert.equal(loginCalls2.length, 2);
+  const op2 = loginCalls2[1].params.operationId;
+  assert.notEqual(op2, op1);
+  assert.equal(dialog._instance.busy, 'antigravity-login');
+
+  const closed = await dialog.close();
+  assert.equal(closed, true);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  const cancelCalls2 = rpcCalls.filter(c => c.method === 'codex.providers.antigravity.login.cancel');
+  assert.equal(cancelCalls2.length, 2);
+  assert.equal(cancelCalls2[1].params.operationId, op2);
+  assert.equal(dialog._instance.busy, '');
+  assert.equal(coordinator._instance.antigravityLoggingIn, false);
+
+  // Reopen and immediately start Attempt 3 (op3) while op2 is still unsettled!
+  await coordinator.open();
+  dialog.setCatalog(coordinator.getCatalog(), 'antigravity');
+  await coordinator.refreshAntigravityStatus();
+
+  click(detailEl.querySelector('[data-provider-action="antigravity-login"]'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  const loginCalls3 = rpcCalls.filter(c => c.method === 'codex.providers.antigravity.login');
+  assert.equal(loginCalls3.length, 3);
+  const op3 = loginCalls3[2].params.operationId;
+  assert.notEqual(op3, op2);
+  assert.equal(dialog._instance.busy, 'antigravity-login');
+  assert.equal(coordinator._instance.antigravityLoggingIn, true);
+  assert.equal(coordinator._instance.antigravityLoginOperationId, op3);
+
+  // Late failure reply from cancelled op2 arrives while op3 is in progress: must NOT clobber op3!
+  pendingLogins.get(op2).resolve({
+    ok: false,
+    error: { code: 'antigravity_login_failed', message: 'Stale login failed' }
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  assert.equal(dialog._instance.busy, 'antigravity-login');
+  assert.equal(coordinator._instance.antigravityLoggingIn, true);
+  assert.equal(coordinator._instance.antigravityLoginOperationId, op3);
+  assert.notEqual(statusEl.dataset.tone, 'failed');
+  assert.ok(detailEl.querySelector('[data-provider-action="cancel-antigravity-login"]'));
+
+  // Now op3 succeeds -> UI settles to Signed in!
+  statusSignedIn = true;
+  pendingLogins.get(op3).resolve({
+    ok: true,
+    result: {
+      installed: true,
+      executable: '/usr/local/bin/agy',
+      version: '1.5.18',
+      signedIn: true,
+      tier: { name: 'Google AI Ultra', id: 'ultra' },
+      error: null
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  assert.equal(dialog._instance.busy, '');
+  assert.equal(coordinator._instance.antigravityLoggingIn, false);
+  assert.equal(statusEl.dataset.tone, 'success');
+  assert.equal(dialog._instance.antigravityState.status.signedIn, true);
+  dialog.destroy();
 });

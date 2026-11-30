@@ -106,31 +106,36 @@
 
   // Navigation's broad scanners and cached basename maps are deliberately not
   // evidence. Only the scoped project tree and literal native doc rows qualify.
+  const TARGET_DOCUMENT_RECORD_LIMIT = 1000;
+  const TARGET_DOCUMENT_TREE_DEPTH = 16;
   function resolveTargetDocument(path, { projectId = getProjectId() } = {}) {
     const failure = (status, reason) => ({ status, projectId, path, reason });
     if (!path || normalizeSafeProjectPath(path) !== path || !projectId || getProjectId() !== projectId)
       return failure('ambiguous', 'project_changed');
     const records = [];
-    let truncated = false;
+    // The project tree and the DOM rows are judged separately: an unreadable
+    // DOM row only matters when it could be the target or nothing else vouches.
+    let treeTruncated = false, treeWalked = false, domTruncated = false;
+    const unreadableDomIds = new Set();
     const seen = new Set();
     function walk(folder, prefix, depth) {
       if (!folder || typeof folder !== 'object') return;
-      if (depth > 7 || seen.has(folder) || records.length >= 120) { truncated = true; return; }
+      if (depth > TARGET_DOCUMENT_TREE_DEPTH || seen.has(folder) || records.length >= TARGET_DOCUMENT_RECORD_LIMIT) { treeTruncated = true; return; }
       seen.add(folder);
       const docs = folder.docs || [], folders = folder.folders || [];
-      if (!Array.isArray(docs) || !Array.isArray(folders)) { truncated = true; return; }
-      if (docs.length > 250 || folders.length > 250) truncated = true;
-      for (const doc of docs.slice(0, 250)) {
-        if (records.length >= 120) { truncated = true; break; }
+      if (!Array.isArray(docs) || !Array.isArray(folders)) { treeTruncated = true; return; }
+      if (docs.length > TARGET_DOCUMENT_RECORD_LIMIT || folders.length > TARGET_DOCUMENT_RECORD_LIMIT) treeTruncated = true;
+      for (const doc of docs.slice(0, TARGET_DOCUMENT_RECORD_LIMIT)) {
+        if (records.length >= TARGET_DOCUMENT_RECORD_LIMIT) { treeTruncated = true; break; }
         const name = doc?.name, id = normalizeDocumentId(doc?._id);
         const filePath = typeof name === 'string' && !/[/\\]/.test(name) ? normalizeSafeProjectPath(prefix + name) : '';
-        if (!filePath || !id) { truncated = true; continue; }
+        if (!filePath || !id) { treeTruncated = true; continue; }
         records.push({ path: filePath, id, source: 'project-tree' });
       }
-      for (const child of folders.slice(0, 250)) {
+      for (const child of folders.slice(0, TARGET_DOCUMENT_RECORD_LIMIT)) {
         const name = child?.name;
         if (typeof name !== 'string' || /[/\\]/.test(name) || !normalizeSafeProjectPath(prefix + name)) {
-          truncated = true;
+          treeTruncated = true;
           continue;
         }
         walk(child, prefix + name + '/', depth + 1);
@@ -141,27 +146,37 @@
     const editorProjectId = document.querySelector?.('[data-project-id]')?.getAttribute?.('data-project-id');
     if (editorProjectId && editorProjectId !== projectId) return failure('ambiguous', 'project_changed');
     if (project?._id === projectId && project.rootFolder) {
+      treeWalked = true;
       const roots = Array.isArray(project.rootFolder) ? project.rootFolder : [project.rootFolder];
-      if (roots.length !== 1) truncated = true;
+      if (roots.length !== 1) treeTruncated = true;
       for (const root of roots.slice(0, 1)) walk(root, '', 0);
     }
     const root = document.querySelector?.('[data-testid="file-tree-list-root"]');
     const nodes = root?.querySelectorAll?.('[data-file-type="doc"][data-file-id]') || [];
-    if (nodes.length >= 120) truncated = true;
-    for (let index = 0; index < Math.min(nodes.length, 120); index += 1) {
+    if (nodes.length >= TARGET_DOCUMENT_RECORD_LIMIT) domTruncated = true;
+    for (let index = 0; index < Math.min(nodes.length, TARGET_DOCUMENT_RECORD_LIMIT); index += 1) {
       const node = nodes[index];
       const row = node.closest?.('[role="treeitem"]');
       if (!row || row.querySelector?.('[data-file-type="doc"][data-file-id]') !== node) continue;
       const filePath = readNativeTreePath(node), id = normalizeDocumentId(node.getAttribute?.('data-file-id'));
-      if (!filePath || !id) { truncated = true; continue; }
+      if (!filePath || !id) { unreadableDomIds.add(id); continue; }
       records.push({ path: filePath, id, source: 'native-tree' });
     }
     const matches = records.filter(record => record.path === path);
     const ids = new Set(matches.map(record => record.id));
     if (ids.size > 1 || matches.some(match => records.some(record => record.id === match.id && record.path !== path)))
       return failure('ambiguous', 'identity_conflict');
-    if (truncated || ids.size !== 1) return failure('unavailable', 'identity_unavailable');
-    return { status: 'known', projectId, path, documentId: matches[0].id, source: matches[0].source };
+    if (treeTruncated || ids.size !== 1) return failure('unavailable', 'identity_unavailable');
+    const targetId = matches[0].id;
+    // A complete project tree vouches for the target, so an unreadable row
+    // with another known id (an unrelated rename row or wrapper) is ignored.
+    // The target's own unreadable row (mid-rename), a row without a readable
+    // id, or a DOM-only match with any unreadable row still fails closed.
+    const treeVouches = treeWalked && matches.some(match => match.source === 'project-tree');
+    if (domTruncated || unreadableDomIds.has('') || unreadableDomIds.has(targetId)
+      || (unreadableDomIds.size && !treeVouches))
+      return failure('unavailable', 'identity_unavailable');
+    return { status: 'known', projectId, path, documentId: targetId, source: matches[0].source };
   }
 
   function readNavigationDocumentIds() {

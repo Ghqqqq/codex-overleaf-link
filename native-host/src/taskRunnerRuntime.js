@@ -533,9 +533,21 @@ function handleCodexCancel(request, env = process.env) {
   });
 }
 
+function hasActiveNativeRun() {
+  return activeRunControllers.size > 0 || activeRunEntries.size > 0 || activeRunByProject.size > 0;
+}
+
 function handleCodexHistoryClear(request, env) {
+  const params = request.params || {};
+  if (params.scope === 'all' && !String(params.threadId || '').trim() && hasActiveNativeRun()) {
+    return errorResponse(
+      request.id,
+      'history_clear_busy',
+      'Cannot clear local history while a task is running.'
+    );
+  }
   try {
-    return okResponse(request.id, clearPluginCodexHistory(request.params || {}, env));
+    return okResponse(request.id, clearPluginCodexHistory(params, env));
   } catch (error) {
     return errorResponse(request.id, 'codex_history_clear_failed', error.message);
   }

@@ -687,7 +687,7 @@
         facts,
         notes: warningText,
         nextStep: sizeLimited
-          ? tx('The project read takes assets up to 10 MB each and 80 MB in total, so these were not read. Make them smaller if Codex needs them.', '项目读取的资源文件上限是单个 10 MB、合计 80 MB，所以这些文件没有读到。如果需要 Codex 使用，请先压缩这些文件。')
+          ? tx('The project read takes assets up to 10 MB each and 28 MB in total, so these were not read. Make them smaller if Codex needs them.', '项目读取的资源文件上限是单个 10 MB、合计 28 MB，所以这些文件没有读到。如果需要 Codex 使用，请先压缩这些文件。')
           : tx('Run the check again. Files that still cannot be read are not available to Codex.', '请重新检测；仍然读不到的文件，Codex 无法使用其内容。'),
         technical: formatProjectSnapshotLog(project)
       };

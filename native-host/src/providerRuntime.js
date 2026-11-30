@@ -39,7 +39,8 @@ const PROVIDER_METHODS = new Set([
   'codex.providers.clear-secret',
   'codex.providers.delete',
   'codex.providers.antigravity.status',
-  'codex.providers.antigravity.login'
+  'codex.providers.antigravity.login',
+  'codex.providers.antigravity.login.cancel'
 ]);
 const AUTO_PROTOCOL_FALLBACK_CODES = new Set([
   'provider_protocol_incompatible'
@@ -49,6 +50,7 @@ const AUTO_RESPONSE_MODE_FALLBACK_CODES = new Set([
   'provider_stream_tool_parse_failed'
 ]);
 const activeTests = new Map();
+const activeAntigravityLogins = new Map();
 
 function isProviderMethod(method) {
   return PROVIDER_METHODS.has(method);
@@ -75,7 +77,9 @@ async function handleProviderRequest(request, env = process.env, emit = () => {}
       case 'codex.providers.antigravity.status':
         return okResponse(request.id, await getAntigravityStatus(params, env));
       case 'codex.providers.antigravity.login':
-        return okResponse(request.id, await loginAntigravity(params, env));
+        return okResponse(request.id, await runAntigravityLogin(params, env));
+      case 'codex.providers.antigravity.login.cancel':
+        return okResponse(request.id, cancelAntigravityLogin(params.operationId));
       default:
         throw providerError('method_not_found', `Unknown provider method: ${request.method}`);
     }
@@ -223,6 +227,39 @@ function cancelProviderTest(operationId) {
   controller.abort();
   activeTests.delete(id);
   return { cancelled: true };
+}
+
+function createAntigravityLoginCancelError() {
+  const error = new Error('Antigravity Google sign-in was cancelled.');
+  error.code = 'antigravity_login_cancelled';
+  return error;
+}
+
+async function runAntigravityLogin(params = {}, env = process.env) {
+  const operationId = String(params.operationId || '').trim();
+  const controller = new AbortController();
+  if (operationId) {
+    activeAntigravityLogins.get(operationId)?.abort?.(createAntigravityLoginCancelError());
+    activeAntigravityLogins.set(operationId, controller);
+  }
+  try {
+    return await loginAntigravity(params, env, { signal: controller.signal });
+  } finally {
+    if (operationId && activeAntigravityLogins.get(operationId) === controller) {
+      activeAntigravityLogins.delete(operationId);
+    }
+  }
+}
+
+function cancelAntigravityLogin(operationId) {
+  const id = String(operationId || '').trim();
+  const controller = id ? activeAntigravityLogins.get(id) : null;
+  if (!controller) {
+    return { cancelled: false, reason: 'not_found' };
+  }
+  controller.abort(createAntigravityLoginCancelError());
+  activeAntigravityLogins.delete(id);
+  return { cancelled: true, operationId: id };
 }
 
 function resolveProviderModels(params = {}, env = process.env, resolveBuiltInModels) {

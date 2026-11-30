@@ -373,6 +373,8 @@
       `当前版本 v${currentVersion}。系统会自动检查签名稳定版本。`
     );
     let statusText = '';
+    // Only failures may look like errors; the CSS colours the note by this tone.
+    let statusTone = 'neutral';
     let buttonText = tx('Check for updates', '检查更新');
 
     if (stateName === 'idle' && state.code === 'update_skipped_after_rollback') {
@@ -380,6 +382,7 @@
         `v${latestVersion} is skipped because you restored the previous version. Check for updates to install it again.`,
         `你已恢复到上一版本，自动更新会跳过 v${latestVersion}。点“检查更新”可以重新安装。`
       );
+      statusTone = 'info';
     } else if (stateName === 'idle' && state.code === 'update_cooldown') {
       const until = Number(state.cooldownUntil || 0);
       const time = until > 0 && Number.isFinite(until) ? new Date(until).toLocaleString(getLocale() || undefined) : '';
@@ -387,6 +390,7 @@
         `Update v${latestVersion} is paused after a failed installation. ${time ? `Check again after ${time}.` : 'Check again after its cooldown ends.'}`,
         `v${latestVersion} 安装失败后已暂停更新。${time ? `请在 ${time} 后再次检查。` : '请在冷却期结束后再次检查。'}`
       );
+      statusTone = 'warn';
     } else if (stateName === 'idle' && !state.code && state.lastCheckedAt > 0
       && (!latestVersion || !isNewerStableVersion(latestVersion, currentVersion))) {
       // A finished check with nothing newer still answers the user's question.
@@ -395,22 +399,28 @@
     } else if (['reload_required', 'reload_tabs_required'].includes(stateName)) {
       summaryText = tx(`Installed v${latestVersion}; running extension v${currentVersion}.`, `已安装 v${latestVersion}；扩展当前运行 v${currentVersion}。`);
       statusText = getCopy(state).detail;
+      statusTone = 'warn';
       buttonText = stateName === 'reload_required' ? tx('Reload extension', '重新加载扩展') : tx('Refresh Overleaf tabs', '刷新 Overleaf 标签页');
     } else if (stateName === 'checking') {
       statusText = tx('Checking the latest stable release…', '正在检查最新稳定版本…');
+      statusTone = 'info';
       buttonText = tx('Checking…', '检查中…');
     } else if (stateName === 'update_available') {
       summaryText = tx(`Stable v${latestVersion} is available.`, `稳定版本 v${latestVersion} 已可用。`);
       statusText = tx('Ready to download and verify.', '已可下载并验证。');
+      statusTone = 'info';
       buttonText = tx('Update now', '立即更新');
     } else if (stateName === 'manual_install_required') {
       summaryText = tx(`v${latestVersion} is available but needs a one-time reinstall.`, `v${latestVersion} 已发布，但需要重新安装一次。`);
       statusText = manualReasonText(state) || getCopy(state).detail;
+      statusTone = 'warn';
     } else if (ACTIVE_UPDATE_STATES.has(stateName)) {
       statusText = getCopy(state).detail;
+      statusTone = 'info';
       buttonText = tx('Update in progress', '更新进行中');
     } else if (stateName === 'failed' || stateName === 'rolled_back') {
       statusText = formatUpdateMessage(state) || getCopy(state).detail;
+      statusTone = 'fail';
       buttonText = tx('Retry', '重试');
     } else if (stateName === 'committed') {
       summaryText = tx(`Current v${currentVersion}. Update completed successfully.`, `当前版本 v${currentVersion}。更新已成功完成。`);
@@ -419,6 +429,7 @@
 
     summary.textContent = summaryText;
     status.textContent = statusText;
+    status.dataset.tone = statusTone;
     status.hidden = !statusText;
     button.textContent = buttonText;
     const cancellable = state.cancelRequested || ['checking', 'downloading', 'staged', 'waiting_for_idle'].includes(stateName);

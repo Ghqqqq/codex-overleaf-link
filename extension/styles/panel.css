@@ -611,7 +611,10 @@
 #codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-row { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
 #codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-row-help { margin: 0; }
 #codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-note { align-self: stretch; margin: 0; padding: 0; border: 0; background: none; }
-#codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-note:not(:empty) { padding: 9px 12px; border-radius: 8px; color: var(--tl-fail); background: color-mix(in srgb, var(--tl-fail) 9%, transparent); }
+#codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-note:not(:empty) { padding: 9px 12px; border-radius: 8px; color: var(--wb-muted); background: var(--wb-hover); }
+/* Tone comes from updateNotice.renderSettings; only failures use the fail colour. */
+#codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-note[data-tone="warn"]:not(:empty) { color: var(--tl-review); background: var(--tl-review-wash); }
+#codex-overleaf-panel .codex-settings-workbench [data-update-settings] .codex-set-note[data-tone="fail"]:not(:empty) { color: var(--tl-fail); background: color-mix(in srgb, var(--tl-fail) 9%, transparent); }
 #codex-overleaf-panel .codex-settings-workbench .codex-provider-settings-summary { color: var(--wb-muted); font-size: var(--tl-text-sm, 12px); }
 /* The workbench rule above outranks the base tone rules; keep warnings and failures visible. */
 #codex-overleaf-panel .codex-settings-workbench .codex-provider-settings-summary[data-tone="warning"] { color: var(--tl-review); }

@@ -29,13 +29,29 @@ function copyInheritedAuth(source, target) {
   }
 }
 
+function isMissingPathError(error) {
+  return error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+}
+
+function pathExists(targetPath, { followSymlinks = true } = {}) {
+  try {
+    if (followSymlinks) fs.statSync(targetPath);
+    else fs.lstatSync(targetPath);
+    return true;
+  } catch (error) {
+    return !isMissingPathError(error);
+  }
+}
+
 // Source absence alone cannot identify independent or old, unattributed auth.
-// Delete only the unchanged bytes that this home preparation actually copied.
+// Delete only the unchanged bytes that this home preparation actually copied,
+// and only when stat confirms the source is genuinely missing (ENOENT/ENOTDIR).
 function removeMissingInheritedAuth(source, target) {
+  if (pathExists(source)) return;
   const marker = path.join(path.dirname(target), MARKER);
   const ownedMarker = `${marker}.claimed-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
   try { fs.renameSync(marker, ownedMarker); }
-  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  catch (error) { if (isMissingPathError(error)) return; throw error; }
   let provenance;
   try { provenance = JSON.parse(fs.readFileSync(ownedMarker, 'utf8')); }
   catch (error) { restoreExclusive(ownedMarker, marker); throw error; }
@@ -46,7 +62,7 @@ function removeMissingInheritedAuth(source, target) {
   let contents;
   try { contents = fs.readFileSync(target); }
   catch (error) {
-    if (error.code === 'ENOENT') { fs.rmSync(ownedMarker, { force: true }); return; }
+    if (isMissingPathError(error)) { fs.rmSync(ownedMarker, { force: true }); return; }
     restoreExclusive(ownedMarker, marker); throw error;
   }
   if (fingerprint(contents) !== provenance.digest) {
@@ -56,7 +72,7 @@ function removeMissingInheritedAuth(source, target) {
   try { fs.renameSync(target, detached); }
   catch (error) {
     restoreExclusive(ownedMarker, marker);
-    if (error.code === 'ENOENT') return;
+    if (isMissingPathError(error)) return;
     throw error;
   }
   let inherited;
@@ -80,11 +96,17 @@ function restoreExclusive(detached, target) {
     fs.linkSync(detached, target);
     fs.rmSync(detached, { force: true });
   } catch (error) {
-    if (error.code === 'EEXIST' && fs.existsSync(target)) return;
+    if (error.code === 'EEXIST' && pathExists(target, { followSymlinks: false })) return;
     // A nonmatching credential remains in the private preserved file. Starting
     // without restoring it would silently change the selected authentication.
     throw error;
   }
 }
 
-module.exports = { AUTH_SOURCE_MARKER: MARKER, copyInheritedAuth, removeMissingInheritedAuth };
+module.exports = {
+  AUTH_SOURCE_MARKER: MARKER,
+  copyInheritedAuth,
+  isMissingPathError,
+  pathExists,
+  removeMissingInheritedAuth
+};

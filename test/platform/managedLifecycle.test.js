@@ -186,3 +186,54 @@ test('tampered signed inputs cannot stage or replace the installed pair', async 
     assert.equal((await pingInstalled(f, 'update.status')).result.installedAligned, true);
   }
 });
+
+test('managed install offers a visible Load unpacked shortcut and uninstall removes only that shortcut', {
+  skip: !['darwin', 'linux'].includes(process.platform) && 'The visible shortcut is a macOS and Linux convenience'
+}, t => {
+  const f = managedFixture(t);
+  const link = path.join(f.env.HOME, 'Codex Overleaf Link Extension');
+  const installer = f.loadInstaller();
+  const install = () => installer.installManagedDistribution({ ...f.options(targetVersion), visibleExtensionLink: true });
+
+  // A custom managed root (development and tests) never touches the home folder by default.
+  installer.installManagedDistribution(f.options(targetVersion));
+  assert.equal(fs.existsSync(link), false);
+
+  const first = install();
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.equal(fs.realpathSync(link), fs.realpathSync(first.extensionRoot));
+  assert.equal(first.loadUnpackedPath, link);
+  assert.equal(first.visibleExtensionLink, link);
+  assert.equal(install().loadUnpackedPath, link);
+
+  const removed = installer.uninstallManagedDistribution({ managedRoot: f.managedRoot, env: f.env, platform: process.platform });
+  assert.equal(removed.visibleExtensionLinkRemoved, link);
+  assert.equal(fs.existsSync(link), false);
+});
+
+test('managed install leaves a folder or foreign shortcut at the visible path untouched', {
+  skip: !['darwin', 'linux'].includes(process.platform) && 'The visible shortcut is a macOS and Linux convenience'
+}, t => {
+  const f = managedFixture(t);
+  const link = path.join(f.env.HOME, 'Codex Overleaf Link Extension');
+  const installer = f.loadInstaller();
+  const install = () => installer.installManagedDistribution({ ...f.options(targetVersion), visibleExtensionLink: true });
+
+  fs.mkdirSync(link);
+  fs.writeFileSync(path.join(link, 'keep.txt'), 'user data');
+  const blocked = install();
+  assert.equal(blocked.loadUnpackedPath, blocked.extensionRoot);
+  assert.equal(blocked.visibleExtensionLink, undefined);
+  assert.match(blocked.warning, /already exists/);
+  assert.equal(fs.readFileSync(path.join(link, 'keep.txt'), 'utf8'), 'user data');
+  fs.rmSync(link, { recursive: true });
+
+  const elsewhere = path.join(f.root, 'other-extension');
+  fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, link, 'dir');
+  const foreign = install();
+  assert.equal(foreign.loadUnpackedPath, foreign.extensionRoot);
+  assert.equal(fs.readlinkSync(link), elsewhere);
+  installer.uninstallManagedDistribution({ managedRoot: f.managedRoot, env: f.env, platform: process.platform });
+  assert.equal(fs.readlinkSync(link), elsewhere);
+});

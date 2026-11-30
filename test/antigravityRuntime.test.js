@@ -416,9 +416,13 @@ test('Path boundary hardening checks workspace root + cwd, args/overflow, path-l
     rawInput: { Path: 'main.tex', Target: '$x_1$ 50% Fig.~1 a..b', Replacement: '$x_2$' }
   }).allowed, true);
 
-  // 1d. Reject ~other, $, %, Windows drive-relative C:foo, and any `..` segment
-  for (const unsafePath of ['~other/secret.tex', '~/../escape.tex', '$HOME/main.tex', '%APPDATA%/main.tex', 'C:relative.tex', 'chapters/../main.tex', '../outside.tex']) {
+  // 1d. Reject ~other, variable-shaped $/% references, Windows drive-relative C:foo, and any `..` segment on
+  // non-shell reads, while any $ and % remain rejected in shell commands
+  for (const unsafePath of ['~other/secret.tex', '~/../escape.tex', '$HOME/main.tex', '${HOME}/main.tex', '$(id)/main.tex', 'a$b.tex', '%APPDATA%/main.tex', 'C:relative.tex', 'chapters/../main.tex', '../outside.tex']) {
     assert.equal(check({ kind: 'read', rawInput: { path: unsafePath } }, 'ask').allowed, false, `unsafe path ${unsafePath}`);
+  }
+  for (const unsafeCmd of ['cat $HOME/main.tex', 'cat %APPDATA%/main.tex']) {
+    assert.equal(check({ kind: 'execute', rawInput: { CommandLine: unsafeCmd } }, 'ask').allowed, false, `unsafe command ${unsafeCmd}`);
   }
 
   // 1e. Case-insensitive reserved workspace directories
@@ -805,7 +809,7 @@ test('Auto-continues up to 2 times after declined permissions, keeps turnId, acc
   assert.match(followUpText, /built-in tools is allowed and needs no approval/);
   assert.match(followUpText, /Do not retry/);
 
-  // 2. Repeated blocks stop after 2 continuations (3 prompts total) and preserve last non-empty message
+  // 2. Repeated blocks stop after 2 continuations (3 prompts total) and fail without leaking cycle-0 preamble when final cycle has no answer or edits
   const outsidePath = path.join(os.tmpdir(), `secret-outside-${process.pid}.txt`);
   const { env: capEnv, readFakeState: readCapState } = createTestHarness(t, {
     FAKE_AGY_SCENARIO: 'reject_then_continue',
@@ -828,8 +832,8 @@ test('Auto-continues up to 2 times after declined permissions, keeps turnId, acc
     }
   }, capEnv, event => capEvents.push(event));
 
-  assert.equal(capRes.ok, true);
-  assert.equal(capRes.result.assistantMessage, 'Preamble before persistent blocks.');
+  assert.equal(capRes.ok, false);
+  assert.equal(capRes.error.code, 'codex_no_usable_result');
   assert.equal(capEvents.filter(e => e.type === 'antigravity.turn.continued').length, 2);
   const capState = readCapState();
   assert.equal(capState.prompts.length, 3);

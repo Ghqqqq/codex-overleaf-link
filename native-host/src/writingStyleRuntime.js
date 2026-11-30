@@ -200,6 +200,20 @@ function projectDocument(files, label) {
   if (!main) throw fail('writing_style_reference_empty', 'No readable TeX document was found in ' + label + '.');
   const lines = [], origins = [], visited = new Set();
   let chars = 0, truncated = false;
+  // TeX resolves \input and \include against the compile directory (the root
+  // document's folder). Layouts built for subfiles/import resolve against the
+  // including file, so that directory is the fallback.
+  function resolveInclude(from, target) {
+    const bases = [...new Set([path.posix.dirname(main[0]), path.posix.dirname(from)])];
+    const inside = bases.map(base => path.posix.normalize(path.posix.join(base, target)))
+      .filter(relative => !relative.startsWith('../') && relative !== '..' && !path.posix.isAbsolute(relative));
+    if (!inside.length) throw fail('writing_style_reference_path', 'A TeX include leaves its reference project.');
+    for (const relative of inside) {
+      if (candidates.has(relative)) return relative;
+      if (candidates.has(relative + '.tex')) return relative + '.tex';
+    }
+    return inside[0] + '.tex';
+  }
   function visit(name) {
     if (visited.has(name)) return;
     if (visited.size >= 80) { truncated = true; return; }
@@ -221,11 +235,7 @@ function projectDocument(files, label) {
         if (inBibliography || /\\(?:bibliography|bibliographystyle|maketitle|end\{document\})/.test(line)) break checkLimit;
         const includes = [...line.matchAll(/\\(?:input|include)\s*\{([^}]+)\}/g)];
         if (includes.length) {
-          for (const match of includes) {
-            const relative = path.posix.normalize(path.posix.join(path.posix.dirname(name), match[1].trim()));
-            if (relative.startsWith('../') || path.posix.isAbsolute(relative)) throw fail('writing_style_reference_path', 'A TeX include leaves its reference project.');
-            visit(candidates.has(relative) ? relative : relative + '.tex');
-          }
+          for (const match of includes) visit(resolveInclude(name, match[1].trim()));
           break checkLimit;
         }
         if (!line) break checkLimit;
@@ -486,4 +496,4 @@ async function build({ params, env, signal, execute, providerLaunch, onControlRe
   }
 }
 
-module.exports = { get, set, build, forRun, resolveForRun };
+module.exports = { get, set, build, forRun, resolveForRun, projectDocument };

@@ -4,7 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { filterTomlRootKeys } = require('./tomlStatements');
-const { copyInheritedAuth, removeMissingInheritedAuth } = require('./codexInheritedAuth');
+const {
+  copyInheritedAuth,
+  isMissingPathError,
+  pathExists,
+  removeMissingInheritedAuth
+} = require('./codexInheritedAuth');
+const { resolveAntigravityGeminiDir } = require('./antigravityRuntime');
 const {
   getHomeDir,
   getNativeHostPlatform
@@ -62,6 +68,26 @@ const HISTORY_DIRS = [
   'history'
 ];
 
+const PLUGIN_CODEX_CLEAR_DIRS = [
+  ...HISTORY_DIRS,
+  'log',
+  'runtime-homes'
+];
+
+const PLUGIN_CODEX_SQLITE_FILE_RE = /^state_[^/\\]*\.sqlite(?:-(?:wal|shm))?$/;
+
+const ANTIGRAVITY_CLI_SUBDIR = 'antigravity-cli';
+const ANTIGRAVITY_CLEAR_ENTRIES = [
+  'conversations',
+  'brain',
+  'annotations',
+  'implicit',
+  'jetbox_summaries_proto.pb',
+  'log',
+  'crashes'
+];
+const ANTIGRAVITY_SUMMARIES_DB_PREFIX = 'conversation_summaries.db';
+
 function getUserCodexHome(env = process.env, options = {}) {
   const home = getHomeDir({ ...options, env });
   return path.resolve(env.CODEX_OVERLEAF_USER_CODEX_HOME || env.CODEX_HOME || path.join(home, '.codex'));
@@ -93,7 +119,7 @@ function preparePluginCodexHome(env = process.env, options = {}) {
     const source = path.join(userHome, fileName);
     const target = path.join(pluginHome, fileName);
     if (!isRegularFile(source)) {
-      if (fileName === 'auth.json') removeMissingInheritedAuth(source, target);
+      if (fileName === 'auth.json' && !pathExists(source)) removeMissingInheritedAuth(source, target);
       continue;
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -112,7 +138,7 @@ function preparePluginCodexHome(env = process.env, options = {}) {
   for (const entryName of ISOLATED_USER_INSTRUCTION_ENTRIES) {
     removePluginHomeEntry(pluginHome, entryName, skippedLinks);
   }
-  if (!isRegularFile(path.join(userHome, 'config.toml'))) {
+  if (!pathExists(path.join(userHome, 'config.toml'))) {
     removePluginHomeEntry(pluginHome, 'config.toml', skippedLinks);
   }
 
@@ -358,7 +384,7 @@ function preserveLocalSkillAlias(targetPath, targetRoot, options) {
     if (!fs.lstatSync(targetPath).isSymbolicLink()) return;
     target = fs.realpathSync(targetPath);
   } catch (error) {
-    if (error.code === 'ENOENT') return;
+    if (isMissingPathError(error)) return;
     throw error;
   }
   const suffix = createHash('sha256').update(target).digest('hex').slice(0, 16);
@@ -372,7 +398,7 @@ function clearPluginCodexHistory(optionsOrEnv = {}, maybeEnv = null) {
   const pluginHome = getPluginCodexHome(env);
 
   if (options.threadId) {
-    return clearPluginCodexThreadHistory(pluginHome, options.threadId);
+    return clearPluginCodexThreadHistory(pluginHome, options.threadId, env);
   }
 
   if (options.scope !== 'all') {
@@ -386,21 +412,163 @@ function clearPluginCodexHistory(optionsOrEnv = {}, maybeEnv = null) {
   }
 
   const removed = [];
+  const homeDir = path.resolve(getHomeDir({ env }));
+  const pluginRoot = path.resolve(homeDir, '.codex-overleaf');
+  const userHome = getUserCodexHome(env);
+  const userGeminiDir = path.resolve(homeDir, '.gemini');
 
-  for (const dirName of HISTORY_DIRS) {
-    const target = path.join(pluginHome, dirName);
-    if (!isInsideDirectory(target, pluginHome) || !fs.existsSync(target)) {
-      continue;
+  if (isAllowedPluginClearRoot(pluginHome, { homeDir, pluginRoot, userHome, userGeminiDir })) {
+    const pluginHomeReal = getRealDirectoryIfNotSymlink(pluginHome);
+    if (pluginHomeReal) {
+      for (const dirName of PLUGIN_CODEX_CLEAR_DIRS) {
+        const target = path.join(pluginHome, dirName);
+        if (removeContainedTarget(target, pluginHome, pluginHomeReal)) {
+          removed.push(dirName);
+        }
+      }
+      for (const entryName of fs.readdirSync(pluginHome).sort()) {
+        if (!isSafeSkillEntryName(entryName) || !PLUGIN_CODEX_SQLITE_FILE_RE.test(entryName)) {
+          continue;
+        }
+        const target = path.join(pluginHome, entryName);
+        if (removeContainedTarget(target, pluginHome, pluginHomeReal)) {
+          removed.push(entryName);
+        }
+      }
     }
-    fs.rmSync(target, { recursive: true, force: true });
-    removed.push(dirName);
+  }
+
+  let antigravityHome = null;
+  if (canResolveAntigravityClearRoot(env)) {
+    const candidateAntigravityHome = resolveAntigravityGeminiDir(env);
+    if (isAllowedPluginClearRoot(candidateAntigravityHome, { homeDir, pluginRoot, userHome, userGeminiDir })) {
+      antigravityHome = candidateAntigravityHome;
+      const antigravityHomeReal = getRealDirectoryIfNotSymlink(antigravityHome);
+      if (antigravityHomeReal) {
+        const cliDir = path.join(antigravityHome, ANTIGRAVITY_CLI_SUBDIR);
+        if (isInsideDirectory(cliDir, antigravityHome) && path.dirname(path.resolve(cliDir)) === path.resolve(antigravityHome)) {
+          const cliReal = getRealDirectoryIfNotSymlink(cliDir);
+          if (cliReal && isInsideDirectory(cliReal, antigravityHomeReal)) {
+            for (const entryName of ANTIGRAVITY_CLEAR_ENTRIES) {
+              const target = path.join(cliDir, entryName);
+              if (removeContainedTarget(target, cliDir, cliReal)) {
+                removed.push(`${ANTIGRAVITY_CLI_SUBDIR}/${entryName}`);
+              }
+            }
+            for (const entryName of fs.readdirSync(cliDir).sort()) {
+              if (!isSafeSkillEntryName(entryName) || !entryName.startsWith(ANTIGRAVITY_SUMMARIES_DB_PREFIX)) {
+                continue;
+              }
+              const target = path.join(cliDir, entryName);
+              if (removeContainedTarget(target, cliDir, cliReal)) {
+                removed.push(`${ANTIGRAVITY_CLI_SUBDIR}/${entryName}`);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   return {
     pluginHome,
+    antigravityHome,
     removed,
     scope: 'all'
   };
+}
+
+function canResolveAntigravityClearRoot(env = process.env) {
+  return Boolean(String(env.CODEX_OVERLEAF_ANTIGRAVITY_HOME || '').trim())
+    || Boolean(String(env.HOME || '').trim())
+    || Boolean(String(env.USERPROFILE || '').trim())
+    || !String(env.CODEX_OVERLEAF_CODEX_HOME || '').trim();
+}
+
+function isAliasedOrOverlappingPath(left, right) {
+  return samePath(left, right) || isInsideDirectory(left, right) || isInsideDirectory(right, left);
+}
+
+function isAllowedPluginClearRoot(candidate, { homeDir, pluginRoot, userHome, userGeminiDir }) {
+  return !samePath(candidate, homeDir)
+    && !samePath(candidate, pluginRoot)
+    && !isAliasedOrOverlappingPath(candidate, userHome)
+    && !isAliasedOrOverlappingPath(candidate, userGeminiDir);
+}
+
+function getRealDirectoryIfNotSymlink(dirPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(dirPath);
+  } catch (error) {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return null;
+  }
+  return fs.realpathSync(dirPath);
+}
+
+function removeContainedTarget(target, parentDir, parentReal) {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedTarget = path.resolve(target);
+  if (!isInsideDirectory(resolvedTarget, resolvedParent) || path.dirname(resolvedTarget) !== resolvedParent) {
+    return false;
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(resolvedTarget);
+  } catch (error) {
+    if (isMissingPathError(error)) return false;
+    throw error;
+  }
+  if (fs.realpathSync(path.dirname(resolvedTarget)) !== parentReal) {
+    throw new Error(`Refusing to delete target outside ${resolvedParent}`);
+  }
+  removeLstatEntry(resolvedTarget, stat, parentReal);
+  return true;
+}
+
+function removeLstatEntry(targetPath, stat, rootReal) {
+  if (stat.isSymbolicLink()) {
+    unlinkSymlinkOnly(targetPath);
+    return;
+  }
+  if (stat.isDirectory()) {
+    const dirReal = fs.realpathSync(targetPath);
+    if (!isInsideDirectory(dirReal, rootReal)) {
+      throw new Error(`Refusing to traverse directory outside ${rootReal}`);
+    }
+    for (const childName of fs.readdirSync(targetPath)) {
+      if (!isSafeSkillEntryName(childName)) continue;
+      const childPath = path.join(targetPath, childName);
+      if (!isInsideDirectory(childPath, targetPath)) continue;
+      let childStat;
+      try {
+        childStat = fs.lstatSync(childPath);
+      } catch (error) {
+        if (isMissingPathError(error)) continue;
+        throw error;
+      }
+      removeLstatEntry(childPath, childStat, rootReal);
+    }
+    fs.rmdirSync(targetPath);
+    return;
+  }
+  fs.unlinkSync(targetPath);
+}
+
+function unlinkSymlinkOnly(targetPath) {
+  try {
+    fs.unlinkSync(targetPath);
+  } catch (error) {
+    if (process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EISDIR' || error?.code === 'EACCES')) {
+      fs.rmdirSync(targetPath);
+      return;
+    }
+    throw error;
+  }
 }
 
 function normalizeClearHistoryArgs(optionsOrEnv, maybeEnv) {
@@ -414,9 +582,11 @@ function normalizeClearHistoryArgs(optionsOrEnv, maybeEnv) {
   const first = optionsOrEnv || {};
   const looksLikeEnv = hasAnyOwn(first, [
     'HOME',
+    'USERPROFILE',
     'CODEX_HOME',
     'CODEX_OVERLEAF_CODEX_HOME',
-    'CODEX_OVERLEAF_USER_CODEX_HOME'
+    'CODEX_OVERLEAF_USER_CODEX_HOME',
+    'CODEX_OVERLEAF_ANTIGRAVITY_HOME'
   ]) && !hasAnyOwn(first, ['scope', 'threadId', 'sessionId']);
 
   if (looksLikeEnv) {
@@ -440,11 +610,43 @@ function normalizeClearHistoryOptions(options = {}) {
   };
 }
 
-function clearPluginCodexThreadHistory(pluginHome, threadId) {
+function clearPluginCodexThreadHistory(pluginHome, threadId, env = process.env) {
+  if (threadId.startsWith('agy:')) {
+    return {
+      pluginHome,
+      removed: [],
+      scope: 'thread',
+      threadId,
+      skipped: true,
+      reason: 'external_agent_history'
+    };
+  }
   const removed = [];
+  const userHome = getUserCodexHome(env);
+  if (isAliasedOrOverlappingPath(pluginHome, userHome)) {
+    return {
+      pluginHome,
+      removed,
+      scope: 'thread',
+      threadId
+    };
+  }
+  const pluginHomeReal = getRealDirectoryIfNotSymlink(pluginHome);
+  if (!pluginHomeReal) {
+    return {
+      pluginHome,
+      removed,
+      scope: 'thread',
+      threadId
+    };
+  }
   for (const dirName of HISTORY_DIRS) {
     const root = path.join(pluginHome, dirName);
-    if (!isInsideDirectory(root, pluginHome) || !fs.existsSync(root)) {
+    if (!isInsideDirectory(root, pluginHome)) {
+      continue;
+    }
+    const rootReal = getRealDirectoryIfNotSymlink(root);
+    if (!rootReal || !isInsideDirectory(rootReal, pluginHomeReal)) {
       continue;
     }
     for (const filePath of listRegularFiles(root)) {
@@ -558,7 +760,7 @@ function ensureSymlink(source, target, options = {}) {
     }
     return { ok: false, reason: 'target_exists' };
   } catch (error) {
-    if (error.code !== 'ENOENT') {
+    if (!isMissingPathError(error)) {
       return { ok: false, reason: error.code || 'lstat_failed' };
     }
   }

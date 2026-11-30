@@ -408,8 +408,23 @@ async function getAntigravityStatus(_params = {}, env = process.env) {
   }));
 }
 
-async function loginAntigravity(_params = {}, env = process.env) {
+async function loginAntigravity(_params = {}, env = process.env, options = {}) {
+  const externalSignal = options?.signal || null;
   const executable = resolveAntigravityExecutable(env);
+  if (externalSignal?.aborted) {
+    return {
+      installed: Boolean(executable),
+      executable: executable || null,
+      version: null,
+      signedIn: false,
+      tier: null,
+      cancelled: true,
+      error: {
+        code: 'antigravity_login_cancelled',
+        message: 'Antigravity Google sign-in was cancelled.'
+      }
+    };
+  }
   if (!executable) {
     return {
       installed: false,
@@ -431,6 +446,7 @@ async function loginAntigravity(_params = {}, env = process.env) {
     let client = null;
     let version = null;
     try {
+      throwIfAborted(signal);
       client = new AntigravityAcpClient(executable, {
         cwd: probeDir,
         geminiDir,
@@ -441,6 +457,7 @@ async function loginAntigravity(_params = {}, env = process.env) {
       version = (typeof initResult?.agentInfo?.version === 'string' && initResult.agentInfo.version.trim())
         || await probeAntigravityCliVersion(executable, env, { signal })
         || null;
+      throwIfAborted(signal);
       const authResult = await client.request('authenticate', {
         methodId: 'oauth-personal'
       }, { signal, timeoutMs: loginTimeoutMs });
@@ -455,6 +472,7 @@ async function loginAntigravity(_params = {}, env = process.env) {
           tier = normalizeTier(sessionResult?._meta?.antigravity?.tier);
         }
         await closeProbeSessionIfSupported(client, initResult, sessionResult?.sessionId);
+        throwIfAborted(signal);
       } catch (probeError) {
         if (signal?.aborted) throw getAbortReason(signal);
         if (isAntigravityAuthError(probeError)) {
@@ -479,6 +497,20 @@ async function loginAntigravity(_params = {}, env = process.env) {
         ...(warning ? { warning } : {})
       };
     } catch (error) {
+      if (signal?.aborted || externalSignal?.aborted || error?.code === 'antigravity_login_cancelled' || error?.code === 'codex_cancelled') {
+        return {
+          installed: true,
+          executable,
+          version,
+          signedIn: false,
+          tier: null,
+          cancelled: true,
+          error: {
+            code: 'antigravity_login_cancelled',
+            message: 'Antigravity Google sign-in was cancelled.'
+          }
+        };
+      }
       if (!version && !shouldSkipCliVersionProbe(error, signal)) {
         version = await probeAntigravityCliVersion(executable, env, { signal });
       }
@@ -500,10 +532,12 @@ async function loginAntigravity(_params = {}, env = process.env) {
       };
     } finally {
       if (client) {
-        await client.close().catch(() => {});
+        await client.close({
+          reason: signal?.aborted ? getAbortReason(signal) : null
+        }).catch(() => {});
       }
     }
-  }));
+  }), externalSignal);
 }
 
 function isGeminiBaseModelId(modelId) {
@@ -738,12 +772,19 @@ function hasParentTraversalSegment(text) {
   return String(text || '').split(/[\\/]+/).includes('..');
 }
 
-function parseCandidatePathString(rawValue, env = process.env) {
+// Non-shell file tools may name files such as `100%.tex` or `cost$.tex`, but a
+// tool that expands variables must never see `$HOME`, `${X}`, `$(...)` or
+// `%APPDATA%`, so anything shaped like a variable reference stays rejected.
+function looksLikeEnvReference(text) {
+  return /\$[A-Za-z0-9_{(]/.test(text) || /%[^%\/\\\s]+%/.test(text);
+}
+
+function parseCandidatePathString(rawValue, env = process.env, { allowEnvChars = false } = {}) {
   if (typeof rawValue !== 'string') return null;
   if (rawValue.includes('\0') || rawValue.includes('\r') || rawValue.includes('\n')) return null;
   const text = rawValue.trim();
   if (!text) return null;
-  if (text.includes('$') || text.includes('%')) return null;
+  if (allowEnvChars ? looksLikeEnvReference(text) : (text.includes('$') || text.includes('%'))) return null;
 
   let expanded = text;
   if (/^file:/i.test(text)) {
@@ -769,8 +810,7 @@ function parseCandidatePathString(rawValue, env = process.env) {
     || expanded.includes('\0')
     || expanded.includes('\r')
     || expanded.includes('\n')
-    || expanded.includes('$')
-    || expanded.includes('%')
+    || (allowEnvChars ? looksLikeEnvReference(expanded) : (expanded.includes('$') || expanded.includes('%')))
     || /^[A-Za-z]:(?![\\/])/.test(expanded)
     || hasParentTraversalSegment(expanded)) {
     return null;
@@ -867,7 +907,7 @@ function resolveExistingAncestorRealPath(targetPath) {
   return null;
 }
 
-function evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoot = false, forbidInternalDirs = false, baseDir = null, env = process.env } = {}) {
+function evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoot = false, forbidInternalDirs = false, allowEnvChars = false, baseDir = null, env = process.env } = {}) {
   if (!workspacePath) {
     return { ok: false, reason: 'missing_workspace' };
   }
@@ -877,7 +917,7 @@ function evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoo
   } catch (_error) {
     return { ok: false, reason: 'workspace_unavailable' };
   }
-  const parsed = parseCandidatePathString(rawPath, env);
+  const parsed = parseCandidatePathString(rawPath, env, { allowEnvChars });
   if (!parsed) {
     return { ok: false, reason: 'invalid_path' };
   }
@@ -908,11 +948,11 @@ function evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoo
   return { ok: true, resolvedPath: resolved, relativePath: relative.replace(/\\/g, '/') };
 }
 
-function evaluateWritingStyleBundlePath(rawPath, writingStyleRoot, env = process.env) {
+function evaluateWritingStyleBundlePath(rawPath, writingStyleRoot, env = process.env, { allowEnvChars = false } = {}) {
   if (!writingStyleRoot || typeof writingStyleRoot !== 'string') {
     return { ok: false, reason: 'no_writing_style_root' };
   }
-  const parsed = parseCandidatePathString(rawPath, env);
+  const parsed = parseCandidatePathString(rawPath, env, { allowEnvChars });
   if (!parsed) {
     return { ok: false, reason: 'invalid_path' };
   }
@@ -969,11 +1009,11 @@ function evaluateWritingStyleBundlePath(rawPath, writingStyleRoot, env = process
   }
 }
 
-function canonicalizePathSetForAgreement(paths, workspacePath, env) {
+function canonicalizePathSetForAgreement(paths, workspacePath, env, { allowEnvChars = false } = {}) {
   const result = new Set();
   const anchor = workspacePath ? path.resolve(workspacePath) : process.cwd();
   for (const raw of paths) {
-    const parsed = parseCandidatePathString(raw, env);
+    const parsed = parseCandidatePathString(raw, env, { allowEnvChars });
     if (!parsed) return null;
     const resolved = path.resolve(anchor, parsed);
     result.add(process.platform === 'win32' ? resolved.toLowerCase() : resolved);
@@ -1003,10 +1043,11 @@ function selectPermissionOutcome(allowed, options = []) {
   };
 }
 
-function evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effectiveBaseDir, { allowWorkspaceRoot, forbidInternalDirs, env }) {
+function evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effectiveBaseDir, { allowWorkspaceRoot, forbidInternalDirs, allowEnvChars = false, env }) {
   const rootVerdict = evaluateMirrorWorkspacePath(candidate, workspacePath, {
     allowWorkspaceRoot,
     forbidInternalDirs,
+    allowEnvChars,
     baseDir: null,
     env
   });
@@ -1017,6 +1058,7 @@ function evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effect
     const cwdVerdict = evaluateMirrorWorkspacePath(candidate, workspacePath, {
       allowWorkspaceRoot,
       forbidInternalDirs,
+      allowEnvChars,
       baseDir: effectiveBaseDir,
       env
     });
@@ -1127,8 +1169,8 @@ function decideAntigravityPermission({
         return reject('missing_target_path');
       }
       if (!hasRawInput && locationPaths.length > 0) {
-        const argsSet = canonicalizePathSetForAgreement(argsCollected.paths, workspacePath, env);
-        const locSet = canonicalizePathSetForAgreement(locationPaths, workspacePath, env);
+        const argsSet = canonicalizePathSetForAgreement(argsCollected.paths, workspacePath, env, { allowEnvChars: true });
+        const locSet = canonicalizePathSetForAgreement(locationPaths, workspacePath, env, { allowEnvChars: true });
         if (!argsSet || !locSet || argsSet.size !== locSet.size || [...argsSet].some(item => !locSet.has(item))) {
           return reject('conflicting_tool_locations');
         }
@@ -1152,6 +1194,7 @@ function decideAntigravityPermission({
     const cwdCheck = evaluateMirrorWorkspacePath(rawCwd, workspacePath, {
       allowWorkspaceRoot: true,
       forbidInternalDirs: true,
+      allowEnvChars: isPathTool,
       baseDir: null,
       env
     });
@@ -1177,6 +1220,7 @@ function decideAntigravityPermission({
       const verdict = evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effectiveBaseDir, {
         allowWorkspaceRoot: false,
         forbidInternalDirs: true,
+        allowEnvChars: true,
         env
       });
       if (!verdict.ok) {
@@ -1191,6 +1235,7 @@ function decideAntigravityPermission({
       const verdict = evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effectiveBaseDir, {
         allowWorkspaceRoot: true,
         forbidInternalDirs: false,
+        allowEnvChars: false,
         env
       });
       if (!verdict.ok) {
@@ -1232,12 +1277,13 @@ function decideAntigravityPermission({
       return reject('missing_read_path');
     }
     for (const candidate of uniquePaths) {
-      if (writingStyleRoot && evaluateWritingStyleBundlePath(candidate, writingStyleRoot, env).ok) {
+      if (writingStyleRoot && evaluateWritingStyleBundlePath(candidate, writingStyleRoot, env, { allowEnvChars: true }).ok) {
         continue;
       }
       const verdict = evaluateCandidateAcrossWorkspaceAndCwd(candidate, workspacePath, effectiveBaseDir, {
         allowWorkspaceRoot: true,
         forbidInternalDirs: false,
+        allowEnvChars: true,
         env
       });
       if (!verdict.ok) {
@@ -1297,6 +1343,7 @@ function isCommandArgPathLike(value) {
     || value.startsWith('~')
     || value.includes('..')
     || value.includes('%')
+    || value.includes('$')
     || /^[A-Za-z]:/.test(value)
     || /^file:/i.test(value);
 }
@@ -1304,9 +1351,9 @@ function isCommandArgPathLike(value) {
 function evaluateAntigravityCommand(commandLine, workspacePath, baseDir = null, env = process.env, { writingStyleRoot = null } = {}) {
   const text = String(commandLine || '');
   // Control operators, redirection, expansion/substitution (including zsh
-  // `=(...)` and `${...}`), escapes and history expansion are rejected
-  // anywhere, even inside quotes.
-  if (/[\r\n&;|<>`$\\!]|=\(/.test(text)) {
+  // `=(...)`, `${...}`, and Windows `%VAR%`), escapes and history expansion
+  // are rejected anywhere, even inside quotes.
+  if (/[\r\n&;|<>`$\\!%]|=\(/.test(text)) {
     return { ok: false, reason: 'command_shell_operator_forbidden' };
   }
   const tokens = tokenizeAntigravityCommand(text.trim());
@@ -1358,7 +1405,7 @@ function mapApprovalMethodForEvent(kind) {
 }
 
 function toWorkspaceDisplayPath(rawPath, workspacePath) {
-  const check = evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoot: true });
+  const check = evaluateMirrorWorkspacePath(rawPath, workspacePath, { allowWorkspaceRoot: true, allowEnvChars: true });
   if (check.ok) {
     return check.relativePath || '.';
   }
@@ -1448,11 +1495,13 @@ function collectSafeWorkspaceRelativePaths(toolCall = {}, workspacePath = '', en
   ];
   const safe = [];
   const seen = new Set();
+  const allowEnvChars = WRITE_TOOL_KINDS.has(kind) || kind === 'read';
   for (const raw of candidates) {
     if (typeof raw !== 'string') continue;
     const verdict = evaluateMirrorWorkspacePath(raw, workspacePath, {
       allowWorkspaceRoot: true,
       forbidInternalDirs: false,
+      allowEnvChars,
       env
     });
     if (!verdict.ok) continue;
@@ -1507,7 +1556,7 @@ function describeDeclinedPermissionForPrompt(decision = {}, toolCall = {}, works
       ? `command \`${commandName}\` is not in the read-only list`
       : 'command not in the read-only list';
   } else if (reason === 'command_shell_operator_forbidden') {
-    plainReason = 'shell operators not allowed (no pipes, redirection, chaining, or substitution)';
+    plainReason = "shell operators not allowed (no backslash \\, !, %, $, backticks, pipes, redirection, chaining, or substitution; search LaTeX commands without the backslash using fixed-string search, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool)";
   } else if (reason === 'command_argument_forbidden') {
     plainReason = commandName
       ? `write, exec, or follow flags are not allowed for \`${commandName}\``
@@ -1529,7 +1578,19 @@ function describeDeclinedPermissionForPrompt(decision = {}, toolCall = {}, works
   return { target, plainReason, reason };
 }
 
-function buildAntigravityContinuationPrompt(declinedItems = [], mode = 'ask') {
+const CONTINUATION_USER_TASK_MAX_CHARS = 600;
+
+function formatContinuationUserTask(rawTask, maxChars = CONTINUATION_USER_TASK_MAX_CHARS) {
+  const normalized = String(rawTask || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  const chars = Array.from(normalized);
+  if (chars.length <= maxChars) {
+    return normalized;
+  }
+  return `${chars.slice(0, maxChars).join('').trimEnd()}...`;
+}
+
+function buildAntigravityContinuationPrompt(declinedItems = [], mode = 'ask', userTask = '') {
   const isAuto = mode === 'auto';
   const lines = [];
   const seen = new Set();
@@ -1547,13 +1608,16 @@ function buildAntigravityContinuationPrompt(declinedItems = [], mode = 'ask') {
         "[Overleaf plugin] The following requests in your previous step were blocked by the plugin's permission policy:",
         ...lines
       ].join('\n');
+  const taskSummary = formatContinuationUserTask(userTask);
+  const taskReminder = taskSummary ? `Original user task: "${taskSummary}"` : '';
   const continueInstruction = isAuto
     ? 'Continue the original task now and provide your answer (if edits are needed, edit files inside this workspace with your built-in file tools).'
     : 'Continue the original task now and answer without editing any files.';
   return [
     blockedSection,
-    'Reading, listing, and searching files inside this workspace with your built-in tools is allowed and needs no approval.',
+    "Recovery hint: reading, listing, and searching files inside this workspace with your built-in tools is allowed and needs no approval (for shell LaTeX searches, omit the backslash with fixed-string search, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool).",
     lines.length === 1 ? 'Do not retry that blocked request.' : 'Do not retry the blocked requests.',
+    ...(taskReminder ? [taskReminder] : []),
     continueInstruction
   ].join(' ');
 }
@@ -1563,7 +1627,7 @@ function buildAntigravityPolicyNote() {
   return [
     'Antigravity local tool and command policy:',
     '- Prefer your built-in file read, list, and search tools to explore the project; they need no approval inside this workspace.',
-    `- Shell commands are limited to single read-only inspection tools (${allowedCommands}) on paths inside the workspace, with no pipes, redirection, chaining, or substitution, and no write/exec flags (such as find -exec or -delete).`,
+    `- Shell commands are limited to single read-only inspection tools (${allowedCommands}) on paths inside the workspace, with no backslash (\\), !, %, $, backticks, pipes, redirection, chaining, or substitution, and no write/exec flags (such as find -exec or -delete). To search LaTeX commands, omit the backslash with fixed-string search (e.g. rg -F 'cite{smith}' main.tex) or use the read tool.`,
     '- File edits are allowed only inside the workspace in Auto mode, and not at all in Ask mode.'
   ].join('\n');
 }
@@ -1593,7 +1657,7 @@ function buildPromptBlocks(input = {}, initResult = {}) {
     } else if (typeof item?.data === 'string' && item.data.trim()) {
       base64 = item.data.replace(/\s+/g, '');
     } else if (typeof item?.path === 'string' && input.workspacePath) {
-      const verdict = evaluateMirrorWorkspacePath(item.path, input.workspacePath, { allowWorkspaceRoot: false });
+      const verdict = evaluateMirrorWorkspacePath(item.path, input.workspacePath, { allowWorkspaceRoot: false, allowEnvChars: true });
       if (verdict.ok && fs.existsSync(verdict.resolvedPath)) {
         base64 = fs.readFileSync(verdict.resolvedPath).toString('base64');
       }
@@ -2253,6 +2317,7 @@ async function runAntigravitySession(input = {}) {
               entry = {
                 id: `msg-${messageSeq}`,
                 key: messageKey,
+                cycle: promptCycle,
                 text: '',
                 completedEmitted: false
               };
@@ -2536,7 +2601,8 @@ async function runAntigravitySession(input = {}) {
       const declinedSnapshot = declinedInCycle;
       continuationCount += 1;
       promptCycle += 1;
-      const continuationText = buildAntigravityContinuationPrompt(declinedSnapshot, input.mode);
+      const originalUserTask = input.userTask !== undefined ? input.userTask : input.task;
+      const continuationText = buildAntigravityContinuationPrompt(declinedSnapshot, input.mode, originalUserTask);
       emitEvent(
         'antigravity.turn.continued',
         'A request was blocked; Antigravity was told why and continued.',
@@ -2564,13 +2630,15 @@ async function runAntigravitySession(input = {}) {
     client = null;
 
     const assistantMessage = Array.from(messagesByKey.values())
+      .filter(entry => entry.cycle === promptCycle)
       .map(entry => String(entry.text || '').trim())
       .filter(Boolean)
       .at(-1) || '';
 
     return {
       assistantMessage,
-      threadId: activeThreadId
+      threadId: activeThreadId,
+      continuationCount
     };
   } catch (rawError) {
     const mapped = mapAntigravityError(rawError);
@@ -2600,8 +2668,10 @@ module.exports = {
   ANTIGRAVITY_PROVIDER_ID,
   ANTIGRAVITY_PROVIDER_NAME,
   ANTIGRAVITY_THREAD_PREFIX,
+  buildAntigravityContinuationPrompt,
   buildAntigravityModelCatalog,
   decideAntigravityPermission,
+  describeDeclinedPermissionForPrompt,
   evaluateAntigravityCommand,
   evaluateMirrorWorkspacePath,
   evaluateWritingStyleBundlePath,

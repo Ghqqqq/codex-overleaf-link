@@ -103,6 +103,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     'codex.providers.delete',
     'codex.providers.antigravity.status',
     'codex.providers.antigravity.login',
+    'codex.providers.antigravity.login.cancel',
     'skills.list',
     'skills.install',
     'skills.remove',
@@ -364,6 +365,8 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       case 'mirror.invalidate':
         return 'safe_sync_retry';
       case 'codex.cancel':
+      case 'codex.providers.test.cancel':
+      case 'codex.providers.antigravity.login.cancel':
         return 'best_effort';
       case 'codex.run':
         return 'no_silent_retry';
@@ -447,11 +450,13 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       case 'mirror.status':
       case 'codex.models':
       case 'codex.providers.list':
+      case 'codex.providers.test.cancel':
       case 'codex.providers.upsert':
       case 'codex.providers.activate':
       case 'codex.providers.clear-secret':
       case 'codex.providers.delete':
       case 'codex.providers.antigravity.status':
+      case 'codex.providers.antigravity.login.cancel':
       case 'writing-style.get':
       case 'writing-style.set':
       case 'skills.list':

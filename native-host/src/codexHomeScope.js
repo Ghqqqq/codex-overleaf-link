@@ -4,7 +4,13 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { rebaseCodexConfigPaths } = require('./codexConfigPaths');
-const { AUTH_SOURCE_MARKER, copyInheritedAuth, removeMissingInheritedAuth } = require('./codexInheritedAuth');
+const {
+  AUTH_SOURCE_MARKER,
+  copyInheritedAuth,
+  isMissingPathError,
+  pathExists,
+  removeMissingInheritedAuth
+} = require('./codexInheritedAuth');
 const { getCodexOverleafSkillsRoot } = require('./localSkills');
 
 const HISTORY_DIRS = ['sessions', 'archived_sessions', 'history'];
@@ -87,7 +93,7 @@ function prepareScopedPluginCodexHome(env, options, home) {
 
 function synchronizeAuth(source, target) {
   if (isFile(source)) copyInheritedAuth(source, target);
-  else removeMissingInheritedAuth(source, target);
+  else if (!pathExists(source)) removeMissingInheritedAuth(source, target);
 }
 
 function normalizedIds(value) {
@@ -97,7 +103,7 @@ function normalizedIds(value) {
 function directoryIdentity(root) {
   let entries;
   try { entries = fs.readdirSync(root, { withFileTypes: true }); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  catch (error) { if (isMissingPathError(error)) return []; throw error; }
   return entries.filter(entry => entry.isDirectory() || (entry.isSymbolicLink()
     && isDirectory(path.join(root, entry.name)))).map(entry => {
     const location = path.join(root, entry.name);
@@ -111,14 +117,14 @@ function isReady(directory, key) {
     if (marker.version === 1 && marker.key === key && !fs.lstatSync(directory).isSymbolicLink()) return true;
     throw new Error('The plugin Codex scope has invalid ownership metadata.');
   } catch (error) {
-    if (error.code === 'ENOENT' && !fs.existsSync(directory)) return false;
+    if (isMissingPathError(error) && !pathExists(directory, { followSymlinks: false })) return false;
     throw error;
   }
 }
 
 function isFile(file) { try { return fs.statSync(file).isFile(); } catch { return false; } }
 function isDirectory(file) { try { return fs.statSync(file).isDirectory(); } catch { return false; } }
-function readOptionalFile(file) { try { return fs.readFileSync(file); } catch (error) { if (error.code === 'ENOENT') return Buffer.alloc(0); throw error; } }
+function readOptionalFile(file) { try { return fs.readFileSync(file); } catch (error) { if (isMissingPathError(error)) return Buffer.alloc(0); throw error; } }
 function digest(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
 
 module.exports = { prepareScopedPluginCodexHome };

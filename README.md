@@ -3,7 +3,7 @@
   <h1>Codex Overleaf Link</h1>
   <p><strong>Empower Overleaf with Codex and Antigravity.</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.7.1-blue" alt="version 2.7.1">
+    <img src="https://img.shields.io/badge/version-2.7.5-blue" alt="version 2.7.5">
     <img src="https://img.shields.io/badge/chrome-MV3-green" alt="chrome manifest v3">
     <img src="https://img.shields.io/badge/node-%3E%3D20-brightgreen" alt="node version">
     <a href="https://github.com/Ghqqqq/codex-overleaf-link/actions/workflows/test.yml"><img src="https://github.com/Ghqqqq/codex-overleaf-link/actions/workflows/test.yml/badge.svg" alt="tests"></a>
@@ -120,10 +120,10 @@ Install Codex Overleaf Link on this computer. Follow the install steps in https:
 ### Install with npm
 
 ```bash
-npm exec --yes codex-overleaf-link@2.7.1 -- install-managed
+npm exec --yes codex-overleaf-link@2.7.5 -- install-managed
 ```
 
-The installer sets up the native host and a managed copy of the extension, then prints the extension's folder.
+The installer sets up the native host and a managed copy of the extension, then prints the extension's folder. On macOS and Linux that folder is hidden, so the installer also creates a visible `~/Codex Overleaf Link Extension` shortcut to pick in Chrome.
 
 ### Finish in Chrome
 
@@ -134,13 +134,13 @@ In `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** an
 
 ```bash
 # macOS / Linux
-CODEX_OVERLEAF_REF=v2.7.1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Ghqqqq/codex-overleaf-link/v2.7.1/install.sh)"
+CODEX_OVERLEAF_REF=v2.7.5 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Ghqqqq/codex-overleaf-link/v2.7.5/install.sh)"
 ```
 
 ```powershell
 # Windows
-iwr https://raw.githubusercontent.com/Ghqqqq/codex-overleaf-link/v2.7.1/install.ps1 -OutFile install.ps1
-$env:CODEX_OVERLEAF_REF='v2.7.1'
+iwr https://raw.githubusercontent.com/Ghqqqq/codex-overleaf-link/v2.7.5/install.ps1 -OutFile install.ps1
+$env:CODEX_OVERLEAF_REF='v2.7.5'
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
@@ -198,7 +198,7 @@ Contributor notes on the architecture are in [docs/architecture](docs/architectu
 | Project mirrors | `~/.codex-overleaf/projects` | `%USERPROFILE%\.codex-overleaf\projects` |
 | Plugin Codex home | `~/.codex-overleaf/codex-home` | `%USERPROFILE%\.codex-overleaf\codex-home` |
 | Skills | `~/.codex-overleaf/skills` | `%USERPROFILE%\.codex-overleaf\skills` |
-| Antigravity sessions | `~/.codex-overleaf/antigravity/gemini` | `%USERPROFILE%\.codex-overleaf\antigravity\gemini` |
+| Antigravity sessions | `~/.codex-overleaf/antigravity/gemini/antigravity-cli` (plugin-owned; standalone `agy` keeps its own history under `~/.gemini`, which the plugin never touches) | `%USERPROFILE%\.codex-overleaf\antigravity\gemini\antigravity-cli` |
 | Providers and keys | `~/.codex-overleaf/providers.json`, `provider-secrets.json` | `%USERPROFILE%\.codex-overleaf\` |
 | Logs | `~/.codex-overleaf/native-host.log` | `%LOCALAPPDATA%\CodexOverleaf\native-host.log` |
 | Native Messaging manifest | Chrome: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.codex.overleaf.json` (macOS), `~/.config/google-chrome/NativeMessagingHosts/` (Linux); Chromium: `~/.config/chromium/NativeMessagingHosts/` | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.codex.overleaf` |
@@ -221,12 +221,12 @@ Source checkouts and release-zip installs are unmanaged; update them by hand. Ea
 
 | Task | Command |
 |---|---|
-| Install, repair or migrate | `npm exec --yes codex-overleaf-link@2.7.1 -- install-managed` |
-| Diagnose | `npm exec --yes codex-overleaf-link@2.7.1 -- doctor` |
-| Uninstall | `npm exec --yes codex-overleaf-link@2.7.1 -- uninstall-managed` |
-| Native host only, for an unmanaged extension | `npm exec --yes codex-overleaf-link@2.7.1 -- install-native` / `uninstall-native` |
+| Install, repair or migrate | `npm exec --yes codex-overleaf-link@2.7.5 -- install-managed` |
+| Diagnose | `npm exec --yes codex-overleaf-link@2.7.5 -- doctor` |
+| Uninstall | `npm exec --yes codex-overleaf-link@2.7.5 -- uninstall-managed` |
+| Native host only, for an unmanaged extension | `npm exec --yes codex-overleaf-link@2.7.5 -- install-native` / `uninstall-native` |
 
-`uninstall-managed` removes the native host registration, the bridge, the managed extension and its runtimes. Your history, settings, mirrors, keys and skills stay. To remove everything, clear the history under **Settings → All projects → Local data → Clear local history…**, uninstall, remove the extension in `chrome://extensions`, and delete `~/.codex-overleaf` and the `~/Codex Overleaf Link Extension` shortcut (on Windows, `%USERPROFILE%\.codex-overleaf` and `%LOCALAPPDATA%\CodexOverleaf`).
+`uninstall-managed` removes the native host registration, the bridge, the managed extension, its runtimes and the `~/Codex Overleaf Link Extension` shortcut that points to it. Your history, settings, mirrors, keys and skills stay. To remove everything, clear the history under **Settings → All projects → Local data → Clear local history…**, uninstall, remove the extension in `chrome://extensions`, and delete `~/.codex-overleaf` (on Windows, `%USERPROFILE%\.codex-overleaf` and `%LOCALAPPDATA%\CodexOverleaf`).
 
 <a name="faq-and-troubleshooting"></a>
 

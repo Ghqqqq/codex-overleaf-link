@@ -1,5 +1,25 @@
 # Changelog
 
+## v2.7.5 - 2026-11-30
+
+### Fixed
+
+- Projects with more than 32 MB of figures no longer fail to start a run. The project read stops adding assets at 28 MB in total, below the native host's limit, and lists the skipped assets as before.
+- Auto keeps exact edit tracking in projects with more than 120 documents, and when one unrelated row of Overleaf's file tree cannot be read. An edit to a file that is being renamed still waits.
+- Antigravity can search LaTeX source without shell escapes: a blocked command now names the characters that are not allowed and suggests a fixed-string search such as `rg -F 'cite{smith}'`. Files such as `100%.tex` can be read and edited, and `%VAR%` in commands is blocked.
+- When Antigravity continues after a blocked request, its answer comes from the last round only. A run that ends with no answer and no changes is reported as retryable instead of showing the first round's opening sentence.
+- Antigravity sign-in can be cancelled, and closing Settings during sign-in stops it, so you can sign in again right away.
+- Clear local history also clears the plugin's Codex and Antigravity session history on this computer and refuses while a task is running anywhere. Sign-in, keys, settings, rules and writing styles are kept.
+- Deleting an Antigravity conversation says where its history stays instead of describing an old Codex session.
+- A brief permission error while reading `~/.codex/auth.json` no longer removes the plugin's copy of your Codex sign-in.
+- Write in My Style resolves nested `\input` and `\include` from the main document's folder, as TeX does, before trying the including file's folder.
+- "You have the latest stable version" no longer looks like an error in Software Updates. Only failures are shown in red.
+
+### Changed
+
+- On macOS and Linux, `install-managed` creates a visible `~/Codex Overleaf Link Extension` shortcut to pick in Chrome's Load unpacked dialog, and `uninstall-managed` removes it.
+- `doctor` ends with the next command to run when something needs repair.
+
 ## v2.7.1 - 2026-11-28
 
 ### Fixed

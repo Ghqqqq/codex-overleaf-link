@@ -252,8 +252,39 @@ function formatDoctorHuman(body = {}) {
   if (Array.isArray(body.bridge?.errors) && body.bridge.errors.length) {
     lines.push(`Bridge errors: ${body.bridge.errors.join('; ')}`);
   }
+  for (const step of getDoctorNextSteps(body)) lines.push(`Next step: ${step}`);
 
   return `${lines.join('\n')}\n`;
+}
+
+// Human output only; the JSON shape stays unchanged for scripts.
+function getDoctorNextSteps(body = {}) {
+  const install = `npm exec --yes codex-overleaf-link@${PACKAGE_VERSION} -- install-managed`;
+  const reload = 'Reload Codex Overleaf Link in chrome://extensions, then refresh the Overleaf tab.';
+  const steps = [];
+  switch (body.status) {
+    case 'missing_install':
+    case 'invalid_manifest':
+    case 'invalid_bridge':
+    case 'missing_bridge':
+    case 'registration_unverified':
+      steps.push(`Repair the installation: ${install}`, reload);
+      break;
+    case 'native_stale':
+    case 'native_incompatible':
+      steps.push(`Install the matching native host: ${install}`, reload);
+      break;
+    case 'execution_failure':
+      steps.push(`Reinstall the native host: ${install}`,
+        'If it still fails, run doctor again with --json and include the output when you report the problem.');
+      break;
+    default:
+      break;
+  }
+  if (body.codex && body.codex.ok === false) {
+    steps.push('Install the Codex CLI (https://github.com/openai/codex) and sign in with `codex login`. The native host needs it even when you use Antigravity.');
+  }
+  return steps;
 }
 
 function normalizeDiagnosticPath(targetPath, options = {}) {

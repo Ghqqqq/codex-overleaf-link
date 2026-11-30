@@ -204,6 +204,11 @@
       instance.callbacks.onCancelTest?.();
       instance.busy = '';
     }
+    if (instance.busy === 'antigravity-login' || instance.antigravityState?.loggingIn) {
+      instance.antigravityState = { ...instance.antigravityState, loggingIn: false, error: '' };
+      instance.callbacks.onCancelAntigravityLogin?.({ reason: 'close' });
+      instance.busy = '';
+    }
     const secretInput = instance.root.querySelector('[data-provider-field="apiKey"]');
     if (secretInput) secretInput.value = '';
     instance.secretAction = 'unchanged';
@@ -637,16 +642,20 @@
       && instance.catalog.providers.some(provider => provider.id === 'antigravity');
   }
 
+  function isAntigravityLoggingIn(instance) {
+    return Boolean(instance.antigravityState?.loggingIn || instance.busy === 'antigravity-login');
+  }
+
   function canAntigravityLogin(instance) {
     const state = instance.antigravityState || {};
-    return isAntigravitySelectable(instance) && !state.loggingIn && !state.loading && state.status?.installed !== false;
+    return isAntigravitySelectable(instance) && !isAntigravityLoggingIn(instance) && !state.loading && state.status?.installed !== false;
   }
 
   function canAntigravityActivate(instance) {
     const state = instance.antigravityState || {};
     return isAntigravitySelectable(instance)
       && instance.callbacks.hasCurrentProject?.() !== false
-      && !state.loggingIn
+      && !isAntigravityLoggingIn(instance)
       && !state.loading
       && state.status?.installed === true && state.status.signedIn === true;
   }
@@ -663,7 +672,7 @@
     const tx = instance.tx;
     const state = instance.antigravityState || {};
     const status = state.status;
-    if (state.loggingIn) {
+    if (isAntigravityLoggingIn(instance)) {
       return {
         tone: 'progress',
         title: tx('Signing in with Google…', '正在使用 Google 登录…'),
@@ -720,11 +729,12 @@
     const state = instance.antigravityState || {};
     const active = getCurrentProjectProviderId(instance) === 'antigravity';
     const summary = describeAntigravityStatus(instance);
+    const loggingIn = isAntigravityLoggingIn(instance);
     const loginEnabled = canAntigravityLogin(instance);
     const activateEnabled = canAntigravityActivate(instance);
-    const refreshDisabled = state.loading || state.loggingIn;
+    const refreshDisabled = state.loading || loggingIn;
     const needsSignIn = Boolean(state.status?.installed === true && state.status?.signedIn !== true);
-    const loginLabel = state.loggingIn
+    const loginLabel = loggingIn
       ? tx('Signing in…', '正在登录…')
       : tx('Sign in with Google', '使用 Google 登录');
     const activateTitle = activateEnabled ? ''
@@ -752,7 +762,9 @@
         </div>
         <div class="codex-provider-test-controls">
           <button type="button" class="${needsSignIn ? 'codex-provider-primary-button' : 'codex-provider-secondary-button'}" data-provider-action="antigravity-login"${loginEnabled ? '' : ' disabled'}>${escapeHtml(loginLabel)}</button>
-          <button type="button" class="codex-provider-inline-button" data-provider-action="antigravity-refresh"${refreshDisabled ? ' disabled' : ''}>${escapeHtml(tx('Refresh status', '刷新状态'))}</button>
+          ${loggingIn
+            ? `<button type="button" class="codex-provider-secondary-button" data-provider-action="cancel-antigravity-login">${escapeHtml(tx('Cancel sign-in', '取消登录'))}</button>`
+            : `<button type="button" class="codex-provider-inline-button" data-provider-action="antigravity-refresh"${refreshDisabled ? ' disabled' : ''}>${escapeHtml(tx('Refresh status', '刷新状态'))}</button>`}
         </div>
       </div>
       <p class="codex-provider-help">${escapeHtml(tx(
@@ -936,6 +948,13 @@
     }
     if (action === 'antigravity-login') {
       if (canAntigravityLogin(instance)) instance.callbacks.onAntigravityLogin?.();
+      return;
+    }
+    if (action === 'cancel-antigravity-login') {
+      instance.antigravityState = { ...instance.antigravityState, loggingIn: false, error: '' };
+      instance.callbacks.onCancelAntigravityLogin?.();
+      setBusy(instance, '', '');
+      setStatus(instance, { tone: '', title: instance.tx('Sign-in cancelled', '已取消登录') });
       return;
     }
     if (action === 'antigravity-refresh') {
@@ -1202,11 +1221,17 @@
   }
 
   function setBusy(instance, kind, message) {
+    const previousBusy = instance.busy;
     instance.busy = kind || '';
     if (message) {
       setStatus(instance, { tone: kind === 'failed' ? 'failed' : 'progress', title: message });
     } else if (!kind) {
       setStatus(instance, { tone: '', title: '' });
+    }
+    if ((previousBusy === 'antigravity-login' || instance.busy === 'antigravity-login')
+      && instance.root && !instance.root.hidden && !instance.templatePicker
+      && getSelectedProvider(instance)?.kind === 'antigravity') {
+      renderDetail(instance);
     }
     syncTestAction(instance);
     refreshModelStatuses(instance);
@@ -1224,12 +1249,12 @@
         element.disabled = true;
       } else if (element.matches('[data-provider-action="close"]')) {
         element.disabled = false;
-      } else if (element.matches('[data-provider-action="cancel-test"]')) {
+      } else if (element.matches('[data-provider-action="cancel-test"], [data-provider-action="cancel-antigravity-login"]')) {
         element.disabled = false;
       } else if (element.matches('[data-provider-action="antigravity-login"]')) {
         element.disabled = busy || !canAntigravityLogin(instance);
       } else if (element.matches('[data-provider-action="antigravity-refresh"]')) {
-        element.disabled = busy || Boolean(instance.antigravityState?.loading || instance.antigravityState?.loggingIn);
+        element.disabled = busy || Boolean(instance.antigravityState?.loading || isAntigravityLoggingIn(instance));
       } else if (element.matches('[data-provider-action="activate-antigravity"]')) {
         element.disabled = busy || !canAntigravityActivate(instance);
       } else if (element.matches('[data-provider-action="save"], [data-provider-action="save-use"]')) {

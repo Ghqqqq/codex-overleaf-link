@@ -25,6 +25,7 @@ const { createInstallRestorePoint } = require('./managedInstallRecovery');
 const { settleReinstalledUpdate } = require('./updateManager');
 
 const MANAGED_BY = 'codex-overleaf-link';
+const VISIBLE_EXTENSION_LINK_NAME = 'Codex Overleaf Link Extension';
 const EXTENSION_MARKER = '.codex-overleaf-managed-extension.json';
 const NATIVE_MARKER = '.codex-overleaf-managed-native.json';
 
@@ -149,6 +150,12 @@ function installManagedDistribution(options = {}) {
   const warnings = [];
   try { safeRemove(extensionRollback); } catch (_) { warnings.push('Previous extension cleanup is incomplete.'); }
   try { restorePoint.finish(); } catch (_) { warnings.push('Previous Native installation cleanup is incomplete.'); }
+  const defaultManagedRoot = resolveForPlatform(getDefaultManagedRoot({ platform, env }), platformPath);
+  const visibleLink = options.visibleExtensionLink === false
+    || (options.visibleExtensionLink !== true && managedRoot !== defaultManagedRoot)
+    ? { path: '' }
+    : ensureVisibleExtensionLink(resolveVisibleExtensionLink(env, platform), extensionRoot);
+  if (visibleLink.warning) warnings.push(visibleLink.warning);
 
   return {
     ok: true,
@@ -159,7 +166,8 @@ function installManagedDistribution(options = {}) {
     managedRoot,
     extensionRoot,
     nativeRoot,
-    loadUnpackedPath: extensionRoot,
+    loadUnpackedPath: visibleLink.path || extensionRoot,
+    ...(visibleLink.path ? { visibleExtensionLink: visibleLink.path } : {}),
     allowedOrigin: buildAllowedOrigin(extensionId),
     ...(warnings.length ? { warning: warnings.join(' ') } : {})
   };
@@ -317,6 +325,11 @@ function uninstallManagedDistribution(options = {}) {
   }
   if (manifestOwned()) fs.rmSync(registration.manifestPath, { force: true });
   if (bridgeOwned()) fs.rmSync(bridgePath, { force: true });
+  const visibleLink = resolveVisibleExtensionLink(env, platform);
+  let visibleExtensionLinkRemoved = false;
+  if (visibleLink && linkPointsTo(visibleLink, extensionRoot)) {
+    try { fs.unlinkSync(visibleLink); visibleExtensionLinkRemoved = true; } catch (_) { /* leave a shortcut we cannot remove */ }
+  }
   safeRemove(extensionRoot);
   safeRemove(nativeRoot);
   try {
@@ -326,7 +339,46 @@ function uninstallManagedDistribution(options = {}) {
   } catch (_error) {
     // Managed roots are already removed; leave harmless metadata when another process owns it.
   }
-  return { ok: true, managedRoot, extensionRoot, nativeRoot, removed: true };
+  return { ok: true, managedRoot, extensionRoot, nativeRoot, removed: true,
+    ...(visibleExtensionLinkRemoved ? { visibleExtensionLinkRemoved: visibleLink } : {}) };
+}
+
+// Chrome's Load unpacked picker hides dot-folders on macOS and Linux, so the
+// installer offers the same visible shortcut that install.sh creates.
+function resolveVisibleExtensionLink(env = process.env, platform = process.platform) {
+  if (platform !== 'darwin' && platform !== 'linux') return '';
+  const explicit = String(env.CODEX_OVERLEAF_EXTENSION_LINK || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const home = String(env.HOME || '').trim() || os.homedir();
+  return home ? path.join(home, VISIBLE_EXTENSION_LINK_NAME) : '';
+}
+
+function linkPointsTo(linkPath, target) {
+  try {
+    if (!fs.lstatSync(linkPath).isSymbolicLink()) return false;
+    return path.resolve(path.dirname(linkPath), fs.readlinkSync(linkPath)) === path.resolve(target);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Only a missing path is replaced. A real folder, a file or a shortcut that
+// points elsewhere belongs to the user and is left alone.
+function ensureVisibleExtensionLink(linkPath, extensionRoot) {
+  if (!linkPath) return { path: '' };
+  try {
+    if (linkPointsTo(linkPath, extensionRoot)) return { path: linkPath };
+    try {
+      fs.lstatSync(linkPath);
+      return { path: '', warning: 'The visible extension shortcut was not created because this path already exists: ' + linkPath };
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    fs.symlinkSync(extensionRoot, linkPath, 'dir');
+    return { path: linkPath };
+  } catch (_) {
+    return { path: '', warning: 'The visible extension shortcut could not be created: ' + linkPath };
+  }
 }
 
 // Older installs lack ownership metadata. Compare the existing launcher's

@@ -362,6 +362,9 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
   }
   throwIfAborted(signal);
 
+  const antigravityContinued = isAntigravity && Number(runnerResult?.continuationCount) > 0;
+  const finalAssistantMessage = cleanAssistantMessage(runnerResult?.assistantMessage);
+
   if (params.mode === 'ask') {
     emitCodexEvent(emit, 'overleaf.sync.changes', 'Ask mode finished without Overleaf writeback', {
       changedCount: 0,
@@ -371,11 +374,14 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
       ignoredChangedCount: rawSyncChanges.length,
       ignoredUnsupportedCount: unsupportedChanges.length
     }, rawSyncChanges.length || unsupportedChanges.length ? 'warning' : 'completed');
+    if (antigravityContinued && !finalAssistantMessage) {
+      throw createAntigravityNoUsableResultError(params.locale);
+    }
     return reduceTaskResult({
       status: 'completed',
       projectId: mirror.projectKey,
       workspacePath: mirror.workspacePath,
-      assistantMessage: cleanAssistantMessage(runnerResult?.assistantMessage),
+      assistantMessage: finalAssistantMessage,
       threadId: runnerResult?.threadId || '',
       syncChanges: [],
       unsupportedChanges: []
@@ -395,11 +401,18 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     }
     return change;
   });
+  const hasDeliverableChanges = syncChanges.length > 0 || unsupportedChanges.length > 0;
+  if (antigravityContinued && !finalAssistantMessage && !hasDeliverableChanges) {
+    throw createAntigravityNoUsableResultError(params.locale);
+  }
+  const resolvedAssistantMessage = antigravityContinued && !finalAssistantMessage && hasDeliverableChanges
+    ? buildAntigravityMissingSummaryMessage(params.locale)
+    : finalAssistantMessage;
   const response = reduceTaskResult({
     status: 'completed',
     projectId: mirror.projectKey,
     workspacePath: mirror.workspacePath,
-    assistantMessage: cleanAssistantMessage(runnerResult?.assistantMessage),
+    assistantMessage: resolvedAssistantMessage,
     threadId: runnerResult?.threadId || '',
     syncChanges,
     unsupportedChanges
@@ -1533,6 +1546,22 @@ function isUnsupportedDeveloperInstructionsError(error) {
 }
 
 const cleanAssistantMessage = value => String(value || '').trim();
+
+function createAntigravityNoUsableResultError(locale) {
+  const error = new Error(
+    locale === 'zh'
+      ? 'Antigravity 在权限拦截后续写阶段未生成回复，也未产生可用改动。'
+      : 'Antigravity ended the continuation turn with no assistant response and no workspace changes.'
+  );
+  error.code = 'codex_no_usable_result';
+  return error;
+}
+
+function buildAntigravityMissingSummaryMessage(locale) {
+  return locale === 'zh'
+    ? 'Antigravity 已修改文件，但未生成文字总结。'
+    : 'Antigravity changed files but did not write a summary.';
+}
 
 module.exports = {
   applyCodexSkillIsolation,

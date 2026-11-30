@@ -13,6 +13,7 @@
       tx,
       showPluginToast,
       showPluginConfirm,
+      sendBackgroundNative,
       callPageBridge,
       getCurrentProjectId,
       saveState,
@@ -94,6 +95,32 @@
       .finally(() => clearTimeout(timer));
   }
 
+  function classifyNativeClearFailure(failure) {
+    if (!failure) {
+      return { kind: 'unreachable' };
+    }
+    const err = failure.error && typeof failure.error === 'object' ? failure.error : failure;
+    const code = String(err?.code || '').trim();
+    const message = String(err?.message || '').trim();
+    if (code === 'history_clear_busy' || code === 'project_locked' || code === 'update_applying') {
+      return { kind: 'busy', code, message };
+    }
+    if (
+      code === 'method_not_found'
+      || code === 'native_connection_failed'
+      || code === 'native_bridge_unavailable'
+      || code === 'native_request_timeout'
+      || code === 'native_update_required'
+      || err?.requestDispatched === false
+    ) {
+      return { kind: 'unreachable', code, message };
+    }
+    if (!code && !Object.prototype.hasOwnProperty.call(failure, 'ok') && /receiving end does not exist|extension context invalidated|message port closed|disconnected|not connected|connectnative|native messaging host|unreachable|unknown method|method_not_found/i.test(message)) {
+      return { kind: 'unreachable', code, message };
+    }
+    return { kind: 'error', code, message };
+  }
+
   async function clearAllHistoryWithConfirm() {
     if (getCurrentRunView()) {
       showPluginToast(tx('A run is in progress — wait for it to finish (or cancel it) before clearing history.', '有任务正在运行——请先等它结束（或取消）再清空历史。'));
@@ -102,8 +129,8 @@
     const confirmed = await showPluginConfirm({
       title: tx('Clear local history?', '清理本地历史？'),
       message: tx(
-        'This permanently removes saved conversations, run and change records, undo information, and recent-project entries for ALL projects in this browser. Overleaf project files will not be deleted or reverted. Project settings and rules are kept. Removed history cannot be recovered.',
-        '将永久清理当前浏览器中所有项目的对话、运行与修改记录、撤销信息及最近项目条目。Overleaf 项目文件不会被删除或还原，项目设置与规则会保留。清理后的历史无法恢复。'
+        'This permanently removes saved conversations, run and change records, undo data, recent projects for ALL projects in this browser, and the plugin\'s local Codex and Antigravity session history on this computer. Overleaf project files are not deleted or reverted. Sign-in, keys, project settings, rules, and writing styles are kept. Removed history cannot be recovered.',
+        '将永久清理当前浏览器中所有项目的对话、运行与修改记录、撤销数据、最近项目，以及插件在本机保存的 Codex 与 Antigravity 会话历史。Overleaf 项目文件不会被删除或还原；登录状态、密钥、项目设置、规则与写作风格均会保留。清理后的历史无法恢复。'
       ),
       confirmLabel: tx('Clear local history', '清理本地历史'),
       destructive: true
@@ -112,6 +139,42 @@
       return;
     }
     if (getCurrentRunView()) {
+      showPluginToast(tx('A run started while confirmation was open. Finish or cancel it before clearing history.', '确认期间有任务开始运行，请先完成或取消任务后再清理历史。'));
+      return;
+    }
+    let nativeUnreachable = false;
+    if (typeof sendBackgroundNative === 'function') {
+      let nativeFailure = null;
+      try {
+        const nativeResponse = await sendBackgroundNative({
+          method: 'codex.history.clearPlugin',
+          params: { scope: 'all' }
+        });
+        if (!nativeResponse?.ok) {
+          nativeFailure = classifyNativeClearFailure(nativeResponse);
+        }
+      } catch (error) {
+        nativeFailure = classifyNativeClearFailure(error);
+      }
+      if (nativeFailure) {
+        if (nativeFailure.kind === 'busy') {
+          showPluginToast(tx(
+            'A task is running in another tab or project — wait for it to finish (or cancel it) before clearing history.',
+            '有任务正在其他标签页或项目中运行——请先等它结束（或取消）再清理历史。'
+          ), { status: 'warning', sticky: true });
+          return;
+        }
+        if (nativeFailure.kind !== 'unreachable') {
+          const detail = nativeFailure.message || tx('The local host reported an error.', '本地主机返回了错误。');
+          showPluginToast(tx(`Could not clear local history: ${detail}`, `清理本地历史失败：${detail}`), { status: 'warning', sticky: true });
+          return;
+        }
+        nativeUnreachable = true;
+      }
+    } else {
+      nativeUnreachable = true;
+    }
+    if (nativeUnreachable && getCurrentRunView()) {
       showPluginToast(tx('A run started while confirmation was open. Finish or cancel it before clearing history.', '确认期间有任务开始运行，请先完成或取消任务后再清理历史。'));
       return;
     }
@@ -156,9 +219,21 @@
     applyStateToPanel();
     refreshStorageUsageSummary();
     void renderAuditHistoryPanel();
-    showPluginToast(cleanupErrors.length
-      ? tx(`Saved history was removed, but cleanup or blank-session saving needs attention: ${cleanupErrors.join('; ')}`, `已删除保存的历史，但清理或空白会话保存仍有问题：${cleanupErrors.join('；')}`)
-      : tx('Local history cleared. Overleaf files are unchanged.', '本地历史已清理，Overleaf 文件保持不变。'));
+    if (nativeUnreachable) {
+      showPluginToast(cleanupErrors.length
+        ? tx(
+          `Browser history was removed, but the agent history on this computer was not cleared and blank-session saving needs attention: ${cleanupErrors.join('; ')}`,
+          `已清理浏览器中的历史，但本机上的代理历史未清理，且后续保存仍有问题：${cleanupErrors.join('；')}`
+        )
+        : tx(
+          'Browser history cleared, but the agent history on this computer was not cleared because the local host was unreachable or out of date.',
+          '浏览器中的历史已清理，但无法连接本地主机或本地主机版本较旧，本机上的代理历史未清理。'
+        ), { status: 'warning', sticky: true });
+    } else {
+      showPluginToast(cleanupErrors.length
+        ? tx(`Saved history was removed, but cleanup or blank-session saving needs attention: ${cleanupErrors.join('; ')}`, `已删除保存的历史，但清理或空白会话保存仍有问题：${cleanupErrors.join('；')}`)
+        : tx('Local history cleared. Overleaf files are unchanged.', '本地历史已清理，Overleaf 文件保持不变。'));
+    }
     getPanel()?.querySelector('[data-task]')?.focus();
   }
 

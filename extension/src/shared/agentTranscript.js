@@ -930,7 +930,9 @@
         : textFor(locale, '已拦截：命令不在只读命令列表中。', 'Blocked: command is not in the read-only command list.');
     }
     if (reason === 'command_shell_operator_forbidden') {
-      return textFor(locale, '已拦截：不允许使用管道、重定向或变量展开等 shell 操作符。', 'Blocked: shell operators are not allowed.');
+      return textFor(locale,
+        '已拦截：命令里不能有反斜杠 \\、!、%、$、管道、重定向或命令串联。搜索 LaTeX 命令时去掉反斜杠，用固定字符串搜索，例如 rg -F \'cite{\'。',
+        'Blocked: commands cannot contain a backslash (\\), !, %, $, pipes, redirection or chaining. To search LaTeX commands, drop the backslash and use a fixed-string search such as rg -F \'cite{\'.');
     }
     if (reason === 'command_argument_forbidden') {
       return commandName
@@ -1383,6 +1385,15 @@
           '请打开技术详情查看错误。Codex 的回答仍保留在会话中。',
           'Open Technical Details to inspect the error. Codex\'s answer is preserved in the conversation.'),
         failureCode: null  // post-processing path; the real error already attached its own structured failure
+      };
+    }
+    // Native reports an empty Antigravity continuation as a retryable no-result
+    // run; keep that code so the Edit & resend recovery stays available.
+    if (antigravityContext && String(context.code || '').trim() === 'codex_no_usable_result') {
+      return {
+        conclusion: textFor(locale, 'Antigravity 在请求被拦截后没有给出回答，也没有修改文件。', 'Antigravity gave no answer and made no changes after a blocked request.'),
+        nextStep: textFor(locale, '请编辑后重新发送，或换个说法让它改用内置的读取工具。', 'Edit and resend, or rephrase the request so it uses its built-in read tools.'),
+        failureCode: 'codex_no_usable_result'
       };
     }
     if (antigravityContext) {

@@ -9,7 +9,9 @@
 
   const ZIP_FETCH_TIMEOUT_MS = 30000;
   const MAX_BINARY_FILE_BYTES = 10 * 1024 * 1024;
-  const MAX_BINARY_TOTAL_BYTES = 80 * 1024 * 1024;
+  // Keep below Native's 32 MiB decoded project-binary quota (nativeQuotas.js),
+  // so oversized projects skip assets instead of failing the whole request.
+  const MAX_BINARY_TOTAL_BYTES = 28 * 1024 * 1024;
 
   function create(deps = {}) {
     const window = deps.window || (typeof globalThis !== 'undefined' ? globalThis : {});
@@ -949,9 +951,20 @@
               offset += 46 + fileNameLength + extraLength + commentLength;
               continue;
             }
-            binaryBytes += uncompressedSize;
           }
           const contentBytes = await readZipEntryBytes(view, bytes, localHeaderOffset, compressedSize, compressionMethod);
+          if (!isText) {
+            // Count the bytes actually extracted; the declared ZIP size is untrusted.
+            const actualSize = contentBytes.byteLength;
+            const reason = actualSize > MAX_BINARY_FILE_BYTES ? 'binary_file_too_large'
+              : binaryBytes + actualSize > MAX_BINARY_TOTAL_BYTES ? 'binary_project_too_large' : '';
+            if (reason) {
+              skipped.push({ path, reason, size: actualSize });
+              offset += 46 + fileNameLength + extraLength + commentLength;
+              continue;
+            }
+            binaryBytes += actualSize;
+          }
           if (isText) {
             file.content = decoder.decode(contentBytes);
           } else {

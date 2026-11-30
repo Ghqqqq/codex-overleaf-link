@@ -129,7 +129,7 @@ Ordinary runs with no focus and no scope restriction continue to use the origina
 
 | Scope | Method families and exceptions |
 | --- | --- |
-| Covered by both the Content and background required sets | `codex.run/steer`, `task.run`, mirror `sync/patchFiles/confirmWriteback/invalidate/scanSensitive`, the nine current `codex.providers.*` methods (including `codex.providers.antigravity.status` and `codex.providers.antigravity.login`), `codex.history.clearPlugin`, `skills.list/install/remove`, `writing-style.get/set`, `codex.thread.fork`, `asset.readChunk/release` |
+| Covered by both the Content and background required sets | `codex.run/steer`, `task.run`, mirror `sync/patchFiles/confirmWriteback/invalidate/scanSensitive`, the ten current `codex.providers.*` methods (including `codex.providers.antigravity.status`, `codex.providers.antigravity.login` and `codex.providers.antigravity.login.cancel`), `codex.history.clearPlugin`, `skills.list/install/remove`, `writing-style.get/set`, `codex.thread.fork`, `asset.readChunk/release` |
 | Additional entries in the Content gate | `mirror.status`, `codex.models`; the background puts these in the recoverable set |
 | Additional entries in the background required set | `task.confirm`; current Native returns that Suggest mode has been removed |
 | Background recoverable set | `bridge.ping`, `mirror.status`, `codex.models`, `codex.cancel`; without evidence, the required rule does not block them; with evidence, classification rules still apply |

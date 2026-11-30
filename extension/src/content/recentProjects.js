@@ -760,6 +760,8 @@
       });
       if (!response || !response.ok) {
         showPluginToast(tr('deleteSessionHistoryFailedToast', { message: (response && response.error && response.error.message) || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true });
+      } else if (response.result && response.result.skipped && response.result.reason === 'external_agent_history') {
+        showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'info' });
       } else if (response.result && response.result.skipped) {
         showPluginToast(tr('deleteSessionNoThreadToast'), { status: 'info' });
       } else {

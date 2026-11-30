@@ -34,6 +34,8 @@
       testOperationId: '',
       antigravityStatusGeneration: 0,
       antigravityLoggingIn: false,
+      antigravityLoginOperationId: '',
+      boundSettingsDialog: null,
       channel: null,
       dialog: null
     };
@@ -69,6 +71,7 @@
         onSelectAntigravity: () => refreshAntigravityStatus(instance),
         onAntigravityRefresh: () => refreshAntigravityStatus(instance, { force: true }),
         onAntigravityLogin: () => loginAntigravity(instance),
+        onCancelAntigravityLogin: options => cancelAntigravityLogin(instance, options),
         onReload: () => open(instance, { refresh: true })
       }
     });
@@ -80,6 +83,7 @@
       refreshLocale: () => instance.dialog.refreshLocale?.(),
       refreshAntigravityStatus: options => refreshAntigravityStatus(instance, options),
       loginAntigravity: () => loginAntigravity(instance),
+      cancelAntigravityLogin: options => cancelAntigravityLogin(instance, options),
       activateAntigravity: () => activateAntigravity(instance),
       ensureLoaded: () => ensureLoaded(instance),
       getRunSelection: providerId => instance.loaded
@@ -98,13 +102,24 @@
     const settings = instance.getSettingsPanelInstance();
     const host = settings?.openProviderPage?.() || null;
     const preserveDraft = Boolean(host && instance.dialog.isOpen());
-    if (host) settings.setProviderCloseGuard?.(async () => {
-      if (!instance.dialog.isOpen()) return true;
-      // A native confirmation must be opened from a visible provider section,
-      // even when the user has since navigated to another settings category.
-      if (instance.dialog.hasUnsavedChanges()) settings.openProviderPage();
-      return instance.dialog.close();
-    });
+    if (host) {
+      settings.setProviderCloseGuard?.(async () => {
+        if (!instance.dialog.isOpen()) return true;
+        // A native confirmation must be opened from a visible provider section,
+        // even when the user has since navigated to another settings category.
+        if (instance.dialog.hasUnsavedChanges()) settings.openProviderPage();
+        return instance.dialog.close();
+      });
+      const outerDialog = host.closest?.('dialog') || null;
+      if (outerDialog && instance.boundSettingsDialog !== outerDialog) {
+        instance.boundSettingsDialog = outerDialog;
+        outerDialog.addEventListener?.('close', () => {
+          if (instance.antigravityLoggingIn) {
+            void cancelAntigravityLogin(instance, { reason: 'close' });
+          }
+        });
+      }
+    }
     instance.dialog.open(instance.catalog, { container: host, preserveDraft });
     if (preserveDraft && !options.refresh) return;
     instance.dialog.setBusy('loading', instance.tx('Loading providers…', '正在加载模型服务…'));
@@ -545,22 +560,44 @@
     }
   }
 
+  function isCancelledAntigravityLoginResult(result) {
+    return result?.cancelled === true || result?.error?.code === 'antigravity_login_cancelled';
+  }
+
   async function loginAntigravity(instance) {
     if (!isAntigravitySupported(instance) || instance.antigravityLoggingIn) {
       return null;
     }
+    const operationId = crypto.randomUUID();
     instance.antigravityLoggingIn = true;
-    instance.dialog.setAntigravityStatus?.({ loggingIn: true, error: '' });
+    instance.antigravityLoginOperationId = operationId;
+    instance.antigravityStatusGeneration += 1;
+    instance.dialog.setAntigravityStatus?.({ loading: false, loggingIn: true, error: '' });
     instance.dialog.setBusy(
       'antigravity-login',
       instance.tx('Waiting for Google sign-in in your browser…', '正在浏览器中等待 Google 登录…')
     );
     try {
-      const loginResult = await request(instance, 'codex.providers.antigravity.login', {});
+      const loginResult = await request(instance, 'codex.providers.antigravity.login', { operationId });
+      if (instance.antigravityLoginOperationId !== operationId) {
+        return null;
+      }
       instance.antigravityLoggingIn = false;
+      instance.antigravityLoginOperationId = '';
       instance.dialog.setBusy('', '');
+      if (isCancelledAntigravityLoginResult(loginResult)) {
+        instance.dialog.setAntigravityStatus?.({ loggingIn: false, error: '' });
+        instance.dialog.setStatus({
+          tone: '',
+          title: instance.tx('Sign-in cancelled', '已取消登录')
+        });
+        return loginResult;
+      }
       instance.dialog.setAntigravityStatus?.({ loggingIn: false, loaded: true, status: loginResult, error: '' });
       const refreshed = await refreshAntigravityStatus(instance).catch(() => loginResult);
+      if (instance.antigravityLoggingIn) {
+        return refreshed;
+      }
       if (refreshed?.signedIn === true) {
         instance.dialog.setStatus({
           tone: 'success',
@@ -584,12 +621,57 @@
       }
       return refreshed;
     } catch (error) {
+      if (instance.antigravityLoginOperationId !== operationId) {
+        return null;
+      }
       instance.antigravityLoggingIn = false;
+      instance.antigravityLoginOperationId = '';
+      if (error?.code === 'antigravity_login_cancelled') {
+        instance.dialog.setBusy('', '');
+        instance.dialog.setAntigravityStatus?.({ loggingIn: false, error: '' });
+        instance.dialog.setStatus({
+          tone: '',
+          title: instance.tx('Sign-in cancelled', '已取消登录')
+        });
+        return null;
+      }
       instance.dialog.setAntigravityStatus?.({ loggingIn: false });
       await refreshAntigravityStatus(instance).catch(() => {});
+      if (instance.antigravityLoggingIn) {
+        return null;
+      }
       const message = formatError(instance, error);
       instance.dialog.setBusy('failed', message);
       instance.dialog.setStatus({ tone: 'failed', title: message });
+      return null;
+    } finally {
+      if (instance.antigravityLoginOperationId === operationId) {
+        instance.antigravityLoginOperationId = '';
+        instance.antigravityLoggingIn = false;
+      }
+    }
+  }
+
+  async function cancelAntigravityLogin(instance, options = {}) {
+    const operationId = instance.antigravityLoginOperationId;
+    const wasLoggingIn = instance.antigravityLoggingIn || Boolean(operationId);
+    instance.antigravityLoginOperationId = '';
+    instance.antigravityLoggingIn = false;
+    instance.dialog.setAntigravityStatus?.({ loggingIn: false, loading: false, error: '' });
+    instance.dialog.setBusy('', '');
+    if (wasLoggingIn && options?.reason !== 'close') {
+      instance.dialog.setStatus({
+        tone: '',
+        title: instance.tx('Sign-in cancelled', '已取消登录')
+      });
+    }
+    if (!operationId) {
+      return null;
+    }
+    try {
+      return await request(instance, 'codex.providers.antigravity.login.cancel', { operationId });
+    } catch (_error) {
+      // Closing or cancelling remains immediate even if Native disconnected.
       return null;
     }
   }
@@ -851,6 +933,7 @@
       antigravity_auth_required: instance.tx('Sign in with Google in Antigravity before activating or loading models.', '请先在 Antigravity 中完成 Google 登录，再启用或加载模型。'),
       antigravity_unsupported_operation: instance.tx('This operation is not supported while Antigravity is selected.', '使用 Antigravity 时不支持此操作。'),
       antigravity_login_timeout: instance.tx('Google sign-in for Antigravity timed out. Click Sign in with Google to try again.', 'Antigravity 的 Google 登录超时，请重新点击“使用 Google 登录”。'),
+      antigravity_login_cancelled: instance.tx('Sign-in cancelled', '已取消登录'),
       antigravity_login_failed: instance.tx('Google sign-in for Antigravity failed. Check your browser and network, then retry.', 'Antigravity 的 Google 登录失败，请检查浏览器和网络后重试。'),
       antigravity_status_failed: instance.tx('Could not check Antigravity status. Confirm agy works locally and refresh status.', '无法检查 Antigravity 状态，请确认本机可以运行 agy 后刷新状态。'),
       antigravity_models_unavailable: instance.tx('Antigravity could not load the Gemini model list. Check sign-in status and retry.', 'Antigravity 无法加载 Gemini 模型列表，请检查登录状态后重试。'),
