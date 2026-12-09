@@ -80,12 +80,17 @@
     [
       // file:// URLs with two or three slashes after the scheme.
       'file:\\/{2,3}' + PATH_BODY,
-      // Windows UNC: \\server\share\path  or //server/share/path
-      '(?:\\\\\\\\|\\/\\/)[A-Za-z0-9._-]+(?:[\\\\\\/][A-Za-z0-9._$-]+)+',
-      // Windows drive letter: C:\path  or  C:/path
-      '[A-Za-z]:[\\\\\\/]' + PATH_BODY,
-      // Unix absolute path under a known top-level directory.
-      '\\/(?:' + UNIX_TOPLEVELS.join('|') + ')\\/' + PATH_BODY,
+      // Windows UNC: \\server\share\path  or //server/share/path (not URL scheme ://)
+      '(?:\\\\\\\\|(?<!:)\\/\\/)[A-Za-z0-9._-]+(?:[\\\\\\/][A-Za-z0-9._$-]+)+',
+      // Windows drive letter: C:\path  or  C:/path (not trailing letter of a URI scheme like https://)
+      '(?<![A-Za-z0-9_])[A-Za-z]:[\\\\\\/]' + PATH_BODY,
+      // Unix absolute path under a known top-level directory. Block only URL
+      // authority/path context (e.g. https://example.com/home/x, excluding
+      // authority "file" such as vscode://file/Users/...) and project-relative
+      // paths (e.g. chapters/var/a.tex), while still redacting absolute paths
+      // with an unlisted prefix (/System/Volumes/..., /data/home/...) and paths
+      // attached to flags or punctuation (-I/Users/..., -L/home/..., =/Users/...).
+      '(?<!:\\/\\/(?!file(?:\\/|$))[^\\s)\\]`"\'?#=]*)(?<!(?:^|[^A-Za-z0-9._\\/-])[A-Za-z0-9_.][A-Za-z0-9._\\/-]*)\\/(?:' + UNIX_TOPLEVELS.join('|') + ')\\/' + PATH_BODY,
       // Local Codex workspace marker — appears with or without a leading
       // slash; e.g.  /home/x/.codex-overleaf/projects/p1 or  ./.codex-
       // overleaf/projects/p1. The Unix branch above already handles the

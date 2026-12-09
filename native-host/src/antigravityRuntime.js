@@ -1307,11 +1307,32 @@ const ANTIGRAVITY_READ_ONLY_COMMANDS = new Set([
   'basename', 'dirname', 'realpath', 'stat', 'kpsewhich', 'lacheck'
 ]);
 
+const UNQUOTED_SHELL_TOKEN_CHAR_RE = /^[\p{L}\p{M}\p{N}._,:@+/=\-]$/u;
+const KPSEWHICH_ALLOWED_OPTION_RE = /^--?(?:(?:format|progname|engine)=.+|all)$/;
+
+function isTailFollowLongOption(arg) {
+  if (!arg.startsWith('--f')) return false;
+  const eqIdx = arg.indexOf('=');
+  const name = eqIdx >= 0 ? arg.slice(0, eqIdx) : arg;
+  return '--follow'.startsWith(name);
+}
+
 function tokenizeAntigravityCommand(commandLine) {
   const tokens = [];
   let current = '';
+  let hasForbiddenUnquotedChar = false;
+  let sawUnquotedChar = false;
+  let prevWasUnquotedEquals = false;
   let quote = '';
   let started = false;
+  const pushToken = () => {
+    tokens.push({ value: current, hasForbiddenUnquotedChar });
+    current = '';
+    hasForbiddenUnquotedChar = false;
+    sawUnquotedChar = false;
+    prevWasUnquotedEquals = false;
+    started = false;
+  };
   for (const char of commandLine) {
     if (quote) {
       if (char === quote) quote = '';
@@ -1320,20 +1341,26 @@ function tokenizeAntigravityCommand(commandLine) {
     }
     if (char === '"' || char === "'") {
       quote = char;
+      prevWasUnquotedEquals = false;
       started = true;
       continue;
     }
-    if (/\s/.test(char)) {
-      if (started) tokens.push(current);
-      current = '';
-      started = false;
+    if (char === ' ' || char === '\t') {
+      if (started) pushToken();
       continue;
     }
+    if (!UNQUOTED_SHELL_TOKEN_CHAR_RE.test(char)
+      || (!sawUnquotedChar && char === '=')
+      || (prevWasUnquotedEquals && char === '=')) {
+      hasForbiddenUnquotedChar = true;
+    }
+    sawUnquotedChar = true;
+    prevWasUnquotedEquals = char === '=';
     current += char;
     started = true;
   }
   if (quote) return null;
-  if (started) tokens.push(current);
+  if (started) pushToken();
   return tokens;
 }
 
@@ -1356,23 +1383,38 @@ function evaluateAntigravityCommand(commandLine, workspacePath, baseDir = null, 
   if (/[\r\n&;|<>`$\\!%]|=\(/.test(text)) {
     return { ok: false, reason: 'command_shell_operator_forbidden' };
   }
-  const tokens = tokenizeAntigravityCommand(text.trim());
+  const tokens = tokenizeAntigravityCommand(text);
   if (!tokens || !tokens.length) {
     return { ok: false, reason: 'command_unparseable' };
   }
-  const executable = tokens[0];
+  // Outside quotes, only Unicode letters/combining marks/digits and
+  // `. _ , : @ + / = -` are allowed, a token cannot start with unquoted `=`,
+  // and an unquoted `=` cannot immediately follow another unquoted `=`,
+  // blocking shell brace expansion, globs, zsh glob qualifiers like
+  // `name(e:...:)` and `=cmd` / `magicequalsubst` `==cmd` expansion. Quoted
+  // occurrences stay literal and continue through the option denylists and
+  // workspace path checks.
+  if (tokens.some(token => token.hasForbiddenUnquotedChar)) {
+    return { ok: false, reason: 'command_shell_operator_forbidden' };
+  }
+  const executable = tokens[0].value;
   if (!/^[a-z][a-z0-9._-]*$/.test(executable) || !ANTIGRAVITY_READ_ONLY_COMMANDS.has(executable)) {
     return { ok: false, reason: 'command_outside_read_only_allowlist' };
   }
-  const args = tokens.slice(1);
+  const args = tokens.slice(1).map(token => token.value);
   if (executable === 'rg' && args.some(arg => /^--(?:pre|search-zip|hostname-bin)(?:=|$)/.test(arg)
-    || /^-[A-Za-z]*z/.test(arg))) {
+    || /^-(?!-).*z/.test(arg))) {
     return { ok: false, reason: 'command_argument_forbidden' };
   }
-  if (executable === 'tail' && args.some(arg => /^-[A-Za-z0-9]*[fF]/.test(arg) || /^--follow(?:=|$)/.test(arg))) {
+  if (executable === 'tail' && args.some(arg => /^-(?!-).*[fF]/.test(arg)
+    || /^\+.*[fF]/.test(arg)
+    || isTailFollowLongOption(arg))) {
     return { ok: false, reason: 'command_argument_forbidden' };
   }
   if (executable === 'find' && args.some(arg => /^--?(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)(?:=|$)/i.test(arg))) {
+    return { ok: false, reason: 'command_argument_forbidden' };
+  }
+  if (executable === 'kpsewhich' && args.some(arg => arg.startsWith('-') && !KPSEWHICH_ALLOWED_OPTION_RE.test(arg))) {
     return { ok: false, reason: 'command_argument_forbidden' };
   }
   for (const arg of args) {
@@ -1448,7 +1490,7 @@ function extractSafeCommandExecutable(commandLine) {
   if (!text) return '';
   const tokens = tokenizeAntigravityCommand(text);
   const rawFirst = tokens && tokens.length
-    ? tokens[0]
+    ? tokens[0].value
     : text.split(/[\s&;|<>`()]+/)[0].replace(/^['"]+|['"]+$/g, '');
   if (!rawFirst || rawFirst === '.' || rawFirst === '..') return '';
   return /^[A-Za-z0-9._-]+$/.test(rawFirst) ? rawFirst.slice(0, 64) : '';
@@ -1556,11 +1598,11 @@ function describeDeclinedPermissionForPrompt(decision = {}, toolCall = {}, works
       ? `command \`${commandName}\` is not in the read-only list`
       : 'command not in the read-only list';
   } else if (reason === 'command_shell_operator_forbidden') {
-    plainReason = "shell operators not allowed (no backslash \\, !, %, $, backticks, pipes, redirection, chaining, or substitution; search LaTeX commands without the backslash using fixed-string search, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool)";
+    plainReason = "shell operators not allowed; disallowed unquoted syntax is also forbidden (no backslash \\, !, %, $, backticks, pipes, redirection, chaining, or substitution; outside quotes only letters, digits, and . _ , : @ + / = - are allowed, and tokens cannot start with unquoted =; quote patterns with braces, globs, parentheses, or other punctuation, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool)";
   } else if (reason === 'command_argument_forbidden') {
     plainReason = commandName
-      ? `write, exec, or follow flags are not allowed for \`${commandName}\``
-      : 'write, exec, or follow flags are not allowed in read-only commands';
+      ? `write, exec, follow, or disallowed flags are not allowed for \`${commandName}\``
+      : 'write, exec, follow, or disallowed flags are not allowed in read-only commands';
   } else if (reason === 'ask_mode_read_only') {
     plainReason = 'edits not allowed in Ask mode';
   } else if (isOutsideWorkspacePermissionReason(reason)) {
@@ -1615,7 +1657,7 @@ function buildAntigravityContinuationPrompt(declinedItems = [], mode = 'ask', us
     : 'Continue the original task now and answer without editing any files.';
   return [
     blockedSection,
-    "Recovery hint: reading, listing, and searching files inside this workspace with your built-in tools is allowed and needs no approval (for shell LaTeX searches, omit the backslash with fixed-string search, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool).",
+    "Recovery hint: reading, listing, and searching files inside this workspace with your built-in tools is allowed and needs no approval (for shell searches, outside quotes only letters, digits, and . _ , : @ + / = - are allowed with no leading =, so quote patterns containing braces, globs, parentheses, or other punctuation; for LaTeX searches omit the backslash with fixed-string search, e.g. `rg -F 'cite{smith}' main.tex`, or use the read tool).",
     lines.length === 1 ? 'Do not retry that blocked request.' : 'Do not retry the blocked requests.',
     ...(taskReminder ? [taskReminder] : []),
     continueInstruction
@@ -1627,7 +1669,7 @@ function buildAntigravityPolicyNote() {
   return [
     'Antigravity local tool and command policy:',
     '- Prefer your built-in file read, list, and search tools to explore the project; they need no approval inside this workspace.',
-    `- Shell commands are limited to single read-only inspection tools (${allowedCommands}) on paths inside the workspace, with no backslash (\\), !, %, $, backticks, pipes, redirection, chaining, or substitution, and no write/exec flags (such as find -exec or -delete). To search LaTeX commands, omit the backslash with fixed-string search (e.g. rg -F 'cite{smith}' main.tex) or use the read tool.`,
+    `- Shell commands are limited to single read-only inspection tools (${allowedCommands}) on paths inside the workspace, with no backslash (\\), !, %, $, backticks, pipes, redirection, chaining, or substitution, and no write/exec/follow/disallowed flags (such as find -exec/-delete, rg -z/--pre, tail -f/--follow, or kpsewhich options outside -format=/-progname=/-engine=/-all). Outside quotes, tokens may contain only letters, digits, and . _ , : @ + / = - (and cannot start with unquoted =); quote patterns containing braces, globs, parentheses, or other punctuation when needed. To search LaTeX commands, omit the backslash with fixed-string search (e.g. rg -F 'cite{smith}' main.tex) or use the read tool.`,
     '- File edits are allowed only inside the workspace in Auto mode, and not at all in Ask mode.'
   ].join('\n');
 }

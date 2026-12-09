@@ -16,9 +16,10 @@
     /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
     /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/gi,
     /\bAKIA[0-9A-Z]{16}\b/g,
-    /\b(?:sk|pk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/g,
-    /\b(?:api[_-]?key|token|password|passwd|secret)\b\s*[:=]\s*["']?[^"'\s,;]+["']?/gi
+    /\b(?:sk|pk)-[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/g
   ];
+  const URL_QUERY_SECRET_PATTERN = /([?&#](?:amp;)?(?:x-amz-security-token|x-amz-credential|x-amz-signature|x-goog-signature|refresh_token|client_secret|access_token|api[_-]?key|signature|password|id_token|apikey|token|auth|key|sig)=)(?:\[REDACTED_SECRET\](?=[&#\s)\]`"'<>]|$)|[^&#\s)\]`"'<>]+)/gi;
+  const SECRET_KEY_VALUE_PATTERN = /\b(refresh_token|client_secret|access_token|api[_-]?key|id_token|apikey|token|password|passwd|secret)\b(\s*[:=]\s*)(?:\[REDACTED_SECRET\](?=[\s,;&#)\]"'<>]|$)|["']?[^"'\s,;]+["']?)/gi;
   const CONTENT_LIKE_KEY_PATTERN = /^(stdout|stderr|output|commandOutput|raw|compileLog|diff|fullDiff|content|fileBody|text|body|message|prompt|task)$/i;
 
   function buildAuditDraftRecord(input = {}) {
@@ -575,10 +576,14 @@
 
   function redactSecretLikeText(value) {
     let redacted = stringField(value);
+    URL_QUERY_SECRET_PATTERN.lastIndex = 0;
+    redacted = redacted.replace(URL_QUERY_SECRET_PATTERN, `$1${REDACTED_SECRET}`);
     for (const pattern of SECRET_REDACTION_PATTERNS) {
       pattern.lastIndex = 0;
       redacted = redacted.replace(pattern, REDACTED_SECRET);
     }
+    SECRET_KEY_VALUE_PATTERN.lastIndex = 0;
+    redacted = redacted.replace(SECRET_KEY_VALUE_PATTERN, `$1$2${REDACTED_SECRET}`);
     return redacted;
   }
 
@@ -647,6 +652,7 @@
     normalizeFileSummaries,
     normalizeDiffSummary,
     redactContent,
+    redactDiagnosticText: redactSecretLikeText,
     hashString
   };
 });

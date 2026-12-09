@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.7.6 - 2026-12-09
+
+### Fixed
+
+- Antigravity can no longer run a command different from the one the panel checked. Commands with unquoted braces, wildcards, parentheses or other characters the shell would expand are blocked in Ask and Auto, as are `rg` short options containing `z`, `tail` follow forms and `kpsewhich` options other than `-format`, `-progname`, `-engine` and `-all`. Quoted patterns such as `rg -F 'cite{smith}' main.tex` and `find . -name '*.tex'` still work.
+- On macOS and other disks that ignore letter case, a project with file or folder names that differ only by case (for example `Main.tex` and `main.tex`) no longer shares one local file. The run stops before changing the local copy and names the path, instead of later writing one file over the other and deleting it in Overleaf.
+- Deleting a session no longer deletes the local history of sessions forked from it.
+- Diagnostics exports no longer include local file paths or URL tokens from error messages and the native environment summary.
+
 ## v2.7.5 - 2026-11-30
 
 ### Fixed

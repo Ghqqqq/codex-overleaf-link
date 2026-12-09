@@ -2552,6 +2552,7 @@
           mode: submittedMode,
           locale: getLocale(),
           code: response.error?.code,
+          path: response.error?.path,
           providerId: runProviderId,
           threadId: runThreadId
         });
@@ -2588,6 +2589,11 @@
           ? buildContentFailure('codex_local_skill_unavailable', { path: 'codex.run' }, { technicalMessage: runErrorMessage })
           : translated.failureCode === 'codex_local_skills_failed'
             ? buildContentFailure('codex_local_skills_failed', { path: 'codex.run' }, { technicalMessage: runErrorMessage })
+          : response.error?.code === 'project_path_unrepresentable'
+            ? buildContentFailure('project_path_unrepresentable', response.error?.path ? { path: response.error.path } : null, {
+              technicalMessage: runErrorMessage,
+              evidence: { errorCode: response.error?.code || '', ...(response.error?.path ? { path: response.error.path } : {}) }
+            })
           : response.error?.code === 'native_execution_interrupted'
           ? buildContentFailure('native_request_failed', { path: 'codex.run' }, {
             // The host IS installed — the request was interrupted mid-flight.
@@ -2870,6 +2876,7 @@
         mode: submittedMode,
         locale: getLocale(),
         code: error.code,
+        path: error.path,
         codexReturned,
         providerId: executionSnapshot?.providerId || state?.providerId || 'builtin',
         threadId: currentRunView?.codexThreadId || submittedThreadId || ''
@@ -2879,9 +2886,12 @@
       // so the run record carries machine-readable failure data alongside
       // the user-visible text.
       const translatedFailure = translated.failureCode
-        ? buildContentFailure(translated.failureCode, { path: 'task' }, {
+        ? buildContentFailure(translated.failureCode,
+            translated.failureCode === 'project_path_unrepresentable'
+              ? (error.path ? { path: error.path } : null)
+              : { path: 'task' }, {
             technicalMessage: error.message,
-            evidence: { errorMessage: error.message }
+            evidence: { errorMessage: error.message, ...(error.path ? { path: error.path } : {}) }
           })
         : null;
       appendRunEvent({

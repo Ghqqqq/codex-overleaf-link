@@ -478,6 +478,8 @@ test('Shell command gate denies %USERPROFILE% and backslash LaTeX rg, names forb
     workspacePath
   );
   assert.match(winDescribed.plainReason, /%/);
+  assert.match(winDescribed.plainReason, /unquoted/i);
+  assert.match(winDescribed.plainReason, /quote/i);
   assert.doesNotMatch(winDescribed.target, /USERPROFILE/);
 
   const { env: winRunEnv, readState: readWinRunState } = createScriptedHarness(t, {
@@ -555,6 +557,8 @@ test('Shell command gate denies %USERPROFILE% and backslash LaTeX rg, names forb
   // Initial developer policy note also documents the forbidden characters and rg -F recovery tip
   const initialPromptText = latexState.prompts[0].prompt[0].text;
   assert.match(initialPromptText, /backslash/i);
+  assert.match(initialPromptText, /unquoted/i);
+  assert.match(initialPromptText, /glob/i);
   assert.match(initialPromptText, /rg -F/);
 
   const continuationPromptText = latexState.prompts[1].prompt[0].text;
@@ -566,6 +570,7 @@ test('Shell command gate denies %USERPROFILE% and backslash LaTeX rg, names forb
   assert.match(continuationPromptText, /chaining/i);
   assert.match(continuationPromptText, /rg -F/);
   assert.match(continuationPromptText, /read tool/i);
+  assert.match(continuationPromptText, /quote/i);
   assert.ok(continuationPromptText.includes(longPrefix.trim()));
   assert.match(continuationPromptText, /\.\.\."/);
   assert.equal(continuationPromptText.includes(tailMarker), false);
@@ -582,6 +587,216 @@ test('Shell command gate denies %USERPROFILE% and backslash LaTeX rg, names forb
   );
   assert.ok(directPrompt.includes(`"${'x'.repeat(600)}..."`));
   assert.equal(directPrompt.includes('NEVER_SEEN'), false);
+});
+
+test('Shell command gate enforces unquoted-character allowlist and tool option limits in Ask and Auto while preserving quoted literals', async t => {
+  const { tempRoot, env } = createScriptedHarness(t, { cycles: [[]] });
+  const workspacePath = path.join(tempRoot, 'workspace');
+  fs.mkdirSync(workspacePath, { recursive: true });
+  const nfdCafeName = 'cafe\u0301.tex';
+  const devanagariName = 'नमस्ते.tex';
+  fs.writeFileSync(path.join(workspacePath, 'main.tex'), 'cite{smith}\na1\nword\n', 'utf8');
+  fs.writeFileSync(path.join(workspacePath, 'refs.bib'), '@article{smith}\n', 'utf8');
+  fs.writeFileSync(path.join(workspacePath, '第一章.tex'), '引言\n', 'utf8');
+  fs.writeFileSync(path.join(workspacePath, nfdCafeName), 'café\n', 'utf8');
+  fs.writeFileSync(path.join(workspacePath, devanagariName), 'नमस्ते\n', 'utf8');
+
+  const disallowedUnquotedCommands = [
+    // Brace and glob expansion
+    'find . {-exec,rm} {} +',
+    'rg {--pre,sh} pattern main.tex',
+    'find . {-delete,}',
+    'find . {-fprint,out.txt}',
+    'cat {main.tex,/etc/passwd}',
+    'cat {..,x}/secret',
+    'cat {../*,x/*}',
+    'find . *',
+    'rg x *',
+    'ls *.tex',
+    'find . -[e]xec rm {} +',
+    'cat ma?n.tex',
+    '{cat,ls} main.tex',
+    "cat 'main'.{tex,aux}",
+    // zsh glob qualifiers
+    "cat main.tex(e:'print -u2 CODE_RAN':)",
+    "find . main.tex(e:'REPLY=-delete':)",
+    "cat .(e:'print -u2 CODE_RAN':)",
+    'find . main.tex(P:-delete:)',
+    'ls main.tex(:a:h:h)',
+    // zsh =cmd and magicequalsubst ==cmd expansion
+    'cat =ls',
+    "cat =''ls",
+    "cat ''=ls",
+    'rg --file==ls x main.tex',
+    'grep --file==ls main.tex',
+    // Other shell characters outside the unquoted allowlist
+    'ls ^main.tex',
+    'cat main.tex # comment',
+    'cat ~/secret',
+    'cat a~b',
+    'cat\u00a0main.tex'
+  ];
+  for (const command of disallowedUnquotedCommands) {
+    assert.deepEqual(evaluateAntigravityCommand(command, workspacePath, null, env), {
+      ok: false,
+      reason: 'command_shell_operator_forbidden'
+    }, command);
+    for (const mode of ['ask', 'auto']) {
+      const decision = decideAntigravityPermission({
+        mode,
+        workspacePath,
+        toolCall: { kind: 'execute', rawInput: { CommandLine: command } },
+        options: PERMISSION_OPTIONS,
+        env
+      });
+      assert.equal(decision.allowed, false, `${mode} must reject ${command}`);
+      assert.equal(decision.reason, 'command_shell_operator_forbidden', `${mode} reason for ${command}`);
+    }
+  }
+
+  // Unbalanced quotes stay rejected as unparseable.
+  assert.deepEqual(evaluateAntigravityCommand("rg -F 'cite{smith} main.tex", workspacePath, null, env), {
+    ok: false,
+    reason: 'command_unparseable'
+  });
+
+  // Legitimate commands (quoted patterns, Unicode filenames, allowed options) remain allowed in both Ask and Auto.
+  for (const command of [
+    "rg -F 'cite{smith}' main.tex",
+    'rg -F "cite{smith}" main.tex',
+    "find . -name '*.tex'",
+    "rg --files -g '*.bib'",
+    "rg --glob='*.bib' smith refs.bib",
+    "rg -n 'a[0-9]' main.tex",
+    'cat main.tex',
+    'cat 第一章.tex',
+    `cat ${nfdCafeName}`,
+    `cat ${devanagariName}`,
+    'kpsewhich article.cls',
+    'kpsewhich -format=tex article.cls',
+    'kpsewhich -progname=pdflatex -engine=pdftex -all article.cls',
+    'kpsewhich --format=tex --progname=pdflatex --engine=pdftex --all article.cls',
+    'tail -n 5 main.tex',
+    'tail -n +5 main.tex',
+    'rg -n -i word main.tex'
+  ]) {
+    assert.deepEqual(evaluateAntigravityCommand(command, workspacePath, null, env), {
+      ok: true,
+      reason: 'read_only_command_allowed'
+    }, command);
+    for (const mode of ['ask', 'auto']) {
+      const decision = decideAntigravityPermission({
+        mode,
+        workspacePath,
+        toolCall: { kind: 'execute', rawInput: { CommandLine: command } },
+        options: PERMISSION_OPTIONS,
+        env
+      });
+      assert.equal(decision.allowed, true, `${mode} should allow ${command}`);
+      assert.equal(decision.reason, 'read_only_command_allowed', `${mode} reason for ${command}`);
+    }
+  }
+
+  // Per-tool option denylists/allowlists reject dangerous options (unquoted or quoted) in both Ask and Auto.
+  for (const command of [
+    "find . '-exec' rm '{}' +",
+    'find . "-delete"',
+    "rg '--pre' sh x main.tex",
+    'rg -z x',
+    'rg -iz x',
+    'rg -zi x',
+    'rg -0z x',
+    'rg -.z x',
+    "rg '-0z' x",
+    'tail -f main.tex',
+    'tail -F main.tex',
+    'tail +1f main.tex',
+    'tail +1F main.tex',
+    "tail '+1f' main.tex",
+    'tail --f main.tex',
+    'tail --fo main.tex',
+    'tail --fo=name main.tex',
+    'tail --follow main.tex',
+    'tail --follow=name main.tex',
+    'tail --follow=descriptor main.tex',
+    "tail '--fo' main.tex",
+    'kpsewhich -var-value=HOME',
+    'kpsewhich --var-value=HOME',
+    'kpsewhich -mktex=FMT',
+    'kpsewhich --mktex=FMT',
+    'kpsewhich -expand-var=HOME',
+    'kpsewhich -show-path=tex',
+    'kpsewhich -format= article.cls',
+    'kpsewhich -all=1 article.cls',
+    "kpsewhich '-var-value=HOME'"
+  ]) {
+    const verdict = evaluateAntigravityCommand(command, workspacePath, null, env);
+    assert.deepEqual(verdict, { ok: false, reason: 'command_argument_forbidden' }, command);
+    for (const mode of ['ask', 'auto']) {
+      const decision = decideAntigravityPermission({
+        mode,
+        workspacePath,
+        toolCall: { kind: 'execute', rawInput: { CommandLine: command } },
+        options: PERMISSION_OPTIONS,
+        env
+      });
+      assert.equal(decision.allowed, false, `${mode} must reject ${command}`);
+      assert.equal(decision.reason, 'command_argument_forbidden', `${mode} reason for ${command}`);
+    }
+  }
+
+  const mixedQuotedOption = evaluateAntigravityCommand("find . '-exec' rm {} +", workspacePath, null, env);
+  assert.deepEqual(mixedQuotedOption, { ok: false, reason: 'command_shell_operator_forbidden' });
+
+  // Quoted paths with glob characters still go through workspace path containment checks.
+  for (const command of ["cat '../secret*'", "cat '/etc/passwd*'"]) {
+    const verdict = evaluateAntigravityCommand(command, workspacePath, null, env);
+    assert.equal(verdict.ok, false, command);
+    assert.match(verdict.reason, /^command_path_/, command);
+  }
+
+  const { env: runEnv, readState } = createScriptedHarness(t, {
+    cycles: [
+      [{ type: 'execute', id: 'brace-expansion', command: 'find . {-exec,rm} {} +' }],
+      [
+        { type: 'execute', id: 'quoted-find', command: "find . -name '*.tex'" },
+        { type: 'message', text: 'I continued without running the blocked command.' }
+      ]
+    ]
+  });
+  const events = [];
+  const run = await handleRequest({
+    id: 'brace-expansion-continuation',
+    method: 'codex.run',
+    params: {
+      projectId: 'proj-gate-1',
+      mode: 'auto',
+      model: 'gemini-3.8-flash',
+      reasoningEffort: 'low',
+      providerSelection: { providerId: 'antigravity', providerRevision: 0 },
+      task: 'Inspect the project safely.',
+      project: buildSnapshot()
+    }
+  }, runEnv, event => events.push(event));
+  assert.equal(run.ok, true);
+  assert.equal(run.result.assistantMessage, 'I continued without running the blocked command.');
+  assert.deepEqual(run.result.syncChanges, []);
+  const state = readState();
+  assert.deepEqual(
+    state.decisions.map(d => ({ id: d.id, allowed: d.allowed })),
+    [
+      { id: 'brace-expansion', allowed: false },
+      { id: 'quoted-find', allowed: true }
+    ]
+  );
+  assert.equal(state.prompts.length, 2);
+  const continuationPrompt = state.prompts[1].prompt[0].text;
+  assert.match(continuationPrompt, /outside quotes only letters, digits/i);
+  assert.match(continuationPrompt, /unquoted =/i);
+  assert.match(continuationPrompt, /quote/i);
+  const permissionRequests = events.filter(e => e.type === 'codex.session.request');
+  assert.equal(permissionRequests.some(e => e.detail?.decision === 'decline' && e.detail?.reason === 'command_shell_operator_forbidden'), true);
+  assert.equal(events.filter(e => e.type === 'antigravity.turn.continued').length, 1);
 });
 
 test('Continuation cycle with empty end_turn and no edits fails with retryable codex_no_usable_result instead of cycle-0 preamble', async t => {

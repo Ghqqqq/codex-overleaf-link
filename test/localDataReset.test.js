@@ -427,11 +427,11 @@ test('agy: thread deletion returns skipped external_agent_history and UI surface
 
   writeFixtureFile(
     path.join(fixture.pluginCodexHome, 'sessions', '2026', 'rollout-1.jsonl'),
-    '{"threadId":"thread-codex-keep"}\n'
+    '{"type":"session_meta","payload":{"id":"thread-codex-keep"}}\n'
   );
   writeFixtureFile(
     path.join(fixture.pluginCodexHome, 'sessions', '2026', 'rollout-2.jsonl'),
-    '{"threadId":"thread-codex-delete"}\n'
+    '{"type":"session_meta","payload":{"id":"thread-codex-delete"}}\n'
   );
 
   const agyResponse = await handleRequest({
@@ -567,6 +567,160 @@ test('agy: thread deletion returns skipped external_agent_history and UI surface
   } finally {
     network.close();
   }
+});
+
+test('thread history clear removes only files owned by the selected thread', t => {
+  const fixture = createTempEnv(t);
+  const parentId = 'thread-parent';
+  const childOneId = 'thread-child-one';
+  const childTwoId = 'thread-child-two';
+  const unrelatedId = 'thread-unrelated';
+  const sessionMeta = (id, forkedFromId) => JSON.stringify({
+    type: 'session_meta',
+    payload: { id, ...(forkedFromId ? { forked_from_id: forkedFromId } : {}) }
+  });
+  const parentPath = path.join(fixture.pluginCodexHome, 'sessions', '2026', `rollout-2026-12-02-${parentId}.jsonl`);
+  const archivedParentPath = path.join(fixture.pluginCodexHome, 'archived_sessions', '2026', 'parent-copy.jsonl');
+  const childOnePath = path.join(fixture.pluginCodexHome, 'sessions', '2026', `rollout-2026-12-02-${childOneId}.jsonl`);
+  const childTwoPath = path.join(fixture.pluginCodexHome, 'archived_sessions', '2026', 'child-two.jsonl');
+  const unrelatedPath = path.join(fixture.pluginCodexHome, 'history', 'mixed-history.jsonl');
+  writeFixtureFile(parentPath, `${sessionMeta(parentId)}\n{"type":"message","text":"parent turn"}\n`);
+  writeFixtureFile(archivedParentPath, `${sessionMeta(parentId)}\n{"type":"message","text":"archived parent"}\n`);
+  writeFixtureFile(childOnePath, `${sessionMeta(childOneId, parentId)}\n{"type":"message","text":"copied parent ${parentId}"}\n`);
+  writeFixtureFile(childTwoPath, `${sessionMeta(childTwoId, parentId)}\n{"type":"message","text":"copied parent ${parentId}"}\n`);
+  writeFixtureFile(unrelatedPath, `${sessionMeta(unrelatedId)}\n{"type":"message","text":"mention ${parentId}"}\n`);
+
+  const preserved = new Map([
+    [childOnePath, fs.readFileSync(childOnePath)],
+    [childTwoPath, fs.readFileSync(childTwoPath)],
+    [unrelatedPath, fs.readFileSync(unrelatedPath)]
+  ]);
+  const parentResult = clearPluginCodexHistory({ threadId: parentId }, fixture.env);
+  assert.deepEqual(parentResult.removed.sort(), [
+    'archived_sessions/2026/parent-copy.jsonl',
+    'sessions/2026/rollout-2026-12-02-thread-parent.jsonl'
+  ]);
+  for (const [filePath, content] of preserved) {
+    assert.deepEqual(fs.readFileSync(filePath), content, `${filePath} should remain byte-identical`);
+  }
+
+  const childResult = clearPluginCodexHistory({ threadId: childOneId }, fixture.env);
+  assert.deepEqual(childResult.removed, ['sessions/2026/rollout-2026-12-02-thread-child-one.jsonl']);
+  assert.deepEqual(fs.readFileSync(childTwoPath), preserved.get(childTwoPath));
+  assert.deepEqual(fs.readFileSync(unrelatedPath), preserved.get(unrelatedPath));
+});
+
+test('thread history clear removes a large owned rollout by reading only its first line', t => {
+  const fixture = createTempEnv(t);
+  const threadId = 'thread-large';
+  const largePath = path.join(fixture.pluginCodexHome, 'history', 'large-parent.jsonl');
+  const oversizedNoNewlinePath = path.join(fixture.pluginCodexHome, 'history', 'oversized-no-newline.jsonl');
+  const matchingFilenamePath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    `rollout-2026-12-02-${threadId}.jsonl`
+  );
+  const longFirstLine = JSON.stringify({
+    type: 'session_meta',
+    payload: { id: threadId, pad: 'p'.repeat(128 * 1024) }
+  });
+  assert.ok(Buffer.byteLength(longFirstLine, 'utf8') > 64 * 1024);
+  assert.ok(Buffer.byteLength(longFirstLine, 'utf8') < 1024 * 1024);
+  writeFixtureFile(largePath, `${longFirstLine}\n${'x'.repeat(5 * 1024 * 1024)}`);
+  const oversizedMeta = JSON.stringify({
+    type: 'session_meta',
+    payload: { id: threadId, pad: 'x'.repeat(1024 * 1024) }
+  });
+  assert.ok(Buffer.byteLength(oversizedMeta, 'utf8') > 1024 * 1024);
+  writeFixtureFile(oversizedNoNewlinePath, oversizedMeta);
+  writeFixtureFile(matchingFilenamePath, 'x'.repeat(1024 * 1024));
+  assert.ok(fs.statSync(largePath).size > 5 * 1024 * 1024);
+  const result = clearPluginCodexHistory({ threadId }, fixture.env);
+  assert.deepEqual(result.removed.sort(), [
+    'history/large-parent.jsonl',
+    `sessions/2026/rollout-2026-12-02-${threadId}.jsonl`
+  ]);
+  assert.equal(fs.existsSync(largePath), false);
+  assert.equal(fs.existsSync(oversizedNoNewlinePath), true);
+  assert.equal(fs.existsSync(matchingFilenamePath), false);
+});
+
+test('thread history clear matches rollout filenames by exact thread id rather than suffix', t => {
+  const fixture = createTempEnv(t);
+  const fullUuid = '0199a1b2-c3d4-7e5f-8000-1234567890ab';
+  const tailThreadId = '8000-1234567890ab';
+  const fullUuidTimestampPath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    `rollout-2026-12-02T10-11-12-${fullUuid}.jsonl`
+  );
+  const fullUuidDateOnlyPath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    `rollout-2026-12-02-${fullUuid}.jsonl`
+  );
+  const tailTimestampPath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    `rollout-2026-12-02T10-11-12-${tailThreadId}.jsonl`
+  );
+  const nonTimestampSuffixPath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    `rollout-custom-${tailThreadId}.jsonl`
+  );
+  const unparsedMetaPath = path.join(
+    fixture.pluginCodexHome,
+    'sessions',
+    '2026',
+    'rollout-unparsed-meta.jsonl'
+  );
+
+  writeFixtureFile(
+    fullUuidTimestampPath,
+    `${JSON.stringify({ type: 'session_meta', payload: { id: fullUuid } })}\n{"type":"message","text":"keep"}\n`
+  );
+  writeFixtureFile(fullUuidDateOnlyPath, 'x'.repeat(1024 * 1024));
+  writeFixtureFile(tailTimestampPath, 'x'.repeat(1024 * 1024));
+  writeFixtureFile(
+    nonTimestampSuffixPath,
+    `${JSON.stringify({ type: 'session_meta', payload: { id: 'other-thread' } })}\n`
+  );
+  writeFixtureFile(
+    unparsedMetaPath,
+    `${JSON.stringify({ type: 'session_meta', payload: { id: tailThreadId } })}\n`
+  );
+
+  const preservedBeforeFullClear = new Map([
+    [fullUuidTimestampPath, fs.readFileSync(fullUuidTimestampPath)],
+    [fullUuidDateOnlyPath, fs.readFileSync(fullUuidDateOnlyPath)],
+    [nonTimestampSuffixPath, fs.readFileSync(nonTimestampSuffixPath)]
+  ]);
+
+  const tailResult = clearPluginCodexHistory({ threadId: tailThreadId }, fixture.env);
+  assert.deepEqual(tailResult.removed.sort(), [
+    `sessions/2026/rollout-2026-12-02T10-11-12-${tailThreadId}.jsonl`,
+    'sessions/2026/rollout-unparsed-meta.jsonl'
+  ]);
+  assert.equal(fs.existsSync(tailTimestampPath), false);
+  assert.equal(fs.existsSync(unparsedMetaPath), false);
+  for (const [filePath, content] of preservedBeforeFullClear) {
+    assert.deepEqual(fs.readFileSync(filePath), content, `${filePath} must not be deleted by a tail threadId`);
+  }
+
+  const fullResult = clearPluginCodexHistory({ threadId: fullUuid }, fixture.env);
+  assert.deepEqual(fullResult.removed.sort(), [
+    `sessions/2026/rollout-2026-12-02-${fullUuid}.jsonl`,
+    `sessions/2026/rollout-2026-12-02T10-11-12-${fullUuid}.jsonl`
+  ]);
+  assert.equal(fs.existsSync(fullUuidTimestampPath), false);
+  assert.equal(fs.existsSync(fullUuidDateOnlyPath), false);
+  assert.deepEqual(fs.readFileSync(nonTimestampSuffixPath), preservedBeforeFullClear.get(nonTimestampSuffixPath));
 });
 
 test('transient stat errors (EACCES/EPERM/EBUSY) preserve inherited auth while genuine ENOENT removes it', t => {

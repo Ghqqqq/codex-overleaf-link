@@ -868,14 +868,21 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
   assert.equal(blockedZh.detail, '已拦截：`find` 不在只读命令列表中。');
   assert.notEqual(blockedEn.title, blockedEn.detail);
 
-  // A blocked shell operator names the characters and the fixed-string alternative.
+  // A blocked shell operator names forbidden operators, the unquoted allowlist, and the fixed-string alternative.
   const shellOperatorApproval = { type: 'codex.session.request', detail: { ...blockedFindApproval.detail,
     reason: 'command_shell_operator_forbidden', commandName: 'rg' } };
-  for (const locale of ['en', 'zh']) {
-    const mapped = AgentTranscript.mapAgentEventToActivity(shellOperatorApproval, { locale, providerId: 'antigravity' });
+  const shellOpEn = AgentTranscript.mapAgentEventToActivity(shellOperatorApproval, { locale: 'en', providerId: 'antigravity' });
+  const shellOpZh = AgentTranscript.mapAgentEventToActivity(shellOperatorApproval, { locale: 'zh', providerId: 'antigravity' });
+  for (const mapped of [shellOpEn, shellOpZh]) {
     assert.match(mapped.detail, /\\/);
     assert.match(mapped.detail, /rg -F/);
   }
+  assert.match(shellOpEn.detail, /outside quotes only letters, digits/i);
+  assert.match(shellOpEn.detail, /unquoted =/i);
+  assert.match(shellOpEn.detail, /quote/i);
+  assert.match(shellOpZh.detail, /引号外只允许字母、数字/);
+  assert.match(shellOpZh.detail, /未加引号的 =/);
+  assert.match(shellOpZh.detail, /加引号/);
 
   const allowedEn = AgentTranscript.mapAgentEventToActivity(allowedCmdApproval, { locale: 'en', providerId: 'antigravity' });
   const allowedZh = AgentTranscript.mapAgentEventToActivity(allowedCmdApproval, { locale: 'zh', providerId: 'antigravity' });

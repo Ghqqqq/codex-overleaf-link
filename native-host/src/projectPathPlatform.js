@@ -10,14 +10,21 @@ function isRepresentableProjectPath(value, platform = process.platform) {
     && !/^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
 }
 
-function assertProjectPathsForPlatform(paths, platform = process.platform) {
+function projectPathIdentity(value, platform) {
+  return platform === 'win32'
+    ? value.toLowerCase()
+    : value.normalize('NFD').toLowerCase().toUpperCase().toLowerCase();
+}
+
+function assertProjectPathsForPlatform(paths, platform = process.platform, options = {}) {
+  const caseInsensitive = platform === 'win32' || options?.caseInsensitive === true;
   const identities = new Map();
   for (const value of paths) {
     let valid = isRepresentableProjectPath(value, platform);
-    if (valid && platform === 'win32') {
+    if (valid && caseInsensitive) {
       const parts = value.split('/');
       for (let index = 1; index <= parts.length; index += 1) {
-        const literal = parts.slice(0, index).join('/'), key = literal.toLowerCase();
+        const literal = parts.slice(0, index).join('/'), key = projectPathIdentity(literal, platform);
         if (identities.has(key) && identities.get(key) !== literal) valid = false;
         identities.set(key, literal);
       }

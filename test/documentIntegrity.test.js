@@ -1251,3 +1251,228 @@ test('legacy page mirrors remain unverified through partial updates until a full
   assert.equal(state().exists, true);
   assert.equal(state().lastSyncSource, 'writeback-confirm');
 });
+
+test('case-insensitive mirror volumes reject file and folder case collisions before mutating the mirror', async t => {
+  const path = require('node:path');
+  const os = require('node:os');
+  const Mirror = require('../native-host/src/mirrorWorkspace');
+  const ProjectPaths = require('../native-host/src/projectPathPlatform');
+  const TaskRunner = require('../native-host/src/taskRunnerRuntime');
+  const FailureReasons = require('../extension/src/shared/failureReasons');
+  const I18n = require('../extension/src/shared/i18n');
+
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mirror-case-collision-'));
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+
+  const probed = Mirror.isCaseInsensitiveFilesystem(rootDir);
+  const verifyProbe = path.join(rootDir, '.case-verify-probe');
+  fs.writeFileSync(verifyProbe, '');
+  const volumeCaseInsensitive = fs.existsSync(path.join(rootDir, '.CASE-VERIFY-PROBE'));
+  fs.rmSync(verifyProbe, { force: true });
+  assert.equal(probed, volumeCaseInsensitive);
+  assert.deepEqual(fs.readdirSync(rootDir), [], 'case probe must remove its temporary file');
+  assert.equal(Mirror.isCaseInsensitiveFilesystem(path.join(rootDir, 'uncreated', 'projects')), volumeCaseInsensitive);
+  assert.equal(fs.existsSync(path.join(rootDir, 'uncreated')), false);
+  if (process.platform === 'win32') assert.equal(probed, true);
+
+  // Fallback when the probe cannot write: darwin is conservative case-insensitive, other POSIX is case-sensitive.
+  const unwritableDir = fs.mkdtempSync(path.join(rootDir, 'probe-fallback-'));
+  t.mock.method(fs, 'writeFileSync', (...args) => {
+    if (String(args[0] || '').includes('.codex-case-probe-')) {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    }
+    return fs.writeFileSync.mock.original.apply(fs, args);
+  });
+  assert.equal(Mirror.isCaseInsensitiveFilesystem(unwritableDir, 'win32'), true);
+  assert.equal(Mirror.isCaseInsensitiveFilesystem(unwritableDir, 'darwin'), true);
+  assert.equal(Mirror.isCaseInsensitiveFilesystem(unwritableDir, 'linux'), false);
+  t.mock.restoreAll();
+  fs.rmSync(unwritableDir, { recursive: true, force: true });
+
+  // Direct platform and option rules.
+  for (const invalidWin of ['a:b.tex', 'con.tex', 'nested/NUL.tex', 'com1', 'main.tex.', 'main.tex ', 'a<b.tex', 'a'.repeat(256)]) {
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform([invalidWin], 'win32'),
+      { code: 'project_path_unrepresentable', path: invalidWin });
+  }
+  assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['Main.tex', 'main.tex'], 'win32'),
+    { code: 'project_path_unrepresentable', path: 'main.tex' });
+  assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['Main.tex', 'main.tex'], 'win32', { caseInsensitive: false }),
+    { code: 'project_path_unrepresentable', path: 'main.tex' });
+  // NTFS preserves distinct NFC/NFD names; win32 keeps plain toLowerCase() without NFD folding.
+  assert.doesNotThrow(() => ProjectPaths.assertProjectPathsForPlatform(['caf\u00e9.tex', 'cafe\u0301.tex'], 'win32'));
+  for (const posix of ['darwin', 'linux']) {
+    assert.doesNotThrow(() => ProjectPaths.assertProjectPathsForPlatform(['sec:1.tex', 'con.tex', 'main.tex'], posix, { caseInsensitive: true }));
+    assert.doesNotThrow(() => ProjectPaths.assertProjectPathsForPlatform(['Main.tex', 'main.tex'], posix, { caseInsensitive: false }));
+    assert.doesNotThrow(() => ProjectPaths.assertProjectPathsForPlatform(['Figures/a.png', 'figures/b.png'], posix, { caseInsensitive: false }));
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['Main.tex', 'main.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'main.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['Figures/a.png', 'figures/b.png'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'figures/b.png' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['Chapters/intro.tex', 'chapters/outro.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'chapters/outro.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['\u03c3.tex', '\u03c2.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: '\u03c2.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['stra\u00dfe.tex', 'STRASSE.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'STRASSE.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['\u1e9e.tex', '\u00df.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: '\u00df.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['\u1e9e.tex', 'ss.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'ss.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['\ufb01.tex', 'fi.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'fi.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['\u212a.tex', 'k.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'k.tex' });
+    assert.throws(() => ProjectPaths.assertProjectPathsForPlatform(['caf\u00e9.tex', 'cafe\u0301.tex'], posix, { caseInsensitive: true }),
+      { code: 'project_path_unrepresentable', path: 'cafe\u0301.tex' });
+  }
+
+  // Projects without collisions sync normally, including POSIX colon names on non-win32.
+  const projectId = PROJECT + '-case-sync';
+  const capabilities = { fullProjectSnapshot: true, pathIdentityComplete: true, contentComplete: true, method: 'overleaf-zip' };
+  const initialFiles = [
+    { path: 'main.tex', content: 'Original main.\n' },
+    { path: 'sections/intro.tex', content: 'Original intro.\n' },
+    ...(process.platform === 'win32' ? [] : [{ path: 'sec:1.tex', content: 'Colon path.\n' }])
+  ];
+  const mirror = await Mirror.syncOverleafToMirror({ projectId, rootDir, project: { files: initialFiles, capabilities } });
+  const baselineBefore = fs.readFileSync(mirror.baselinePath);
+  const snapshotTree = dir => fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap(entry => {
+      const full = path.join(dir, entry.name);
+      return entry.isDirectory() ? snapshotTree(full) : [[path.relative(mirror.workspacePath, full), fs.readFileSync(full)]];
+    });
+  const workspaceBefore = snapshotTree(mirror.workspacePath);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.readFileSync(path.join(mirror.workspacePath, 'sec:1.tex'), 'utf8'), 'Colon path.\n');
+  }
+
+  const pngBase64 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ1sAAAAASUVORK5CYII=', 'base64').toString('base64');
+  const collisions = [
+    { files: [{ path: 'Main.tex', content: 'Upper.\n' }, { path: 'main.tex', content: 'Lower.\n' }], expectedPath: 'main.tex' },
+    { files: [
+      { path: 'Figures/a.png', kind: 'binary', contentBase64: pngBase64 },
+      { path: 'figures/b.png', kind: 'binary', contentBase64: pngBase64 }
+    ], expectedPath: 'figures/b.png' },
+    { files: [
+      { path: 'Chapters/intro.tex', content: 'Intro.\n' },
+      { path: 'chapters/outro.tex', content: 'Outro.\n' }
+    ], expectedPath: 'chapters/outro.tex' },
+    ...(process.platform === 'win32' ? [] : [
+      { files: [
+        { path: '\u03c3.tex', content: 'Sigma.\n' },
+        { path: '\u03c2.tex', content: 'Final sigma.\n' }
+      ], expectedPath: '\u03c2.tex' },
+      { files: [
+        { path: 'stra\u00dfe.tex', content: 'Sharp s.\n' },
+        { path: 'STRASSE.tex', content: 'Upper ss.\n' }
+      ], expectedPath: 'STRASSE.tex' }
+    ])
+  ];
+
+  if (volumeCaseInsensitive) {
+    for (const { files, expectedPath } of collisions) {
+      await assert.rejects(Mirror.syncOverleafToMirror({ projectId, rootDir, project: { files, capabilities } }),
+        { code: 'project_path_unrepresentable', path: expectedPath });
+      assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+      assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+    }
+
+    // Partial sync must check incoming paths against retained baseline paths before mutating the mirror.
+    await assert.rejects(Mirror.syncOverleafToMirror({ projectId, rootDir, project: {
+      files: [{ path: 'Main.tex', content: 'UPPER.\n' }],
+      capabilities: { fullProjectSnapshot: false, method: 'active-editor-lightweight' }
+    } }), { code: 'project_path_unrepresentable', path: 'Main.tex' });
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+    await assert.rejects(Mirror.syncOverleafToMirror({ projectId, rootDir, project: {
+      files: [{ path: 'Sections/other.tex', content: 'Colliding folder.\n' }],
+      capabilities: { fullProjectSnapshot: false, method: 'active-editor-lightweight' }
+    } }), { code: 'project_path_unrepresentable', path: 'Sections/other.tex' });
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+
+    // Overlays must reject case-colliding file or folder paths against the baseline without mutating the mirror.
+    await assert.rejects(Mirror.applyFileOverlays({ projectId, rootDir,
+      overlays: [{ path: 'MAIN.TEX', content: 'UPPER.\n' }] }),
+      { code: 'project_path_unrepresentable', path: 'MAIN.TEX' });
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+    await assert.rejects(Mirror.applyFileOverlays({ projectId, rootDir,
+      overlays: [{ path: 'safe.tex', content: 'Safe.\n' }, { path: 'Sections/new.tex', content: 'Colliding folder.\n' }] }),
+      { code: 'project_path_unrepresentable', path: 'Sections/new.tex' });
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+
+    const freshProjectId = PROJECT + '-case-fresh';
+    const freshMirror = Mirror.getProjectMirror(freshProjectId, { rootDir });
+    await assert.rejects(Mirror.syncOverleafToMirror({ projectId: freshProjectId, rootDir,
+      project: { files: collisions[0].files, capabilities } }), { code: 'project_path_unrepresentable', path: 'main.tex' });
+    assert.equal(fs.existsSync(freshMirror.projectRoot), false, 'rejected fresh mirror must not create directories');
+
+    // Extension-facing Native RPC responses carry project_path_unrepresentable and path; other errors stay mirror_sync_failed.
+    const env = { ...process.env, HOME: rootDir, USERPROFILE: rootDir, CODEX_OVERLEAF_MIRROR_ROOT: rootDir,
+      CODEX_OVERLEAF_CODEX_PATH: process.execPath, CODEX_OVERLEAF_ENV_READY: '1' };
+    const syncReply = await TaskRunner.handleRequest({ id: 'mirror-case-1', method: 'mirror.sync',
+      params: { projectId, project: { files: collisions[0].files, capabilities } } }, env);
+    assert.equal(syncReply.ok, false);
+    assert.equal(syncReply.error.code, 'project_path_unrepresentable');
+    assert.equal(syncReply.error.path, 'main.tex');
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+
+    const runReply = await TaskRunner.handleRequest({ id: 'codex-case-1', method: 'codex.run',
+      params: { projectId, mode: 'ask', task: 'check project',
+        providerSelection: { providerId: 'builtin', providerRevision: 0 },
+        project: { files: collisions[1].files, capabilities } } }, env);
+    assert.equal(runReply.ok, false);
+    assert.equal(runReply.error.code, 'project_path_unrepresentable');
+    assert.equal(runReply.error.path, 'figures/b.png');
+
+    const overlayRunReply = await TaskRunner.handleRequest({ id: 'codex-overlay-case-1', method: 'codex.run',
+      params: { projectId, mode: 'ask', task: 'check project', useExistingMirror: true,
+        providerSelection: { providerId: 'builtin', providerRevision: 0 },
+        fileOverlays: [{ path: 'MAIN.TEX', content: 'UPPER.\n' }] } }, env);
+    assert.equal(overlayRunReply.ok, false);
+    assert.equal(overlayRunReply.error.code, 'project_path_unrepresentable');
+    assert.equal(overlayRunReply.error.path, 'MAIN.TEX');
+    assert.deepEqual(fs.readFileSync(mirror.baselinePath), baselineBefore);
+    assert.deepEqual(snapshotTree(mirror.workspacePath), workspaceBefore);
+
+    const otherSyncError = await TaskRunner.handleRequest({ id: 'mirror-other-1', method: 'mirror.sync',
+      params: { projectId, project: { files: initialFiles, capabilities: { fullProjectSnapshot: true, method: 'active-editor-lightweight' } } } }, env);
+    assert.equal(otherSyncError.ok, false);
+    assert.equal(otherSyncError.error.code, 'mirror_sync_failed');
+
+    const validReply = await TaskRunner.handleRequest({ id: 'mirror-ok-1', method: 'mirror.sync',
+      params: { projectId, project: { files: initialFiles, capabilities } } }, env);
+    assert.equal(validReply.ok, true);
+  }
+
+  // EN/ZH user-facing presentation preserves the colliding path and omits raw placeholders.
+  const failure = Settlement.buildContentFailure('project_path_unrepresentable', { path: 'figures/b.png' });
+  assert.equal(failure.code, 'project_path_unrepresentable');
+  assert.equal(failure.file, 'figures/b.png');
+  assert.equal(FailureReasons.validateFailureReason(failure).ok, true);
+  assert.equal(failure.userMessage.includes('{file}'), false);
+  const noFileFailure = Settlement.buildContentFailure('project_path_unrepresentable', null);
+  for (const locale of ['en', 'zh']) {
+    const translated = Transcript.translateRawError(
+      'Project path cannot be represented faithfully on darwin: figures/b.png',
+      { code: 'project_path_unrepresentable', path: 'figures/b.png', locale }
+    );
+    assert.equal(translated.failureCode, 'project_path_unrepresentable');
+    assert.ok(translated.conclusion.includes('figures/b.png'));
+    assert.ok(translated.nextStep.length > 0);
+    const display = FailureReasons.formatFailureReasonForDisplay(failure, locale, key => I18n.t(locale, key));
+    assert.equal(display.localized, true);
+    assert.ok(display.message.includes('figures/b.png'));
+    assert.equal(display.message.includes('{file}'), false);
+    assert.ok(display.nextAction && display.nextAction.length > 0);
+    const noFileDisplay = FailureReasons.formatFailureReasonForDisplay(noFileFailure, locale, key => I18n.t(locale, key));
+    assert.equal(noFileDisplay.message.includes('{file}'), false);
+    assert.ok(noFileDisplay.message.length > 0);
+  }
+  const enTranslated = Transcript.translateRawError('', { code: 'project_path_unrepresentable', path: 'main.tex', locale: 'en' });
+  const zhTranslated = Transcript.translateRawError('', { code: 'project_path_unrepresentable', path: 'main.tex', locale: 'zh' });
+  assert.notEqual(enTranslated.conclusion, zhTranslated.conclusion);
+});

@@ -67,6 +67,7 @@ const HISTORY_DIRS = [
   'archived_sessions',
   'history'
 ];
+const HISTORY_FIRST_LINE_MAX_BYTES = 1024 * 1024;
 
 const PLUGIN_CODEX_CLEAR_DIRS = [
   ...HISTORY_DIRS,
@@ -650,12 +651,13 @@ function clearPluginCodexThreadHistory(pluginHome, threadId, env = process.env) 
       continue;
     }
     for (const filePath of listRegularFiles(root)) {
-      if (!fileContainsThreadId(filePath, threadId)) {
+      if (!historyFileBelongsToThread(filePath, threadId)) {
         continue;
       }
-      fs.rmSync(filePath, { force: true });
-      removed.push(toForwardSlashPath(path.relative(pluginHome, filePath)));
-      removeEmptyParents(path.dirname(filePath), root);
+      if (removeContainedHistoryFile(filePath, root, rootReal)) {
+        removed.push(toForwardSlashPath(path.relative(pluginHome, filePath)));
+        removeEmptyParents(path.dirname(filePath), root);
+      }
     }
   }
   return {
@@ -689,16 +691,68 @@ function listRegularFiles(root) {
   return files;
 }
 
-function fileContainsThreadId(filePath, threadId) {
+function historyFileBelongsToThread(filePath, threadId) {
+  const basename = path.basename(filePath);
+  const rolloutMatch = /^rollout-\d{4}-\d{2}-\d{2}(?:T\d{2}-\d{2}-\d{2})?-(.+)\.jsonl$/.exec(basename);
+  if (rolloutMatch) {
+    return rolloutMatch[1] === threadId;
+  }
+
+  const firstLine = readFirstLine(filePath);
+  if (firstLine === null) return false;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > 5 * 1024 * 1024) {
-      return false;
-    }
-    return fs.readFileSync(filePath, 'utf8').includes(JSON.stringify(threadId));
+    const record = JSON.parse(firstLine);
+    return record?.type === 'session_meta' && record?.payload?.id === threadId;
   } catch {
     return false;
   }
+}
+
+function readFirstLine(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const chunks = [];
+    let position = 0;
+    while (true) {
+      const bytesRemaining = HISTORY_FIRST_LINE_MAX_BYTES - position;
+      if (bytesRemaining <= 0) return null;
+      const bytesRead = fs.readSync(fd, chunk, 0, Math.min(chunk.length, bytesRemaining), position);
+      if (!bytesRead) break;
+      const chunkBytes = chunk.subarray(0, bytesRead);
+      const lineFeedIndex = chunkBytes.indexOf(0x0a);
+      const carriageReturnIndex = chunkBytes.indexOf(0x0d);
+      let newlineIndex = lineFeedIndex;
+      if (newlineIndex < 0 || (carriageReturnIndex >= 0 && carriageReturnIndex < newlineIndex)) {
+        newlineIndex = carriageReturnIndex;
+      }
+      if (newlineIndex >= 0) {
+        chunks.push(Buffer.from(chunkBytes.subarray(0, newlineIndex)));
+        return Buffer.concat(chunks).toString('utf8');
+      }
+      chunks.push(Buffer.from(chunkBytes));
+      position += bytesRead;
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function removeContainedHistoryFile(filePath, root, rootReal) {
+  const resolvedRoot = path.resolve(root);
+  const resolvedFile = path.resolve(filePath);
+  if (!isInsideDirectory(resolvedFile, resolvedRoot)) return false;
+  const parentDir = path.dirname(resolvedFile);
+  if (!samePath(parentDir, resolvedRoot) && !isInsideDirectory(parentDir, resolvedRoot)) return false;
+  const parentReal = getRealDirectoryIfNotSymlink(parentDir);
+  if (!parentReal || (!samePath(parentReal, rootReal) && !isInsideDirectory(parentReal, rootReal))) return false;
+  return removeContainedTarget(resolvedFile, parentDir, parentReal);
 }
 
 function removeEmptyParents(startDir, stopDir) {

@@ -931,8 +931,8 @@
     }
     if (reason === 'command_shell_operator_forbidden') {
       return textFor(locale,
-        '已拦截：命令里不能有反斜杠 \\、!、%、$、管道、重定向或命令串联。搜索 LaTeX 命令时去掉反斜杠，用固定字符串搜索，例如 rg -F \'cite{\'。',
-        'Blocked: commands cannot contain a backslash (\\), !, %, $, pipes, redirection or chaining. To search LaTeX commands, drop the backslash and use a fixed-string search such as rg -F \'cite{\'.');
+        '已拦截：命令里不能有反斜杠 \\、!、%、$、管道、重定向或命令串联；引号外只允许字母、数字及 . _ , : @ + / = -，且不能以未加引号的 = 开头。包含花括号、通配符、括号或其他标点时请加引号；搜索 LaTeX 命令时去掉反斜杠，用固定字符串搜索，例如 rg -F \'cite{\'。',
+        'Blocked: commands cannot contain a backslash (\\), !, %, $, pipes, redirection, or chaining; outside quotes only letters, digits, and . _ , : @ + / = - are allowed, and tokens cannot start with unquoted =. Quote patterns with braces, globs, parentheses, or other punctuation. To search LaTeX commands, drop the backslash and use a fixed-string search such as rg -F \'cite{\'.');
     }
     if (reason === 'command_argument_forbidden') {
       return commandName
@@ -1253,6 +1253,19 @@
         conclusion: textFor(locale, '所选 Codex 本地技能不可用或已关闭，本轮没有启动。', 'The selected local Codex skill is unavailable or disabled. This run did not start.'),
         nextStep: textFor(locale, '请打开技能页，选择可用且已启用的技能后重新提交。', 'Open Skills, select an available enabled skill, and submit again.'),
         failureCode: 'codex_local_skill_unavailable'
+      };
+    }
+    if (context.code === 'project_path_unrepresentable') {
+      const rawPath = typeof context.path === 'string' && context.path.trim()
+        ? context.path.trim()
+        : (/^Project path cannot be represented faithfully on [^:\r\n]+:\s*(.+)$/.exec(text)?.[1]?.trim() || '');
+      const collidingPath = rawPath && rawPath.length <= 300 && !/[\r\n]/.test(rawPath) ? rawPath : '';
+      return {
+        conclusion: collidingPath
+          ? textFor(locale, `项目中有此计算机的文件系统无法原样保存的路径（例如仅大小写不同的文件或文件夹），如 ${collidingPath}。`, `The project contains a path this computer's file system cannot store as-is (for example names that differ only by letter case), such as ${collidingPath}.`)
+          : textFor(locale, '项目中有此计算机的文件系统无法原样保存的路径（例如仅大小写不同的文件或文件夹）。', "The project contains a path this computer's file system cannot store as-is (for example names that differ only by letter case)."),
+        nextStep: textFor(locale, '请在 Overleaf 中重命名相关文件或文件夹，然后重试。', 'Rename the affected file or folder in Overleaf, then retry.'),
+        failureCode: 'project_path_unrepresentable'
       };
     }
     if (/^codex_local_skills_/.test(String(context.code || ''))

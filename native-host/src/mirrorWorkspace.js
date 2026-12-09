@@ -25,6 +25,40 @@ const PAGE_SNAPSHOT_METHODS = new Set([
 // mirror scan so queue/result/log files can never enter Overleaf writeback.
 const SUBAGENT_QUEUE_DIR = '.codex-overleaf-subagents';
 
+const CASE_INSENSITIVE_DIR_CACHE = new Map();
+
+function isCaseInsensitiveFilesystem(rootDir, platform = process.platform) {
+  if (platform === 'win32') return true;
+  const fallback = platform === 'darwin';
+  let directory = path.resolve(rootDir || '.');
+  while (!fs.existsSync(directory)) {
+    const parent = path.dirname(directory);
+    if (parent === directory) return fallback;
+    directory = parent;
+  }
+  try {
+    if (!fs.statSync(directory).isDirectory()) directory = path.dirname(directory);
+    const resolvedDir = fs.realpathSync(directory);
+    if (CASE_INSENSITIVE_DIR_CACHE.has(resolvedDir)) {
+      return CASE_INSENSITIVE_DIR_CACHE.get(resolvedDir);
+    }
+    const name = `.codex-case-probe-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
+    const target = path.join(resolvedDir, name);
+    fs.writeFileSync(target, '', { flag: 'wx' });
+    let caseInsensitive;
+    try {
+      caseInsensitive = fs.existsSync(path.join(resolvedDir, name.toUpperCase()));
+    } finally {
+      fs.rmSync(target, { force: true });
+    }
+    if (CASE_INSENSITIVE_DIR_CACHE.size >= 64) CASE_INSENSITIVE_DIR_CACHE.clear();
+    CASE_INSENSITIVE_DIR_CACHE.set(resolvedDir, caseInsensitive);
+    return caseInsensitive;
+  } catch (_error) {
+    return fallback;
+  }
+}
+
 function getProjectMirror(projectId, options = {}) {
   const rootDir = path.resolve(options.rootDir || getDefaultMirrorRoot(options));
   const projectKey = normalizeProjectKey(projectId);
@@ -59,7 +93,17 @@ async function syncOverleafToMirror({ projectId, project, rootDir, evidenceProje
   const fullProjectSnapshot = project?.capabilities?.fullProjectSnapshot !== false;
   const skippedFiles = resolveUnreadSnapshotFiles(project, normalized, previous, fullProjectSnapshot);
   // Runtime platform is authoritative; request fields cannot opt out of this check.
-  assertProjectPathsForPlatform([...files, ...skippedFiles].map(file => file.path), process.platform);
+  const incomingPaths = new Set(files.map(file => file.path));
+  const retainedBaselinePaths = fullProjectSnapshot ? [] : [
+    ...(previous.files || []).map(file => file.path),
+    ...(previous.unreadFiles || []).map(file => file.path)
+  ].filter(filePath => filePath && !incomingPaths.has(filePath));
+  const caseInsensitive = isCaseInsensitiveFilesystem(path.dirname(mirror.projectRoot), process.platform);
+  assertProjectPathsForPlatform(
+    [...retainedBaselinePaths, ...files.map(file => file.path), ...skippedFiles.map(file => file.path)],
+    process.platform,
+    { caseInsensitive }
+  );
   const unreadPaths = new Set(skippedFiles.map(file => file.path));
   const nextPaths = new Set([...files.map(file => file.path), ...unreadPaths]);
   if (fullProjectSnapshot) {
@@ -857,6 +901,18 @@ async function applyFileOverlays({ projectId, overlays, rootDir, evidenceProject
   }
   const filesByPath = new Map((baseline.files || []).map(f => [f.path, f]));
   const unreadPaths = new Set((baseline.unreadFiles || []).map(file => file.path));
+  const overlayPaths = [];
+  for (const overlay of overlays || []) {
+    if (!overlay?.path || typeof overlay.content !== 'string') continue;
+    const normalizedPath = normalizeRelativePath(overlay.path);
+    if (!unreadPaths.has(normalizedPath)) overlayPaths.push(normalizedPath);
+  }
+  const existingPaths = [
+    ...(baseline.files || []).map(file => file.path),
+    ...(baseline.unreadFiles || []).map(file => file.path)
+  ].filter(Boolean);
+  const caseInsensitive = isCaseInsensitiveFilesystem(path.dirname(mirror.projectRoot), process.platform);
+  assertProjectPathsForPlatform([...existingPaths, ...overlayPaths], process.platform, { caseInsensitive });
   const references = baselineTextReferences(baseline);
   // Validate the entire request against the unchanged baseline before any file
   // or baseline write. An earlier overlay cannot hide a later misattribution.
@@ -1283,6 +1339,7 @@ module.exports = {
   getDefaultMirrorRoot,
   getMirrorStatus,
   getProjectMirror,
+  isCaseInsensitiveFilesystem,
   markMirrorDirty,
   patchMirrorFiles,
   syncOverleafToMirror

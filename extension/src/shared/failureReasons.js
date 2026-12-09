@@ -368,6 +368,11 @@
       fallbackUserMessage: 'The local service did not respond.',
       fallbackNextAction: 'Retry, or open Diagnostics to check the local connection.'
     },
+    project_path_unrepresentable: {
+      stage: 'native', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: "The project contains a path this computer's file system cannot store as-is (for example names that differ only by letter case).",
+      fallbackNextAction: 'Rename the affected file or folder in Overleaf, then retry.'
+    },
     native_protocol_incompatible: {
       stage: 'native', severity: 'blocked', defaultRetryable: true,
       fallbackUserMessage: 'Native host version or capabilities do not match the extension.',
@@ -1099,7 +1104,9 @@
       if (user && next) return { userMessage: user.replace('{status}', () => String(zip.status)), nextAction: next };
       if (failure.userMessage && failure.nextAction) return { userMessage: failure.userMessage, nextAction: failure.nextAction };
     }
-    const userTemplate = code ? lookup('failureReason_' + code + '_user') : undefined;
+    const userTemplate = code ? (code === 'project_path_unrepresentable' && !failure?.file
+      ? lookup('failureReason_project_path_unrepresentable_no_file_user')
+      : lookup('failureReason_' + code + '_user')) : undefined;
     const nextTemplate = (code ? lookup('failureReason_' + code + '_next') : undefined)
       || (REVIEW_DISPLAY_CODES.has(code) ? lookup('failureReason_review_detail_next') : undefined);
     const userMessage = userTemplate

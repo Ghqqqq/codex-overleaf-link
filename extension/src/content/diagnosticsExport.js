@@ -1,11 +1,12 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.CodexOverleafModuleRegistry.define('DiagnosticsExport', [], factory);
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('../shared/pathRedaction'));
+  else root.CodexOverleafModuleRegistry.define('DiagnosticsExport', ['PathRedaction'], factory);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (PathRedaction) {
   'use strict';
 
   function create(deps = {}) {
     const { root, window, document, Blob, URL, TextEncoder, AuditRecords, StorageDb, CodexOverleafCompatibility, getState, getCurrentRunView, getCurrentProjectId, findRunRecord, getMirrorFreshness, getExtensionCompatibilityMetadata, getModelDiscovery, getGovernanceRulesForCurrentProject, sendBackgroundNative, fallbackNativeCompatibility, isNativeCompatibilityCompatible, getNativeCompatibilityClassification, callPageBridge, showPluginToast, tr, RUN_SNAPSHOT_ZIP_TIMEOUT_MS } = deps;
+    const pathRedaction = deps.PathRedaction || PathRedaction;
 
   function exposeSmokeHelper() {
     const helper = Object.freeze({
@@ -151,12 +152,12 @@
       .slice().reverse().sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0)).slice(0, 8);
     const [auditLogs, mirror, nativeDiagnostics] = await Promise.all([
       getRecentAuditLogsForCurrentProject({ projectId, accountScopeId }),
-      getMirrorFreshness().catch(error => ({ status: 'unavailable', errorCode: error.message })),
+      getMirrorFreshness().catch(error => ({ status: 'unavailable', errorCode: formatDiagnosticErrorCode(error) })),
       getNativeDiagnosticsSummaryForBundle()
     ]);
     if (getCurrentProjectId() !== projectId) throw new Error('Project changed during diagnostics export; export again.');
     if (deps.getAccountScopeId?.() !== accountScopeId) throw new Error('Account changed during diagnostics export; export again.');
-    const bundle = AuditRecords.buildDiagnosticBundle({
+    const bundle = redactDiagnosticStrings(AuditRecords.buildDiagnosticBundle({
       excludeContent: true,
       compatibility: {
         extension: getExtensionCompatibilityMetadata(),
@@ -171,7 +172,7 @@
       recentRuns,
       governance: getGovernanceRulesForCurrentProject(),
       projectId
-    });
+    }));
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -184,6 +185,43 @@
     showPluginToast(tr('diagnosticsExportDone'), { status: 'completed' });
   }
 
+  function redactDiagnosticString(value) {
+    if (typeof value !== 'string' || !value) {
+      return typeof value === 'string' ? value : '';
+    }
+    const localPathRedacted = pathRedaction?.redactLocalPaths
+      ? pathRedaction.redactLocalPaths(value, '[REDACTED_LOCAL_PATH]')
+      : value;
+    return AuditRecords?.redactDiagnosticText
+      ? AuditRecords.redactDiagnosticText(localPathRedacted)
+      : localPathRedacted;
+  }
+
+  function formatDiagnosticErrorCode(error, fallback = '') {
+    const code = typeof error?.code === 'string' ? error.code.trim() : '';
+    if (code) {
+      return redactDiagnosticString(code);
+    }
+    const message = typeof error?.message === 'string'
+      ? error.message
+      : (typeof error === 'string' ? error : '');
+    const redacted = message ? redactDiagnosticString(message) : '';
+    return redacted || fallback;
+  }
+
+  function redactDiagnosticStrings(value) {
+    if (Array.isArray(value)) {
+      return value.map(redactDiagnosticStrings);
+    }
+    if (typeof value === 'string') {
+      return redactDiagnosticString(value);
+    }
+    if (!value || typeof value !== 'object') {
+      return value;
+    }
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactDiagnosticStrings(item)]));
+  }
+
   async function getNativeDiagnosticsSummaryForBundle() {
     try {
       const params = CodexOverleafCompatibility?.buildBridgePingParams
@@ -191,7 +229,8 @@
         : {};
       const response = await sendBackgroundNative({ method: 'bridge.ping', params });
       if (!response?.ok) {
-        const errorCode = response?.error?.code || 'native_unavailable';
+        const rawCode = typeof response?.error?.code === 'string' ? response.error.code.trim() : '';
+        const errorCode = rawCode ? redactDiagnosticString(rawCode) : 'native_unavailable';
         return {
           platform: { status: 'unavailable', errorCode },
           nativeEnvironment: { status: 'unavailable', errorCode }
@@ -207,7 +246,7 @@
         nativeEnvironment: response.result?.environment || {}
       };
     } catch (error) {
-      const errorCode = error?.message || 'native_unavailable';
+      const errorCode = formatDiagnosticErrorCode(error, 'native_unavailable');
       return {
         platform: { status: 'unavailable', errorCode },
         nativeEnvironment: { status: 'unavailable', errorCode }
