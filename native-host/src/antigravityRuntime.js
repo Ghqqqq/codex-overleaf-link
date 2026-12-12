@@ -5,10 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 const { fileURLToPath } = require('node:url');
 const { isDeepStrictEqual } = require('node:util');
 const { version: PACKAGE_VERSION } = require('../../package.json');
-const { AntigravityAcpClient } = require('./antigravityAcpClient');
+const { AntigravityAcpClient, promptTooLargeError } = require('./antigravityAcpClient');
 const { runOwnedNativeHelper } = require('./nativeHelperLifecycle');
 const { getHomeDir } = require('./nativeHostPlatform');
 const { resolveAntigravityExecutable } = require('./nativeEnvironment');
@@ -31,6 +32,8 @@ const ANTIGRAVITY_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 const ANTIGRAVITY_STATUS_TIMEOUT_MS = 20000;
 const ANTIGRAVITY_VERSION_PROBE_TIMEOUT_MS = 2000;
 const ANTIGRAVITY_CANCEL_GRACE_MS = 1500;
+const ANTIGRAVITY_CONFIG_SETTLE_MS = 40;
+const MAX_PENDING_CONFIG_SESSIONS = 4;
 const MAX_PERMISSION_CONTINUATIONS = 2;
 const MAX_TURN_TEXT_BYTES = 1024 * 1024;
 const MAX_TRACKED_TOOLS = 256;
@@ -70,8 +73,10 @@ const PASSTHROUGH_MAPPED_CODES = new Set([
   'antigravity_unsupported_operation',
   'antigravity_mode_unavailable',
   'antigravity_models_unavailable',
+  'antigravity_prompt_too_large',
   'antigravity_protocol_unsupported',
   'antigravity_session_invalid',
+  'codex_timeout',
   'provider_model_not_found',
   'provider_model_not_configured',
   'thread_resume_failed'
@@ -153,6 +158,19 @@ function isAntigravityRateLimitError(error) {
     || /\b429\b[\s\S]{0,80}\b(?:rate|quota|exhausted|too many)\b/i.test(combined);
 }
 
+function getPromptHttpStatus(error, text) {
+  const data = error.rpcData ?? error.data;
+  const statuses = [data?.httpStatus, data?.statusCode, data?.status, data?.code, data?.error?.code, error.status, error.rpcCode].map(Number);
+  const priorityStatus = statuses.find(status => status === 401 || status === 429);
+  if (priorityStatus) return priorityStatus;
+  let status = statuses.includes(413) ? 413 : undefined;
+  for (const match of text.matchAll(/\b(?:HTTP(?:\/\d+(?:\.\d+)?)?|status(?: code)?)\s*[:=]?\s*(401|413|429)\b/gi)) {
+    status = Number(match[1]);
+    if (status !== 413) break;
+  }
+  return status;
+}
+
 function mapAntigravityError(error, fallbackCode = 'antigravity_failed') {
   if (!error) return codedError(fallbackCode, 'Antigravity request failed.');
   if (error.code === 'codex_cancelled' || error.code === 'codex_process_stop_unconfirmed') {
@@ -167,19 +185,27 @@ function mapAntigravityError(error, fallbackCode = 'antigravity_failed') {
       { cause: error }
     );
   }
-  if (isAntigravityRateLimitError(error)) {
+  const promptRejection = error.code === 'ACP_RPC_ERROR' && error.rpcMethod === 'session/prompt';
+  const promptText = promptRejection
+    ? `${error.message || ''} ${extractRpcDataText(rpcData)} ${extractRpcDataText(rpcData?.error)}`.replace(/[_-]/g, ' ')
+    : '';
+  const promptStatus = promptRejection ? getPromptHttpStatus(error, promptText) : undefined;
+  if (promptStatus === 429 || (promptStatus !== 401 && isAntigravityRateLimitError(error))) {
     return codedError(
       'antigravity_rate_limited',
       sanitizeProviderMessage(error.message || 'Antigravity rate limit or quota exceeded. Wait briefly and retry.'),
       { cause: error }
     );
   }
-  if (isAntigravityAuthError(error)) {
+  if (promptStatus === 401 || isAntigravityAuthError(error)) {
     return codedError(
       'antigravity_auth_required',
       'Antigravity authentication is required. Sign in with Google in Provider settings and retry.',
       { cause: error }
     );
+  }
+  if (promptStatus === 413 || /\b(?:payload|request(?: entity| body)?|prompt) (?:is )?too (?:large|long)\b/i.test(promptText)) {
+    return promptTooLargeError();
   }
   if (PASSTHROUGH_MAPPED_CODES.has(error.code)) {
     return codedError(error.code, safeMessage, { cause: error });
@@ -555,7 +581,8 @@ function flattenSelectValues(option) {
   if (!Array.isArray(option?.options)) return [];
   return option.options
     .flatMap(entry => Array.isArray(entry?.options) ? entry.options : [entry])
-    .filter(entry => entry && typeof entry.value === 'string' && entry.value.trim());
+    .filter(entry => entry && typeof entry.value === 'string' && entry.value.trim())
+    .map(entry => ({ ...entry, value: entry.value.trim() }));
 }
 
 function findConfigOption(configOptions, kind) {
@@ -1715,25 +1742,25 @@ function captureSessionConfigMetadata(configState, payload) {
   if (!payload || typeof payload !== 'object') return;
   if (Array.isArray(payload.configOptions)) {
     configState.options = payload.configOptions;
+    configState.currentModeId = '';
+    configState.currentModelId = '';
   }
-  if (typeof payload.modes?.currentModeId === 'string') {
-    configState.currentModeId = payload.modes.currentModeId.trim();
-  }
-  if (typeof payload.models?.currentModelId === 'string') {
-    configState.currentModelId = payload.models.currentModelId.trim();
-  }
+  const optionValue = kind => {
+    const value = findConfigOption(payload.configOptions, kind)?.currentValue;
+    return typeof value === 'string' && !value.trim() ? undefined : value;
+  };
+  const mode = optionValue('mode') ?? payload.modes?.currentModeId ?? payload.currentModeId;
+  const model = optionValue('model') ?? payload.models?.currentModelId;
+  if (typeof mode === 'string') configState.currentModeId = mode.trim();
+  if (typeof model === 'string') configState.currentModelId = model.trim();
 }
 
 async function applyExplicitSessionConfig(client, sessionId, configState, input, signal) {
-  const setOption = async (configId, value) => {
-    const result = await client.request('session/set_config_option', {
-      sessionId,
-      configId,
-      value
-    }, { signal });
-    captureSessionConfigMetadata(configState, result);
-    return result;
-  };
+  const setOption = (configId, value) => client.request('session/set_config_option', {
+    sessionId,
+    configId,
+    value
+  }, { signal, onResponse: result => captureSessionConfigMetadata(configState, result) });
 
   // 1. Always set mode `default` explicitly so every edit/execute goes through Native permission gate.
   const modeOption = findConfigOption(configState.options, 'mode');
@@ -1782,7 +1809,7 @@ async function applyExplicitSessionConfig(client, sessionId, configState, input,
         ? effortChoices.find(entry => entry.value.toLowerCase() === requestedEffort
           || String(entry.name || '').toLowerCase() === requestedEffort)
         : null;
-      const fallback = (thoughtOption.currentValue && effortChoices.find(entry => entry.value === thoughtOption.currentValue))
+      const fallback = effortChoices.find(entry => entry.value === String(thoughtOption.currentValue || '').trim())
         || effortChoices.find(entry => entry.value.toLowerCase() === 'high')
         || effortChoices.find(entry => entry.value.toLowerCase() === 'medium')
         || effortChoices[0];
@@ -1795,11 +1822,11 @@ async function applyExplicitSessionConfig(client, sessionId, configState, input,
     await setOption('thought_level', requestedEffort);
   }
 
-  // 4. Verify returned configOptions / session state confirmed mode === 'default' and Gemini base model.
-  const confirmedModeOption = findConfigOption(configState.options, 'mode');
-  const confirmedMode = typeof confirmedModeOption?.currentValue === 'string'
-    ? confirmedModeOption.currentValue.trim()
-    : String(configState.currentModeId || '').trim();
+  return targetModel;
+}
+
+function verifySessionConfig(configState, targetModel, promptSubmitted = false) {
+  const confirmedMode = configState.currentModeId;
   if (confirmedMode !== 'default') {
     throw codedError(
       'antigravity_mode_unavailable',
@@ -1807,24 +1834,20 @@ async function applyExplicitSessionConfig(client, sessionId, configState, input,
     );
   }
 
-  const confirmedModelOption = findConfigOption(configState.options, 'model');
-  const confirmedBaseModel = typeof confirmedModelOption?.currentValue === 'string' && confirmedModelOption.currentValue.trim()
-    ? confirmedModelOption.currentValue.trim()
-    : stripModelEffortSuffix(configState.currentModelId);
-  if (!isGeminiBaseModelId(confirmedBaseModel)) {
+  if (configState.currentModelId === targetModel) return;
+  const confirmedBaseModel = stripModelEffortSuffix(configState.currentModelId);
+  if (!promptSubmitted && !isGeminiBaseModelId(confirmedBaseModel)) {
     throw codedError(
       'provider_model_not_configured',
       `Antigravity did not confirm a Gemini base model (current: "${confirmedBaseModel || 'unconfirmed'}").`
     );
   }
-  if (confirmedBaseModel !== targetModel) {
+  if (confirmedBaseModel !== stripModelEffortSuffix(targetModel)) {
     throw codedError(
       'provider_model_not_found',
       `Antigravity did not activate requested Gemini model "${targetModel}" (current: "${confirmedBaseModel}").`
     );
   }
-
-  return { model: confirmedBaseModel };
 }
 
 function truncateStringToUtf8Bytes(text, maxBytes) {
@@ -2111,6 +2134,9 @@ async function runAntigravitySession(input = {}) {
   const setupAbortController = new AbortController();
 
   const configState = { options: [], currentModeId: '', currentModelId: '' };
+  let pendingSessionConfigs = null;
+  let targetModel = '';
+  let settlingConfig = false;
   const tools = new Map();
   let promptCycle = 0;
   let declinedInCycle = [];
@@ -2192,12 +2218,14 @@ async function runAntigravitySession(input = {}) {
   input.signal?.addEventListener('abort', onAbort, { once: true });
 
   const timeout = createOptionalTimeout(env.CODEX_OVERLEAF_CODEX_TIMEOUT_MS, timeoutMs => {
+    if (cancelRequested) return;
     timedOutError = new Error(`Antigravity ACP did not complete within configured timeout (${timeoutMs}ms)`);
     requestTurnCancel(timedOutError);
   });
   const idleTimeoutMs = parseOptionalPositiveInteger(env.CODEX_OVERLEAF_CODEX_IDLE_TIMEOUT_MS) || 600000;
   const idleWatchdog = createCodexIdleWatchdog(idleTimeoutMs, ms => {
-    timedOutError = new Error(`Antigravity ACP produced no events for ${ms}ms (idle watchdog); the run was aborted to release the project lock.`);
+    if (cancelRequested || settlingConfig) return;
+    timedOutError = codedError('codex_timeout', `Antigravity ACP timed out after ${ms}ms without events (idle watchdog); the run was aborted to release the project lock.`);
     requestTurnCancel(timedOutError);
   });
 
@@ -2217,6 +2245,7 @@ async function runAntigravitySession(input = {}) {
         if (!turnActive || cancelRequested || params.sessionId !== activeSessionId) {
           return selectPermissionOutcome(false, params.options).response;
         }
+        idleWatchdog.reset();
         const partial = params.toolCall && typeof params.toolCall === 'object' ? params.toolCall : {};
         const toolCallId = typeof partial.toolCallId === 'string' && partial.toolCallId
           ? partial.toolCallId
@@ -2299,14 +2328,35 @@ async function runAntigravitySession(input = {}) {
         if (message.method !== 'session/update') return;
         const params = message.params || {};
         const update = params.update;
-        if (!update || typeof update.sessionUpdate !== 'string') return;
-        if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
-          if (!activeSessionId || params.sessionId === activeSessionId) {
-            configState.options = update.configOptions;
+        if (!update || typeof update.sessionUpdate !== 'string' || !update.sessionUpdate.trim()) return;
+        if (cancelRequested) return;
+        const configUpdate = (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions))
+          || (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string');
+        if (!activeSessionId) {
+          if (!pendingSessionConfigs || !configUpdate || typeof params.sessionId !== 'string' || !params.sessionId.trim()) return;
+          const pending = pendingSessionConfigs.get(params.sessionId) || {};
+          captureSessionConfigMetadata(pending, update);
+          pendingSessionConfigs.delete(params.sessionId);
+          pendingSessionConfigs.set(params.sessionId, pending);
+          if (pendingSessionConfigs.size > MAX_PENDING_CONFIG_SESSIONS) {
+            pendingSessionConfigs.delete(pendingSessionConfigs.keys().next().value);
           }
           return;
         }
-        if (!turnActive || params.sessionId !== activeSessionId) return;
+        if (params.sessionId !== activeSessionId) return;
+        idleWatchdog.reset();
+        if (configUpdate) {
+          captureSessionConfigMetadata(configState, update);
+          if (targetModel && !settlingConfig) {
+            try {
+              verifySessionConfig(configState, targetModel, promptSubmitted);
+            } catch (error) {
+              requestTurnCancel(error);
+            }
+          }
+          return;
+        }
+        if (!turnActive) return;
 
         switch (update.sessionUpdate) {
           case 'agent_thought_chunk': {
@@ -2454,6 +2504,10 @@ async function runAntigravitySession(input = {}) {
     assertSetupActive();
     const rawThreadId = String(input.threadId || '').trim();
     const resumeSessionId = stripAntigravityThreadPrefix(rawThreadId);
+    let currentPromptBlocks = buildPromptBlocks(input, initResult);
+    const promptBytes = Buffer.byteLength(JSON.stringify(currentPromptBlocks), 'utf8');
+    client.assertPromptFits(resumeSessionId, promptBytes);
+    assertSetupActive();
 
     if (rawThreadId && !resumeSessionId) {
       emitEvent(
@@ -2466,15 +2520,18 @@ async function runAntigravitySession(input = {}) {
 
     if (resumeSessionId) {
       try {
-        const resumeResult = await client.request('session/resume', {
+        activeSessionId = resumeSessionId;
+        await client.request('session/resume', {
           sessionId: resumeSessionId,
           cwd: workspacePath,
           mcpServers: []
         }, {
           signal: setupAbortController.signal,
-          onResponse: res => captureSessionConfigMetadata(configState, res)
+          onResponse: res => {
+            activeSessionId = String(res?.sessionId || resumeSessionId).trim();
+            captureSessionConfigMetadata(configState, res);
+          }
         });
-        activeSessionId = String(resumeResult?.sessionId || resumeSessionId).trim();
       } catch (resumeError) {
         assertSetupActive();
         if (isAntigravityAuthError(resumeError)) {
@@ -2487,6 +2544,7 @@ async function runAntigravitySession(input = {}) {
         );
       }
     } else {
+      pendingSessionConfigs = new Map();
       const newSessionResult = await client.request('session/new', {
         cwd: workspacePath,
         mcpServers: []
@@ -2495,7 +2553,9 @@ async function runAntigravitySession(input = {}) {
         onResponse: res => {
           if (typeof res?.sessionId === 'string' && res.sessionId.trim()) {
             activeSessionId = res.sessionId.trim();
+            Object.assign(configState, pendingSessionConfigs.get(activeSessionId));
           }
+          pendingSessionConfigs = null;
           captureSessionConfigMetadata(configState, res);
         }
       });
@@ -2506,9 +2566,16 @@ async function runAntigravitySession(input = {}) {
     }
 
     assertSetupActive();
+    client.assertPromptFits(activeSessionId, promptBytes);
     activeThreadId = formatAntigravityThreadId(activeSessionId);
-    await applyExplicitSessionConfig(client, activeSessionId, configState, input, setupAbortController.signal);
+    targetModel = await applyExplicitSessionConfig(client, activeSessionId, configState, input, setupAbortController.signal);
     assertSetupActive();
+    settlingConfig = true;
+    await delay(ANTIGRAVITY_CONFIG_SETTLE_MS);
+    settlingConfig = false;
+    assertSetupActive();
+    idleWatchdog.reset();
+    verifySessionConfig(configState, targetModel);
 
     activeTurnId = `agy-turn-${crypto.randomUUID()}`;
     const control = Object.freeze({
@@ -2537,9 +2604,6 @@ async function runAntigravitySession(input = {}) {
       turnId: activeTurnId,
       turn: { id: activeTurnId, status: 'inProgress' }
     }, 'running');
-
-    let currentPromptBlocks = buildPromptBlocks(input, initResult);
-    assertSetupActive();
 
     const emitPromptUsageIfPresent = rawUsage => {
       if (!rawUsage || typeof rawUsage !== 'object') return;
@@ -2573,12 +2637,8 @@ async function runAntigravitySession(input = {}) {
     };
 
     const assertContinuationActive = () => {
-      if (timedOutError) {
-        throw timedOutError;
-      }
-      if (cancelRequested || input.signal?.aborted) {
-        throw getAbortReason(input.signal);
-      }
+      throwIfAborted(setupAbortController.signal);
+      throwIfAborted(input.signal);
     };
 
     let continuationCount = 0;
@@ -2597,12 +2657,7 @@ async function runAntigravitySession(input = {}) {
       const outcome = await Promise.race([promptOutcome, cancelGraceExpired]);
       turnActive = false;
 
-      if (timedOutError) {
-        throw timedOutError;
-      }
-      if (outcome.cancelGraceTimeout || cancelRequested || input.signal?.aborted) {
-        throw getAbortReason(input.signal);
-      }
+      assertContinuationActive();
       if (outcome.error) {
         throw mapAntigravityError(outcome.error, 'codex_turn_failed');
       }

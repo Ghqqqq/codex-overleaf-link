@@ -296,6 +296,9 @@
     "antigravity_rate_limited": {
       "code": "antigravity_rate_limited"
     },
+    "antigravity_prompt_too_large": {
+      "code": "antigravity_prompt_too_large"
+    },
     "antigravity_runtime_error": {
       "code": "antigravity_runtime_error"
     }
@@ -1082,6 +1085,14 @@
         conclusionEn: 'Antigravity reached a request rate or quota limit.',
         nextZh: '请稍候重试，或切换到其他模型或模型服务。',
         nextEn: 'Wait briefly before retrying, or switch to another model or provider.'
+      },
+      {
+        code: 'antigravity_prompt_too_large',
+        pattern: /antigravity_prompt_too_large/i,
+        conclusionZh: '消息过大，无法发送给 Antigravity。',
+        conclusionEn: 'This message is too large for Antigravity.',
+        nextZh: '请压缩图片或减少图片数量后重新发送。',
+        nextEn: 'Reduce the size or number of images and send the message again.'
       },
       {
         pattern: /provider_revision_conflict|active provider changed|provider changed in another tab/i,

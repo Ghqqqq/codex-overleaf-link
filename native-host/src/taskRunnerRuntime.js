@@ -54,7 +54,7 @@ const activeRunEntries = new Map();
 // Overleaf tab was reloaded — the requestId lived in content-side JS state
 // and is gone, but the native-host-side controller is still running).
 const activeRunByProject = new Map();
-const CODEX_RUN_PASSTHROUGH_ERROR_CODES = new Set(['thread_resume_failed', 'codex_no_usable_result', 'codex_context_limit', 'codex_process_stop_unconfirmed', 'selected_context_unresolved', 'codex_local_skill_unavailable', 'document_identity_mismatch', 'project_path_unrepresentable', 'provider_model_not_found', 'provider_model_not_configured', 'antigravity_not_found', 'antigravity_auth_required', 'antigravity_rate_limited', 'antigravity_mode_unavailable', 'antigravity_unsupported_operation']);
+const CODEX_RUN_PASSTHROUGH_ERROR_CODES = new Set(['thread_resume_failed', 'codex_no_usable_result', 'codex_context_limit', 'codex_timeout', 'codex_process_stop_unconfirmed', 'selected_context_unresolved', 'codex_local_skill_unavailable', 'document_identity_mismatch', 'project_path_unrepresentable', 'provider_model_not_found', 'provider_model_not_configured', 'antigravity_not_found', 'antigravity_auth_required', 'antigravity_rate_limited', 'antigravity_mode_unavailable', 'antigravity_unsupported_operation']);
 
 async function handleRequest(request, env = process.env, emit = () => {}) {
   if (!request || typeof request !== 'object') {

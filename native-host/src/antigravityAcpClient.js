@@ -18,6 +18,23 @@ function acpError(message, code = 'ACP_TRANSPORT_CLOSED', extra = {}) {
   return Object.assign(new Error(message), { code, ...extra });
 }
 
+function encodeAcpFrame(payload) {
+  return `${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`;
+}
+
+function promptTooLargeError() {
+  return acpError(
+    'The Antigravity prompt exceeds the message size limit. Reduce the size or number of images and try again.',
+    'antigravity_prompt_too_large'
+  );
+}
+
+function assertOutboundFrameSize(method, bytes) {
+  if (bytes <= MAX_ACP_FRAME_CHARS) return;
+  if (method === 'session/prompt') throw promptTooLargeError();
+  throw acpError('Antigravity ACP outbound message exceeds the size limit.', 'ACP_FRAME_TOO_LARGE');
+}
+
 function buildSpawnSpec(executable, geminiDir, platform = process.platform) {
   const args = ['acp', '--gemini-dir', geminiDir];
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(executable || ''))) {
@@ -143,10 +160,7 @@ class AntigravityAcpClient {
       }
     });
     this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', chunk => {
-      this.onActivity?.();
-      this.read(chunk);
-    });
+    this.child.stdout.on('data', chunk => this.read(chunk));
     this.child.stdout.on('end', () => {
       if (this.closed) return;
       if (this.frameParts.some(part => part.trim())) {
@@ -168,7 +182,6 @@ class AntigravityAcpClient {
     });
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', chunk => {
-      this.onActivity?.();
       this.stderr = (this.stderr + chunk).slice(-MAX_ACP_STDERR_CHARS);
     });
   }
@@ -262,10 +275,11 @@ class AntigravityAcpClient {
           pending.reject(acpError(
             sanitizeProviderMessage(String(message.error.message || 'Antigravity ACP request failed.'), [], 2000),
             'ACP_RPC_ERROR',
-            { rpcCode: message.error.code, rpcData: message.error.data }
+            { rpcMethod: pending.method, rpcCode: message.error.code, rpcData: message.error.data }
           ));
         } else if (Object.prototype.hasOwnProperty.call(message, 'result')) {
           try {
+            this.onActivity?.();
             pending.onResponse?.(message.result);
             pending.resolve(message.result);
           } catch (error) {
@@ -281,16 +295,23 @@ class AntigravityAcpClient {
     }
   }
 
+  assertPromptFits(sessionId, promptBytes) {
+    const frame = encodeAcpFrame({ id: this.nextId, method: 'session/prompt', params: { sessionId, prompt: [] } });
+    const envelopeBytes = Buffer.byteLength(frame, 'utf8') - Buffer.byteLength('[]');
+    assertOutboundFrameSize('session/prompt', envelopeBytes + promptBytes);
+  }
+
   send(payload) {
     if (this.failure) throw this.failure;
     if (this.closed || !this.child.stdin?.writable) {
       throw acpError('Antigravity ACP connection is closed.');
     }
-    const frame = `${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`;
-    if (this.child.stdin.writableLength + Buffer.byteLength(frame, 'utf8') > MAX_ACP_FRAME_CHARS) {
+    const frame = encodeAcpFrame(payload);
+    const frameBytes = Buffer.byteLength(frame, 'utf8');
+    assertOutboundFrameSize(payload.method, frameBytes);
+    if (this.child.stdin.writableLength + frameBytes > MAX_ACP_FRAME_CHARS) {
       throw acpError('Antigravity ACP stdin buffer limit exceeded.', 'ACP_BACKPRESSURE');
     }
-    this.onActivity?.();
     this.child.stdin.write(frame);
   }
 
@@ -432,5 +453,6 @@ module.exports = {
   MAX_ACP_FRAME_CHARS,
   MAX_ACP_STDERR_CHARS,
   acpError,
-  buildSpawnSpec
+  buildSpawnSpec,
+  promptTooLargeError
 };
