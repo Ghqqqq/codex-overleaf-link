@@ -6,6 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { buildSync, transformSync } from 'esbuild';
+import { managedRuntimeAssets, OLDEST_UPDATE_BASE } from './update-hop-manifest.mjs';
 import {
   CONTENT_BUNDLE_GENERATED_FILES,
   CONTENT_BUNDLE_RELATIVE_PATH,
@@ -15,13 +17,14 @@ import {
 const require = createRequire(import.meta.url);
 const { buildManagedExtensionTree } = require('../native-host/src/managedInstall.js');
 const { buildRuntimeFileManifest } = require('../native-host/src/runtimeInstaller.js');
-const { createUpdateBundleArchive } = require('../native-host/src/updateArchive.js');
+const { createUpdateBundleArchive, extractVerifiedUpdateBundle } = require('../native-host/src/updateArchive.js');
 const { BOOTSTRAP_PROTOCOL } = require('../native-host/src/updateTrust.js');
 const { buildBootstrapMigrationDescriptor, BOOTSTRAP_MIGRATION_IMPLEMENTATION_FILES } =
   require('../native-host/src/bootstrapMigrationContract.js');
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RELEASE_OUTPUT_MARKER = '.codex-overleaf-release-output';
+const RELEASE_BUILD_INPUTS = ['scripts/build-release.mjs', 'scripts/update-hop-manifest.mjs'];
 const BUILD_RELEASE_USAGE = 'Usage: node scripts/build-release.mjs [--output <path>]';
 const DEFAULT_RELEASE_DATE = '2026-05-06';
 const NATIVE_UNINSTALL_HELPER_ARTIFACTS = [
@@ -114,6 +117,7 @@ export function buildRelease(options = {}) {
     rootDir,
     outputPath: updateBundlePath,
     trackedFiles: packagedFiles,
+    contentInputs: new Set(contentBuild?.metadata.inputs),
     version,
     releaseRef,
     releaseChannel
@@ -309,6 +313,7 @@ export function assertRequiredReleaseFilesTracked({ trackedFiles, version }) {
 
 function getRequiredReleaseTrackedFiles(version) {
   return [
+    ...RELEASE_BUILD_INPUTS,
     'package.json',
     'install.sh',
     'install.ps1',
@@ -359,7 +364,69 @@ function createExtensionZip({ rootDir, outputPath, trackedFiles, releaseRef, rel
   }
 }
 
-function createCoordinatedUpdateBundle({ rootDir, outputPath, trackedFiles, version, releaseRef, releaseChannel }) {
+export function assertUpdateBundleBudget(archivePath) {
+  const { tag, limits } = OLDEST_UPDATE_BASE;
+  const destinationRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-update-budget-'));
+  try {
+    extractVerifiedUpdateBundle({ archivePath, destinationRoot, limits });
+  } catch (cause) {
+    throw new Error(`Update bundle cannot be extracted by ${tag} (${limits.maxFiles} entries, ` +
+      `${limits.maxCompressedBytes} compressed bytes, ${limits.maxDecompressedBytes} decompressed bytes, ` +
+      `${limits.maxFileBytes} bytes per file): ${cause.code}: ${cause.message}`, { cause });
+  } finally {
+    fs.rmSync(destinationRoot, { recursive: true, force: true });
+  }
+}
+
+function nativeGraphSource(entry) {
+  const { code } = transformSync(fs.readFileSync(entry.sourcePath, 'utf8'), { legalComments: 'none' });
+  if (entry.relativePath === 'native-host/src/writingStylePdfWorker.js') {
+    const vendorRoot = 'const root = path.join(__dirname, "vendor", "pdfjs");';
+    return code.replace(`${vendorRoot}\n  const pdf = await import(pathToFileURL(path.join(root, "pdf.mjs")).href);`,
+      `${vendorRoot}\n  const pdf = await import("./vendor/pdfjs/pdf.mjs");`);
+  }
+  const unbound = code.replace('import { createRequire } from "node:module";', '')
+    .replace('const require = createRequire(import.meta.url);', '');
+  if (/\b(?:createRequire|require)\b/.test(unbound.replace(/\brequire\("[^"\\]+"\)/g, ''))) {
+    throw new Error(`Native update dependencies require literal require() calls in ${entry.relativePath}.`);
+  }
+  return unbound;
+}
+
+export function nativeUpdateFiles(rootDir, files) {
+  const shared = new Set();
+  function trace(inputs) {
+    const { metafile } = buildSync({
+      absWorkingDir: rootDir, ...inputs, platform: 'node', format: 'esm', bundle: true,
+      write: false, outdir: 'dist/native-graph', metafile: true,
+      external: ['./native-host/src/vendor/pdfjs/pdf.mjs'],
+      logOverride: { 'unsupported-require-call': 'error', 'indirect-require': 'error', 'unsupported-dynamic-import': 'error' }
+    });
+    for (const name of Object.keys(metafile.inputs)) {
+      if (name.startsWith('extension/src/shared/')) shared.add(name);
+    }
+  }
+  const entryPoints = [];
+  for (const entry of files) {
+    const name = entry.relativePath;
+    if (!/^(native-host\/src\/|scripts\/).*\.[cm]?js$/.test(name) || name.startsWith('native-host/src/vendor/')) continue;
+    if (name.startsWith('scripts/') || name === 'native-host/src/writingStylePdfWorker.js') {
+      trace({ stdin: { contents: nativeGraphSource(entry), resolveDir: path.dirname(entry.sourcePath),
+        sourcefile: path.basename(name) } });
+    } else {
+      entryPoints.push(name);
+    }
+  }
+  if (entryPoints.length) trace({ entryPoints });
+  for (const dependency of shared) {
+    if (!files.some(entry => entry.relativePath === dependency)) {
+      throw new Error(`Native update dependency is missing from the runtime manifest: ${dependency}`);
+    }
+  }
+  return files.filter(entry => !/^extension\/src\/shared\/.*\.js$/.test(entry.relativePath) || shared.has(entry.relativePath));
+}
+
+function createCoordinatedUpdateBundle({ rootDir, outputPath, trackedFiles, contentInputs, version, releaseRef, releaseChannel }) {
   const managedExtensionRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-update-extension-'));
   try {
     buildManagedExtensionTree({
@@ -371,14 +438,20 @@ function createCoordinatedUpdateBundle({ rootDir, outputPath, trackedFiles, vers
       allowedFiles: trackedFiles
     });
     const entries = [];
-    for (const filePath of walkRegularFiles(path.join(managedExtensionRoot, 'runtime'))) {
-      const relative = path.relative(path.join(managedExtensionRoot, 'runtime'), filePath).replace(/\\/g, '/');
+    const runtimeRoot = path.join(managedExtensionRoot, 'runtime');
+    const standalone = new Set(managedRuntimeAssets(readJson(path.join(runtimeRoot, 'runtime-manifest.json'))));
+    for (const filePath of walkRegularFiles(runtimeRoot)) {
+      const relative = path.relative(runtimeRoot, filePath).replace(/\\/g, '/');
+      if (/^src\/content\/[^/]+\.js$/.test(relative) && contentInputs.has(`extension/${relative}`)
+        && !standalone.has(relative)) continue;
       entries.push({ sourcePath: filePath, archivePath: `extension-runtime/${relative}` });
     }
-    for (const entry of buildRuntimeFileManifest({ packageRoot: rootDir, allowedFiles: trackedFiles })) {
+    const nativeFiles = buildRuntimeFileManifest({ packageRoot: rootDir, allowedFiles: trackedFiles });
+    for (const entry of nativeUpdateFiles(rootDir, nativeFiles)) {
       entries.push({ sourcePath: entry.sourcePath, archivePath: `native-runtime/${entry.relativePath}` });
     }
     createUpdateBundleArchive({ outputPath, entries });
+    assertUpdateBundleBudget(outputPath);
   } finally {
     fs.rmSync(managedExtensionRoot, { recursive: true, force: true });
   }
@@ -505,6 +578,7 @@ function getGitHeadTrackedFiles(rootDir) {
 
 function getReleaseInputFilesForProvenance({ headTrackedFiles, indexTrackedFiles }) {
   return [...new Set([
+    ...RELEASE_BUILD_INPUTS,
     ...getReleaseInputFiles(headTrackedFiles),
     ...getReleaseInputFiles(indexTrackedFiles)
   ])].sort();

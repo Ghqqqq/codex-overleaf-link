@@ -14,26 +14,59 @@ import { downloadReleaseAsset } from './update-hop-download.mjs';
 import { assertBootstrapSnapshot, isolatedHopEnvironment, startNativeSession,
   stopHopWatchdogs, writeTestTrustPreload } from './update-hop-runtime.mjs';
 import { confirmThroughInstalledBootstrap } from './update-hop-bootstrap-harness.mjs';
+import { managedRuntimeAssets, OLDEST_UPDATE_BASE } from './update-hop-manifest.mjs';
 
 const require = createRequire(import.meta.url);
+const { isNewerStableVersion, parseSemver } = require('../native-host/src/updateTrust.js');
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const cliOptions = parseArgs(process.argv.slice(2));
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 const currentVersion = pkg.version;
 const currentTag = `v${currentVersion}`;
 const releaseDir = path.join(rootDir, 'dist', 'releases', currentTag);
-const baseTag = process.env.CODEX_OVERLEAF_UPDATE_BASE_REF || findPreviousStableTag();
-if (!baseTag) throw new Error('No previous stable tag is available for the managed update hop rehearsal.');
-const baseVersion = baseTag.slice(1);
-const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-update-hop-'));
-const nativeRoot = path.join(tempRoot, 'managed', 'native');
-let native;
 
-try {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const cliOptions = parseArgs(process.argv.slice(2));
+  const baseRef = process.env.CODEX_OVERLEAF_UPDATE_BASE_REF;
+  const bases = updateHopBases({ version: currentVersion, baseRef, additionalBases: cliOptions.additionalBases,
+    previousTag: baseRef ? undefined : findPreviousStableTag() });
+  for (const baseTag of bases) await runBase(baseTag, cliOptions);
+}
+
+export function updateHopBases({ version, baseRef, previousTag, additionalBases = [] }) {
+  const primary = baseRef || previousTag;
+  if (!primary) throw new Error('No previous stable tag is available for the managed update hop rehearsal.');
+  const bases = [primary];
+  if (!baseRef && isNewerStableVersion(version, OLDEST_UPDATE_BASE.tag.slice(1))) {
+    bases.push(OLDEST_UPDATE_BASE.tag);
+  }
+  return [...new Set([...bases, ...additionalBases])];
+}
+
+async function runBase(baseTag, cliOptions) {
+  const baseVersion = baseTag.slice(1);
+  if (!baseTag.startsWith('v') || !parseSemver(baseVersion) || !isNewerStableVersion(currentVersion, baseVersion)) {
+    throw new Error(`Expected a stable update base older than ${currentTag}, got ${baseTag}.`);
+  }
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-update-hop-'));
+  const nativeRoot = path.join(tempRoot, 'managed', 'native');
+  const session = { baseTag, baseVersion, tempRoot, nativeRoot };
+  try {
+    await rehearseUpdateHop(session, cliOptions);
+  } finally {
+    try { await session.native?.close(); }
+    finally {
+      try { await stopHopWatchdogs(nativeRoot); }
+      finally { fs.rmSync(tempRoot, { recursive: true, force: true }); }
+    }
+  }
+}
+
+async function rehearseUpdateHop(session, cliOptions) {
+  const { baseTag, baseVersion, tempRoot, nativeRoot } = session;
   const baseExtensionZip = path.join(tempRoot, `extension-${baseVersion}.zip`);
   const baseNativeTar = path.join(tempRoot, `native-${baseVersion}.tar.gz`);
-  await downloadReleaseAsset(baseTag, `codex-overleaf-link-extension-v${baseVersion}.zip`, baseExtensionZip);
-  await downloadReleaseAsset(baseTag, `codex-overleaf-native-host-v${baseVersion}.tar.gz`, baseNativeTar);
+  await loadBaseAsset(baseTag, `codex-overleaf-link-extension-v${baseVersion}.zip`, baseExtensionZip, cliOptions);
+  await loadBaseAsset(baseTag, `codex-overleaf-native-host-v${baseVersion}.tar.gz`, baseNativeTar, cliOptions);
 
   const extensionRoot = path.join(tempRoot, 'managed', 'extension');
   const oldSourceRoot = path.join(tempRoot, 'old-source');
@@ -41,6 +74,10 @@ try {
   fs.mkdirSync(oldSourceRoot, { recursive: true });
   run('unzip', ['-q', baseExtensionZip, '-d', extensionRoot]);
   run('tar', ['-xzf', baseNativeTar, '-C', oldSourceRoot]);
+  if (JSON.parse(fs.readFileSync(path.join(extensionRoot, 'manifest.json'), 'utf8')).version !== baseVersion
+    || JSON.parse(fs.readFileSync(path.join(oldSourceRoot, 'package.json'), 'utf8')).version !== baseVersion) {
+    throw new Error(`Base extension and Native artifacts must both identify ${baseTag}.`);
+  }
 
   const bootstrapHashesBefore = hashDirectory(path.join(extensionRoot, 'bootstrap'));
   const manifestBytes = fs.readFileSync(path.join(releaseDir, 'release-manifest.json'));
@@ -144,6 +181,11 @@ try {
     if (extensionManifest.background?.service_worker !== 'bootstrap/background.js') {
       throw new Error('Managed update replaced the immutable bootstrap entry point.');
     }
+    const runtimeRoot = path.join(extensionRoot, 'runtime');
+    const runtimeManifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, 'runtime-manifest.json'), 'utf8'));
+    for (const asset of managedRuntimeAssets(runtimeManifest)) {
+      if (!fs.statSync(path.join(runtimeRoot, asset)).isFile()) throw new Error(`Invalid installed runtime asset: ${asset}`);
+    }
     // The old updater installs only runtimes. Compatible fixed-layer migration
     // begins after the original launcher starts the target Native process.
     if (migration) assertBootstrapSnapshot(extensionRoot, migration, 'source');
@@ -164,7 +206,8 @@ try {
       const preload = writeTestTrustPreload({ tempRoot, targetRoot, ...testKey });
       env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
     }
-    native = startNativeSession({ launcherPath, env });
+    const native = startNativeSession({ launcherPath, env });
+    session.native = native;
     const ping = await native.invoke('bridge.ping');
     if (ping.version !== currentVersion) throw new Error('The original launcher did not start the target Native version.');
     const status = await native.invoke('update.status');
@@ -178,16 +221,14 @@ try {
       const advanced = await native.invoke('update.bootstrap', { transactionId: staged.transactionId, bootstrapRevision: '' });
       if (advanced.state !== 'reload_required') throw new Error('Bootstrap migration did not require the new entry point to load.');
       assertBootstrapSnapshot(extensionRoot, migration, 'target');
-      const health = await confirmThroughInstalledBootstrap({ extensionRoot, native,
-        transactionId: staged.transactionId, targetVersion: currentVersion });
+    }
+    const health = await confirmThroughInstalledBootstrap({ extensionRoot, native,
+      transactionId: staged.transactionId, targetVersion: currentVersion });
+    if (migration) {
       if (health.revision !== migration.targetRevision) throw new Error('Loaded Bootstrap revision differs from the signed migration.');
       assertBootstrapSnapshot(extensionRoot, migration, 'target');
       console.log(`Loaded Bootstrap ${health.revision} confirmed the actual target Native and migrated file hashes.`);
     } else {
-      const committed = await native.invoke('update.confirm', {
-        transactionId: staged.transactionId, extensionVersion: currentVersion, nativeVersion: ping.version
-      });
-      if (committed.state !== 'committed') throw new Error(`Target Native did not commit the healthy pair: ${committed.state}`);
       assertUnchangedBootstrap(extensionRoot, bootstrapHashesBefore);
     }
     if (JSON.stringify(hashDirectory(targetRoot)) !== JSON.stringify(targetNativeBefore)) {
@@ -202,12 +243,18 @@ try {
       `${baseVersion} -> ${currentVersion}.`
     );
   }
-} finally {
-  try { await native?.close(); }
-  finally {
-    try { await stopHopWatchdogs(nativeRoot); }
-    finally { fs.rmSync(tempRoot, { recursive: true, force: true }); }
+}
+
+export async function loadBaseAsset(tag, name, destination, options) {
+  if (options.baseReleasesDir) {
+    const localPath = path.join(options.baseReleasesDir, tag, name);
+    if (fs.statSync(localPath, { throwIfNoEntry: false })) {
+      fs.copyFileSync(localPath, destination);
+      return;
+    }
+    console.log(`Missing local base asset ${localPath}; falling back to the published ${tag} download.`);
   }
+  await downloadReleaseAsset(tag, name, destination, options);
 }
 
 function assertUnchangedBootstrap(extensionRoot, before) {
@@ -279,10 +326,16 @@ function walkFiles(root) {
 }
 
 function parseArgs(argv) {
-  const options = { localTestKey: false };
-  for (const arg of argv) {
+  const options = { localTestKey: false, additionalBases: [] };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
     if (arg === '--local-test-key') {
       options.localTestKey = true;
+    } else if (arg === '--also-base' || arg === '--base-releases-dir') {
+      const value = argv[++index];
+      if (!value || value.startsWith('--')) throw new Error(`Missing value for ${arg}.`);
+      if (arg === '--also-base') options.additionalBases.push(value);
+      else options.baseReleasesDir = path.resolve(value);
     } else {
       throw new Error(`Unknown update-hop option: ${arg}`);
     }
