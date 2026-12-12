@@ -48,7 +48,7 @@
         break;
       }
     }
-    return trimToBudget(normalized);
+    return normalized;
   }
 
   function enqueue(items, input = {}, deps = {}) {
@@ -93,10 +93,11 @@
     return normalizeQueue(items).filter(item => item.id !== id);
   }
 
-  function markSteering(items, id) {
+  function markSteering(items, id, sourceRunId) {
     return update(items, id, item => ({
       ...item,
       status: 'steering',
+      sourceRunId: sourceRunId || item.sourceRunId,
       updatedAt: new Date().toISOString(),
       pauseReason: ''
     }));
@@ -115,13 +116,12 @@
 
   function claimNext(items, deps = {}) {
     const queue = normalizeQueue(items);
-    const index = queue.findIndex(item => item.status === 'queued');
-    if (index < 0) {
+    if (queue[0]?.status !== 'queued') {
       return { ok: false, queue, item: null };
     }
     const tokenFactory = deps.randomUUID || (() => 'claim_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8));
     let item = {
-      ...queue[index],
+      ...queue[0],
       status: 'claimed',
       claimToken: String(tokenFactory()),
       updatedAt: new Date().toISOString(),
@@ -151,7 +151,7 @@
         }
       };
     }
-    queue[index] = item;
+    queue[0] = item;
     return { ok: true, queue, item };
   }
 
@@ -175,8 +175,13 @@
     }));
   }
 
+  function hasActive(items) {
+    return Array.isArray(items) && items.some(item => ACTIVE_STATUSES.has(item?.status));
+  }
+
   function resumeAll(items) {
-    return normalizeQueue(items).map(item => ({
+    if (hasActive(items)) return items;
+    return normalizeQueue(items).map(item => item.status !== 'paused' ? item : ({
       ...item,
       status: 'queued',
       linkedRunId: '',
@@ -244,17 +249,12 @@
     return typeof value === 'string' && value ? value : new Date().toISOString();
   }
 
-  function trimToBudget(items) {
-    const queue = items.slice(-MAX_ITEMS);
-    while (queue.length && exceedsBudget(queue)) {
-      queue.shift();
-    }
-    return queue;
-  }
-
   function exceedsBudget(items) {
-    return estimateLegacyBytes(items) > MAX_QUEUE_BYTES
-      || estimateBytes(items.map(toPersistedItem)) > MAX_PERSISTED_QUEUE_BYTES;
+    const submitted = items.map(item => ({
+      ...item, status: 'queued', updatedAt: item.createdAt, linkedRunId: '', claimToken: '', pauseReason: ''
+    }));
+    return estimateLegacyBytes(submitted) > MAX_QUEUE_BYTES
+      || estimateBytes(submitted.map(toPersistedItem)) > MAX_PERSISTED_QUEUE_BYTES;
   }
 
   function estimateBytes(value) {
@@ -344,6 +344,7 @@
     enqueue,
     estimateBytes,
     estimateLegacyBytes,
+    hasActive,
     markExecuting,
     markSteering,
     normalizeQueue,

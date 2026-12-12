@@ -1165,7 +1165,7 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === 'codex-overleaf/runtime-health-probe') {
       sendResponse?.({
-        ok: true, runOwnerProtocol: 2, runOwners: [activeTurnControl.getOwner()].filter(Boolean),
+        ok: true, runOwnerProtocol: 2, runOwners: [activeTurnControl.getOwner(), ...(runInputCoordinator?.getQueueOwners() || [])].filter(Boolean),
         version: CodexOverleafCompatibility?.BUILD_TARGET_VERSION || chrome.runtime.getManifest().version
       });
       return false;
@@ -1235,13 +1235,9 @@
     composerDraftEditedHere = false;
     await getRunReviewController().recoverInterruptedUndoStatuses();
     initializeRunQueueScheduler();
-    recoverInterruptedRunJournals()
-      .then(() => applyStateToPanel())
-      .catch(() => {});
+    recoverInterruptedRunJournals().catch(() => {});
     setTimeout(() => {
-      recoverInterruptedRunJournals()
-        .then(() => applyStateToPanel())
-        .catch(() => {});
+      recoverInterruptedRunJournals().catch(() => {});
     }, 900);
     ensurePanelOpen();
     Modules.UpdateNotice?.mount?.(panel?.panelEl || panel, {
@@ -3886,7 +3882,7 @@
     });
   }
 
-  async function recoverInterruptedRunJournals() {
+  async function recoverInterruptedRunJournals(retry = false) {
     const projectKey = getCurrentProjectId(), accountScopeId = cachedAccountScopeId;
     const generation = spaRouteGeneration;
     const isCurrent = () => generation === spaRouteGeneration
@@ -3895,12 +3891,16 @@
       projectKey,
       accountScopeId,
       isCurrent,
-      onRecheck: async () => {
-        if (!isCurrent()) return;
-        await recoverInterruptedRunJournals();
-        if (isCurrent()) applyStateToPanel();
+      retry,
+      onRecheck: nextRetry => isCurrent() && recoverInterruptedRunJournals(nextRetry),
+      beforeApply: async () => {
+        if (saveStateInFlightPromise) await saveStateInFlightPromise;
+        if (isCurrent() && (saveStateTimer || pendingSaveStateOptions)) await flushQueuedSaveState();
       },
+      persist: flushQueuedSaveState,
       requireOwnerLost: Modules.StorageDb.sharedSessionsEnabled?.() === true,
+      readQueueMeta: Modules.SharedSessionBridge.readMeta,
+      getQueueOwner: RunQueueScheduler.getQueueOwner,
       normalizeInterruptedRun: record => Object.assign(record, Modules.SessionState.normalizeRuns([record], {
         restoreRunningRuns: true,
         locale: getLocale()
@@ -3926,13 +3926,7 @@
       },
       maxEvents: MAX_RUN_EVENTS
     });
-    if (!isCurrent()) return;
-    if (recovery.changed) {
-      if (await saveState({ recoveryRuns: recovery.recoveredRuns }) !== true || !isCurrent()) return;
-      for (const requestId of recovery.acknowledgeIds) {
-        await activeTurnControl.acknowledge(requestId).catch(() => false);
-      }
-    }
+    if (isCurrent() && recovery.changed) applyStateToPanel();
   }
 
   async function createAuditDraftForRun(input = {}) {

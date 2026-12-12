@@ -197,7 +197,12 @@
       .map(session => normalizeSession(session, state, options));
 
     if (sessions.length) {
-      return sessions.slice(-20);
+      const recent = sessions.slice(-20);
+      if (sessions.length > recent.length && !recent.some(session => session.id === input.activeSessionId)) {
+        const selected = sessions.find(session => session.id === input.activeSessionId);
+        if (selected) recent[0] = selected;
+      }
+      return recent;
     }
 
     const legacySession = input.session?.id ? input.session : createSession();
