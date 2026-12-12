@@ -56,11 +56,15 @@
   // v1.8.1: "Clear all history" must also drop the cached project names —
   // they can carry sensitive titles and live in chrome.storage.local, not in
   // the IndexedDB stores that clearAllStores wipes.
-  async function resetProjectNameCache() {
-    projectNameCacheMirror = {};
-    try {
-      await chrome.storage.local.remove(PROJECT_NAME_CACHE_STORAGE_KEY);
-    } catch (_error) { /* storage unavailable — mirror is already empty */ }
+  async function resetProjectNameCache(scope) {
+    if (!scope?.accountScopeId || scope.accountScopeId !== getCachedAccountScopeId()) return;
+    var stored = await chrome.storage.local.get(PROJECT_NAME_CACHE_STORAGE_KEY);
+    scope.assertCurrent?.();
+    if (scope.accountScopeId !== getCachedAccountScopeId()) return;
+    var cache = stored?.[PROJECT_NAME_CACHE_STORAGE_KEY] || {};
+    delete cache[scope.accountScopeId];
+    projectNameCacheMirror = cache;
+    await chrome.storage.local.set({ [PROJECT_NAME_CACHE_STORAGE_KEY]: cache });
   }
 
   function persistProjectNameCacheToStorage() {
@@ -505,7 +509,7 @@
     if (valid) link.addEventListener('click', function () { openProjectFromRow(projectId); });
     var cleanup = createViewButton(tr(valid ? 'recentProjects_clearProject' : 'recentProjects_cleanup'), function () {
       if (valid) projectSessionCleanup.clearProjectSessions(projectId, projectDisplayName(projectId), cleanupScope).catch(function () {});
-      else cleanupDeadProjectEntry(projectId).catch(function () {});
+      else cleanupDeadProjectEntry(projectId, cleanupScope).catch(showCleanupFailure);
     }, valid ? 'data-project-clear' : 'data-row-cleanup');
     wrap.appendChild(link);
     wrap.appendChild(renderActionsMenu([cleanup]));
@@ -581,7 +585,7 @@
     rename.setAttribute('aria-label', rename.textContent);
     if (running) rename.disabled = true;
     var del = createViewButton(tr('deleteSession'), function () {
-      deleteDashboardSession(sessionsEl, projectId, record).catch(function () {});
+      deleteDashboardSession(cleanupScope, projectId, record).catch(showCleanupFailure);
     }, 'data-session-delete-dash');
     del.title = running ? tr('recentProjects_zombieRunningNote') : del.textContent;
     del.setAttribute('aria-label', del.textContent);
@@ -640,15 +644,46 @@
     openProjectFromRow(projectId);
   }
 
+  function cleanupScopeChanged(error) {
+    return error?.code === 'history_cleanup_scope_changed' || error?.code === 'account_scope_unavailable';
+  }
+
+  function showCleanupFailure(error) {
+    var message = cleanupScopeChanged(error) || error?.code === 'shared_session_conflict'
+      ? tx('History view or account changed. Reopen the history list before deleting sessions.',
+        '历史视图或账号已变化，请重新打开历史列表后再清理会话。')
+      : tr(error?.code === 'history_clear_busy' ? 'recentProjects_clearProject_running' : 'recentProjects_loadFailed');
+    showPluginToast(message, { status: 'warning', sticky: true });
+  }
+
+  function assertCleanupScope(scope) {
+    if (!scope.accountScopeId || scope.accountScopeId !== getCachedAccountScopeId()
+      || scope.generation !== dashboardRenderGeneration || getPanel()?.dataset.view !== 'recent-projects') {
+      throw Object.assign(new Error('History cleanup identity changed.'), { code: 'history_cleanup_scope_changed' });
+    }
+  }
+
   // Remove every session record behind a dead (invalid-projectId) dashboard
   // entry. Matching is done over a full scan instead of the projectId index:
   // records with an undefined projectId are not indexed at all. The panel
   // panel-state blob is deliberately left alone — an empty projectId would
   // map getProjectStorageKey onto the global legacy key.
-  async function cleanupDeadProjectEntry(projectId) {
-    if (!StorageDb) {
-      return;
+  async function cleanupDeadProjectEntry(projectId, scope) {
+    var wanted = String(projectId || '');
+    const assertCurrent = () => assertCleanupScope(scope);
+    async function readRecords() {
+      assertCurrent();
+      var all = await StorageDb.getAllSessions();
+      assertCurrent();
+      return all.filter(record => record?.id && record.accountScopeId === scope.accountScopeId
+        && String(record.projectId || '') === wanted && !record.accountScopeUnavailable);
     }
+    if (!StorageDb) return;
+    var approvedRecords = new Map((await readRecords()).map(record => [record.id, {
+      threadId: record.codexThreadId || '', revision: record.sharedRevision, updatedAt: record.updatedAt
+    }]));
+    if (!approvedRecords.size) return;
+    assertCurrent();
     var approved = await showPluginConfirm({
       title: tr('recentProjects_cleanup_title'),
       message: tr('recentProjects_cleanup_message'),
@@ -659,35 +694,35 @@
     if (!approved) {
       return;
     }
-    var scope = getCachedAccountScopeId();
-    var wanted = String(projectId || '');
-    var all = [];
-    try {
-      all = await StorageDb.getAllSessions();
-    } catch (_error) {
-      all = [];
-    }
-    var records = (all || []).filter(function (record) {
-      return record
-        && (!scope || record.accountScopeId === scope)
-        && String(record.projectId || '') === wanted;
-    });
+    var records = await readRecords();
     var removed = 0;
-    for (var i = 0; i < records.length; i++) {
+    for (var record of records) {
+      var original = approvedRecords.get(record.id);
+      if (!original || original.threadId !== (record.codexThreadId || '') || original.revision !== record.sharedRevision
+        || original.updatedAt !== record.updatedAt || conversationStatus(record) === 'running') continue;
+      assertCurrent();
       try {
-        await StorageDb.deleteRecord('sessions', records[i].id);
+        await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope.accountScopeId,
+          projectId: wanted, expectedRevision: original.revision, assertCurrent });
         removed++;
-      } catch (_error) { /* keep going */ }
+      } catch (error) {
+        if (cleanupScopeChanged(error)) throw error;
+        continue;
+      }
+      assertCurrent();
       try {
         await sendBackgroundNative({
           method: 'codex.history.clearPlugin',
           params: {
-            sessionId: records[i].id,
-            threadId: records[i].codexThreadId || ''
+            sessionId: record.id,
+            threadId: original.threadId
           }
-        });
-      } catch (_error) { /* best effort: the records are already gone locally */ }
+        }, { assertCurrent });
+      } catch (error) {
+        if (cleanupScopeChanged(error)) throw error;
+      }
     }
+    assertCurrent();
     showPluginToast(tr('recentProjects_cleanup_done', { count: String(removed) }), { status: 'info' });
     await renderRecentProjectsVariant();
   }
@@ -718,7 +753,18 @@
     return true;
   }
 
-  async function deleteDashboardSession(sessionsEl, projectId, record) {
+  async function deleteDashboardSession(scope, projectId, record) {
+    const assertCurrent = () => assertCleanupScope(scope);
+    const { id, sharedRevision: expectedRevision, updatedAt, codexThreadId: threadId = '' } = record;
+    const verifyRecord = current => {
+      assertCurrent();
+      if (!current || current.id !== id || current.accountScopeUnavailable || current.accountScopeId !== scope.accountScopeId
+        || current.projectId !== projectId || !Number.isSafeInteger(expectedRevision) || current.sharedRevision !== expectedRevision
+        || current.updatedAt !== updatedAt || (current.codexThreadId || '') !== threadId) {
+        throw Object.assign(new Error('Session changed.'), { code: 'shared_session_conflict' });
+      }
+    };
+    verifyRecord(record);
     // v1.8.1 P1b: ANY record whose stored badge is 'running' gets the
     // stronger confirm — even one the 30-minute heuristic settled to
     // interrupted. Activity timestamps are only bumped once a minute during
@@ -739,25 +785,32 @@
     if (!approved) {
       return;
     }
-    await SessionPersistence.addTombstones(projectId, [record.id]);
+    assertCurrent();
+    const latest = await StorageDb.getRecord('sessions', id, { adopt: false });
+    verifyRecord(latest);
+    if (latest.runs?.some(run => run.status === 'running' || run.undoStatus === 'running' || run.retryingWriteback)
+      || latest.pendingInputs?.some(item => item.status === 'claimed')) {
+      showPluginToast(tr('recentProjects_clearProject_running'), { status: 'warning', sticky: true });
+      return;
+    }
+    await StorageDb.deleteRecord('sessions', id, { accountScopeId: scope.accountScopeId, projectId, expectedRevision, assertCurrent });
+    assertCurrent();
+    await SessionPersistence.addTombstones(projectId, [id]);
+    assertCurrent();
     try {
       await mutateProjectPanelState(projectId, function (state) {
-        return SessionState.deleteSession(state, record.id);
-      });
-    } catch (_error) { /* storage blob may be absent; record removal still proceeds */ }
-    try {
-      if (StorageDb) {
-        await StorageDb.deleteRecord('sessions', record.id);
-      }
-    } catch (_error) { /* swallow */ }
+        return SessionState.deleteSession(state, id);
+      }, { assertCurrent });
+    } catch (error) {
+      if (cleanupScopeChanged(error)) throw error;
+    }
+    assertCurrent();
     try {
       var response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',
-        params: {
-          sessionId: record.id,
-          threadId: record.codexThreadId || ''
-        }
-      });
+        params: { sessionId: id, threadId }
+      }, { assertCurrent });
+      assertCurrent();
       if (!response || !response.ok) {
         showPluginToast(tr('deleteSessionHistoryFailedToast', { message: (response && response.error && response.error.message) || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true });
       } else if (response.result && response.result.skipped && response.result.reason === 'external_agent_history') {
@@ -768,6 +821,8 @@
         showPluginToast(tr('deleteSessionDoneToast'), { status: 'completed' });
       }
     } catch (error) {
+      if (cleanupScopeChanged(error)) throw error;
+      assertCurrent();
       showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true });
     }
     await refreshDashboardView();

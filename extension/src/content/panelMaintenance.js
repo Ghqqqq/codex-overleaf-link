@@ -122,35 +122,61 @@
     return { kind: 'error', code, message };
   }
 
+  let clearingHistory = false;
+  const runBusy = () => getCurrentRunView() || deps.getRunSubmissionPending?.();
   async function clearAllHistoryWithConfirm() {
-    if (getCurrentRunView()) {
+    if (clearingHistory) return;
+    if (runBusy()) {
       showPluginToast(tx('A run is in progress — wait for it to finish (or cancel it) before clearing history.', '有任务正在运行——请先等它结束（或取消）再清空历史。'));
       return;
     }
+    const scope = { accountScopeId: deps.getAccountScopeId?.() || '', projectId: getCurrentProjectId(),
+      generation: deps.getRouteGeneration?.(), confirmedAt: Date.now() };
+    const assertCurrent = () => {
+      if (scope.accountScopeId !== (deps.getAccountScopeId?.() || '')
+        || scope.projectId !== getCurrentProjectId() || scope.generation !== deps.getRouteGeneration?.()) {
+        throw Object.assign(new Error(tx('History view or account changed. Reopen the history list before deleting sessions.',
+          '历史视图或账号已变化，请重新打开历史列表后再清理会话。')), { code: 'history_cleanup_scope_changed' });
+      }
+      if (runBusy()) throw Object.assign(new Error('history_clear_busy'), { code: 'history_clear_busy' });
+    };
     const confirmed = await showPluginConfirm({
       title: tx('Clear local history?', '清理本地历史？'),
-      message: tx(
+      message: !scope.accountScopeId ? tx(
+        'This permanently removes only legacy conversations with no associated account. The account could not be verified, so account-scoped shared history, saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer will be kept. Overleaf files are unchanged. Removed history cannot be recovered.',
+        '仅永久清理未关联账号的旧版会话。因无法确认当前账号，将保留账号关联的共享历史、已保存的附件草稿、审计日志、其他本站记录、最近项目名称和本机代理历史。Overleaf 文件保持不变。清理后的历史无法恢复。'
+      ) : tx(
         'This permanently removes saved conversations, run and change records, undo data, recent projects for ALL projects in this browser, and the plugin\'s local Codex and Antigravity session history on this computer. Overleaf project files are not deleted or reverted. Sign-in, keys, project settings, rules, and writing styles are kept. Removed history cannot be recovered.',
         '将永久清理当前浏览器中所有项目的对话、运行与修改记录、撤销数据、最近项目，以及插件在本机保存的 Codex 与 Antigravity 会话历史。Overleaf 项目文件不会被删除或还原；登录状态、密钥、项目设置、规则与写作风格均会保留。清理后的历史无法恢复。'
       ),
       confirmLabel: tx('Clear local history', '清理本地历史'),
       destructive: true
     });
-    if (!confirmed) {
-      return;
+    if (!confirmed || clearingHistory) return;
+    clearingHistory = true;
+    try {
+      assertCurrent();
+      await clearConfirmedHistory({ ...scope, assertCurrent });
+    } catch (error) {
+      showPluginToast(error.code === 'history_clear_busy'
+        ? tx('A run is in progress or started during confirmation. Finish or cancel it before clearing history.', '有任务正在运行或在确认期间启动，请先完成或取消任务后再清理历史。')
+        : tx(`Could not clear history: ${error.message}`, `清空历史失败：${error.message}`), { status: 'warning', sticky: true });
+    } finally {
+      clearingHistory = false;
     }
-    if (getCurrentRunView()) {
-      showPluginToast(tx('A run started while confirmation was open. Finish or cancel it before clearing history.', '确认期间有任务开始运行，请先完成或取消任务后再清理历史。'));
-      return;
-    }
+  }
+
+  async function clearConfirmedHistory(scope) {
+    await StorageDb.preflightClearAllStores(scope);
+    scope.assertCurrent();
     let nativeUnreachable = false;
-    if (typeof sendBackgroundNative === 'function') {
+    if (scope.accountScopeId && typeof sendBackgroundNative === 'function') {
       let nativeFailure = null;
       try {
         const nativeResponse = await sendBackgroundNative({
           method: 'codex.history.clearPlugin',
           params: { scope: 'all' }
-        });
+        }, { assertCurrent: scope.assertCurrent });
         if (!nativeResponse?.ok) {
           nativeFailure = classifyNativeClearFailure(nativeResponse);
         }
@@ -158,6 +184,7 @@
         nativeFailure = classifyNativeClearFailure(error);
       }
       if (nativeFailure) {
+        scope.assertCurrent();
         if (nativeFailure.kind === 'busy') {
           showPluginToast(tx(
             'A task is running in another tab or project — wait for it to finish (or cancel it) before clearing history.',
@@ -175,29 +202,31 @@
     } else {
       nativeUnreachable = true;
     }
-    if (nativeUnreachable && getCurrentRunView()) {
-      showPluginToast(tx('A run started while confirmation was open. Finish or cancel it before clearing history.', '确认期间有任务开始运行，请先完成或取消任务后再清理历史。'));
-      return;
-    }
-    let historyClearedAt;
     try {
-      await StorageDb.clearAllStores();
-      historyClearedAt = Date.now();
-      historyView.invalidate();
+      scope.assertCurrent();
+      await StorageDb.clearAllStores(scope);
+      scope.assertCurrent();
     } catch (error) {
-      showPluginToast(tx(`Could not clear history: ${error.message}`, `清空历史失败：${error.message}`));
+      if (nativeUnreachable) throw error;
+      showPluginToast(tx(
+        'Agent history on this computer was cleared, but browser history cleanup could not be confirmed. Check the account and any active runs before retrying.',
+        '本机代理历史已清理，但无法确认浏览器历史是否清理完成。请检查当前账号和正在运行的任务后再重试。'
+      ), { status: 'warning', sticky: true });
       return;
     }
+    const historyClearedAt = Date.now();
+    historyView.invalidate();
     const cleanupErrors = [];
     try {
       // Project names live outside the history store. Failure here must not
       // leave deleted history in memory for a later autosave to replay.
-      await resetProjectNameCache?.();
+      if (scope.accountScopeId) await resetProjectNameCache?.(scope);
     } catch (error) {
       cleanupErrors.push(error.message);
     }
     // Clear the compatibility mirror as well as the session list; otherwise
     // normalization can reconstruct old summary runs and the Native thread.
+    scope.assertCurrent();
     const clearedState = normalizePanelState({
       ...getState(), session: null, sessions: [], runs: [], activeSessionId: '',
       task: '', focusFiles: [], selectionContext: null, chatQuotes: [], composerAttachments: []
@@ -209,7 +238,7 @@
     setState(clearedState);
     try {
       clearHistoryComposer?.();
-      if (await saveState({ requireDurable: true }) !== true) {
+      if (scope.accountScopeId && scope.projectId && await saveState({ requireDurable: true }) !== true) {
         throw new Error(tx('The blank session save was not confirmed.', '空白会话的保存结果尚未确认。'));
       }
     } catch (error) {
@@ -217,10 +246,16 @@
     }
     // The store has already been cleared, including when the fresh-session
     // save fails. Always remove old cards and draft inputs from the panel.
+    scope.assertCurrent();
     applyStateToPanel();
     refreshStorageUsageSummary();
     void renderAuditHistoryPanel();
-    if (nativeUnreachable) {
+    if (!scope.accountScopeId) {
+      showPluginToast(tx(
+        'Only legacy conversations with no associated account were cleared. Account-scoped shared history could not be cleared because the account was unavailable. Saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer were kept.',
+        '仅清理了未关联账号的旧版会话。因无法确认账号，未能清理账号关联的共享历史。已保存的附件草稿、审计日志、其他本站记录、最近项目名称和本机代理历史均已保留。'
+      ), { status: 'warning', sticky: true });
+    } else if (nativeUnreachable) {
       showPluginToast(cleanupErrors.length
         ? tx(
           `Browser history was removed, but the agent history on this computer was not cleared and blank-session saving needs attention: ${cleanupErrors.join('; ')}`,
@@ -421,6 +456,7 @@
       applyAuditHistoryFilter,
       refreshStorageUsageSummary,
       clearAllHistoryWithConfirm,
+      isClearingHistory: () => clearingHistory,
       notifyAggressiveCompactionOnce,
       refillComposerForRetry,
       openProjectFileForFailure,

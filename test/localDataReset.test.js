@@ -788,7 +788,7 @@ test('transient stat errors (EACCES/EPERM/EBUSY) preserve inherited auth while g
 test('PanelMaintenance.clearAllHistoryWithConfirm calls native clear-all first and handles success, busy refusal, error, and unreachable/unknown-method fallback', async () => {
   const win = loadBrowserModule('extension/src/content/panelMaintenance.js');
 
-  function createHarness({ locale = 'en', sendBackgroundNative } = {}) {
+  function createHarness({ locale = 'en', sendBackgroundNative, preflightClearAllStores = async () => {}, clearAllStores } = {}) {
     const events = [];
     const toasts = [];
     const confirms = [];
@@ -827,9 +827,10 @@ test('PanelMaintenance.clearAllHistoryWithConfirm calls native clear-all first a
         })
       },
       StorageDb: {
-        clearAllStores: async () => {
+        preflightClearAllStores,
+        clearAllStores: clearAllStores || (async () => {
           events.push('idb.clearAllStores');
-        }
+        })
       },
       resetProjectNameCache: async () => {
         events.push('cache.resetProjectNames');
@@ -911,6 +912,18 @@ test('PanelMaintenance.clearAllHistoryWithConfirm calls native clear-all first a
   assert.deepEqual(errorHarness.events, ['native:codex.history.clearPlugin']);
   assert.equal(errorHarness.getState().activeSessionId, 'existing-session');
   assert.match(errorHarness.toasts.at(-1).text, /Could not clear local history: EACCES: permission denied/);
+
+  for (const stage of ['preflightClearAllStores', 'clearAllStores']) {
+    const refused = createHarness({
+      [stage]: async () => { throw Object.assign(new Error('Peer run'), { code: 'history_clear_busy' }); },
+      sendBackgroundNative: async () => { refused.events.push('native'); return { ok: true }; }
+    });
+    await refused.maintenance.clearAllHistoryWithConfirm();
+    assert.deepEqual(refused.events, stage === 'preflightClearAllStores' ? [] : ['native']);
+    assert.equal(refused.getState().activeSessionId, 'existing-session');
+    assert.equal(refused.toasts.at(-1).options.status, 'warning');
+    if (stage === 'clearAllStores') assert.match(refused.toasts.at(-1).text, /agent history.*cleared.*browser history/i);
+  }
 
   // 4. Unreachable / disconnected / unknown-method (older host): STILL clears IndexedDB and warns local agent history was not cleared.
   for (const simulatedFailure of [
