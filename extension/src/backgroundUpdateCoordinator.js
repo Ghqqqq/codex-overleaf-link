@@ -169,12 +169,16 @@
   async function checkOnly({ manual }, inheritedOperation) {
     const operation = inheritedOperation || beginOperation();
     try {
-      const [currentState, consent] = await Promise.all([getUpdateState(), getConsentState()]);
+      const [currentState, storedConsent] = await Promise.all([getUpdateState(), getConsentState()]);
       assertOperation(operation);
       if (currentState.cancelRequested || currentState.recoveryPending
-        || consent.authorizedVersion || policy.isExecutionState(currentState.state)) return getView();
+        || revocation.hasPending(storedConsent) || policy.isExecutionState(currentState.state)) return getView();
+      const consent = storedConsent.authorizationId ? await reconcileAuthorization(storedConsent, operation) : storedConsent;
+      assertOperation(operation);
+      if (consent.authorizedVersion) return getView();
       operation.phase = 'checking';
-      await setUpdateState({ ...currentState, state: 'checking', operationId: operation.id,
+      const discovery = { ...currentState, operationId: operation.id, transactionId: '', stagedAt: 0 };
+      await setUpdateState({ ...discovery, state: 'checking',
         cancelRequested: false, initiatedBy: manual ? 'manual' : 'automatic',
         code: '', message: '', blocker: '', blockers: [], cooldownUntil: 0, postponeUntil: LEGACY_GUARD }, { operation });
       try {
@@ -190,7 +194,7 @@
             lastPromptedVersion: latestVersion,
             lastPromptedAt: manual ? checkedAt : consent.lastPromptedAt
           }, { operation });
-          await setUpdateState({ ...currentState, state: 'update_available', operationId: operation.id,
+          await setUpdateState({ ...discovery, state: 'update_available',
             currentVersion: result.currentVersion || currentVersion(), latestVersion,
             managed: true, etag: result.etag || currentState.etag || '', lastCheckedAt: checkedAt,
             postponeUntil: LEGACY_GUARD, code: '', message: '', cooldownUntil: 0, manualReason: {}, cancelRequested: false
@@ -199,7 +203,7 @@
           && policy.compareStableVersions(result.latestVersion, currentVersion()) > 0)
           || (result.reason === 'prerelease_promotion_requires_manual_update'
             && result.latestVersion === (result.currentVersion || currentVersion()))) {
-          await setUpdateState({ ...currentState, state: 'manual_install_required', operationId: operation.id,
+          await setUpdateState({ ...discovery, state: 'manual_install_required',
             currentVersion: result.currentVersion || currentVersion(), latestVersion: result.latestVersion,
             managed: true, etag: result.etag || currentState.etag || '', lastCheckedAt: checkedAt,
             postponeUntil: LEGACY_GUARD, code: result.reason === 'prerelease_promotion_requires_manual_update'
@@ -208,14 +212,14 @@
             manualReason: result.manualInstall?.reason || {}, cancelRequested: false
           }, { operation });
         } else {
-          await setUpdateState({ ...currentState, state: 'idle', operationId: operation.id,
+          await setUpdateState({ ...discovery, state: 'idle',
             currentVersion: result.currentVersion || currentVersion(),
             latestVersion: result.latestVersion || result.currentVersion || currentVersion(),
             // A 304 without a verified Native candidate is a cache miss. Drop
             // its validator so the next normal check can obtain fresh bytes.
             // A skipped version also needs fresh bytes when checked explicitly.
             etag: ['not_modified', 'cooldown'].includes(result.reason) ? '' : result.etag || currentState.etag || '', lastCheckedAt: checkedAt,
-            postponeUntil: LEGACY_GUARD, transactionId: '',
+            postponeUntil: LEGACY_GUARD,
             code: result.reason === 'cooldown'
               ? (result.cooldownReason === USER_ROLLBACK_REASON ? 'update_skipped_after_rollback' : 'update_cooldown') : '',
             cooldownUntil: result.reason === 'cooldown' ? Number(result.cooldownUntil || 0) : 0,
@@ -227,7 +231,7 @@
         if (!isCurrentOperation(operation)) return getView();
         await requestNative('update.cancel', { operationId: operation.id }).catch(() => {});
         assertOperation(operation);
-        await setUpdateState({ ...currentState, state: 'failed', operationId: operation.id,
+        await setUpdateState({ ...discovery, state: 'failed',
           initiatedBy: manual ? 'manual' : 'automatic', postponeUntil: LEGACY_GUARD,
           code: safeCode(error), message: safeMessage(error)
         }, { operation });
@@ -272,6 +276,31 @@
     return getView();
   }
 
+  function authorizationSettled(authorization) {
+    return authorization === null || ['consumed', 'revoked'].includes(authorization?.state);
+  }
+
+  async function reconcileAuthorization(consent, operation) {
+    const { authorization } = await requestNative('update.status');
+    assertOperation(operation);
+    if (!authorizationSettled(authorization)) {
+      const expiresAt = Date.parse(authorization?.expiresAt);
+      if (!['authorized', 'bound'].includes(authorization?.state)
+        || authorization.sourceVersion !== currentVersion() || authorization.targetVersion !== consent.authorizedVersion
+        || Date.parse(authorization.grantedAt) !== consent.authorizedAt
+        || (authorization.state === 'authorized' && !Number.isFinite(expiresAt))) {
+        throw codedError('update_authorization_in_progress', 'Another update authorization is already active.');
+      }
+      if (authorization.state === 'bound' || expiresAt > Date.now()) return consent;
+      const intent = revocation.prepareAuthorization(consent, consent.authorizationId, consent.authorizedVersion, Date.now());
+      await setConsentState(intent, { operation });
+      assertOperation(operation);
+      await requestNative('update.revoke', { authorizationId: consent.authorizationId, targetVersion: consent.authorizedVersion });
+      assertOperation(operation);
+    }
+    return setConsentState(revocation.clear({ ...consent, authorizedVersion: '', authorizationId: '', authorizedAt: 0 }), { operation });
+  }
+
   async function installUpdate() {
     const operation = beginOperation();
     let state, consent, authorizationId = '';
@@ -280,13 +309,23 @@
       consent = await getConsentState();
       assertOperation(operation);
       if (state.cancelRequested || state.recoveryPending || policy.isExecutionState(state.state)) return getView();
+      if (revocation.hasPending(consent) || (consent.authorizationId
+        && (state.state !== 'update_available' || consent.authorizedVersion !== state.latestVersion))) {
+        return postponeUpdate();
+      }
+      const interruptedId = consent.authorizationId;
+      if (interruptedId) {
+        consent = await reconcileAuthorization(consent, operation);
+        assertOperation(operation);
+      }
       const candidateStale = !state.lastCheckedAt || Date.now() - state.lastCheckedAt > CANDIDATE_MAX_AGE_MS;
-      if (state.state !== 'update_available' || candidateStale) {
+      if (!consent.authorizationId && (interruptedId || state.state !== 'update_available' || candidateStale)) {
         await checkOnly({ manual: true }, operation);
         assertOperation(operation);
         state = await getUpdateState();
         consent = await getConsentState();
         assertOperation(operation);
+        if (state.state === 'idle' || consent.authorizationId || revocation.hasPending(consent)) return getView();
       }
       // The fresh check found a release only a reinstall can apply; show that notice.
       if (state.state === 'manual_install_required') return getView();
@@ -294,28 +333,25 @@
         || policy.compareStableVersions(state.latestVersion, currentVersion()) <= 0) {
         throw codedError('update_candidate_missing', 'No newer signed stable update is available.');
       }
-      authorizationId = crypto.randomUUID();
+      authorizationId = consent.authorizationId || crypto.randomUUID();
       operation.authorizationId = authorizationId;
       operation.targetVersion = state.latestVersion;
       const intent = revocation.prepareAuthorization(consent, authorizationId, state.latestVersion, Date.now());
       await setConsentState(intent, { operation });
       assertOperation(operation);
-      await requestNative('update.authorize', {
+      const grant = await requestNative('update.authorize', {
         operationId: operation.id, authorizationId, targetVersion: state.latestVersion, currentVersion: currentVersion()
       });
       assertOperation(operation);
-      await setConsentState(revocation.clear({ ...intent, snoozedVersion: '', snoozedUntil: 0,
-        authorizedVersion: state.latestVersion, authorizationId, authorizedAt: Date.now()
-      }), { operation });
-      await setUpdateState({ ...state, operationId: operation.id, postponeUntil: LEGACY_GUARD,
-        cancelRequested: false, recoveryPending: false, code: '', message: ''
-      }, { operation });
       // Replaceable runtime owns this transfer. The immutable Bootstrap keeps
       // its health-confirmation role and cannot resume a postponed operation.
-      await stageAuthorizedUpdate(operation);
+      await stageAuthorizedUpdate(operation, revocation.clear({ ...intent, snoozedVersion: '', snoozedUntil: 0,
+        authorizedVersion: state.latestVersion, authorizationId, authorizedAt: Date.parse(grant.grantedAt) || Date.now()
+      }));
       return getView();
     } catch (error) {
       if (!isCurrentOperation(operation)) return getView();
+      if (consent?.authorizationId && !authorizationId) throw error;
       if (authorizationId) {
         const observed = await getConsentState();
         assertOperation(operation);
@@ -353,12 +389,12 @@
   }
 
 
-  async function stageAuthorizedUpdate(operation) {
+  async function stageAuthorizedUpdate(operation, consent) {
     operation.phase = 'downloading';
-    await setUpdateState({ state: 'downloading', operationId: operation.id,
+    await setUpdateAndConsentState({ state: 'downloading', operationId: operation.id, transactionId: '', stagedAt: 0,
       initiatedBy: 'manual', blocker: '', blockers: [], code: '', message: '',
-      postponeUntil: LEGACY_GUARD
-    }, { operation });
+      cancelRequested: false, recoveryPending: false, postponeUntil: LEGACY_GUARD
+    }, consent, { operation });
     assertOperation(operation);
     const staged = await requestNative('update.stage', { operationId: operation.id });
     assertOperation(operation);
@@ -593,13 +629,30 @@
 
 
   async function settleTerminalConsent() {
-    const [state, consent] = await Promise.all([getUpdateState(), getConsentState()]);
-    if (!policy.isTerminalState(state.state) || state.cancelRequested || state.recoveryPending
+    const owner = await captureRecoveryOwner();
+    const { state, consent } = owner;
+    if (activeOperation || !policy.isTerminalState(state.state) || state.cancelRequested || state.recoveryPending
       || revocation.hasPending(consent) || !consent.authorizationId) return;
-    await setConsentState({ ...consent, authorizedVersion: '', authorizationId: '', authorizedAt: 0 },
-      { expectedAuthorizationId: consent.authorizationId });
+    const status = await requestNative('update.status').catch(() => null);
+    if (!authorizationSettled(status?.authorization)) return;
+    await enqueueStateWrite(async () => {
+      const [latest, current] = await Promise.all([getUpdateState(), getConsentState()]);
+      if (!matchesRecoveryOwner(owner, latest, current)) return;
+      await chrome.storage.local.set({ [CONSENT_STATE_KEY]: policy.normalizeConsentState({
+        ...current, authorizedVersion: '', authorizationId: '', authorizedAt: 0
+      }) });
+    });
   }
 
+
+  async function setRecoveredTerminalState(value, options) {
+    const { consent } = options.recoveryOwner;
+    if (!revocation.hasPending(consent)) return setUpdateState(value, options);
+    const settled = await setUpdateAndConsentState(value, revocation.clear({
+      ...consent, authorizedVersion: '', authorizationId: '', authorizedAt: 0
+    }), options);
+    return settled.updateState;
+  }
 
   async function reconcileExpiredPhase() {
     const recoveryOwner = await captureRecoveryOwner();
@@ -651,9 +704,14 @@
           await assertRecoveryOwner(recoveryOwner);
           transaction = status.transaction;
         }
+        if (['committed', 'rolled_back'].includes(transaction?.state)
+          && !root.CodexOverleafManagedUpdateProjection.matchesTerminalTransaction(state, transaction, {
+            consent: recoveryOwner.consent, authorization: status.authorization,
+            canSettleRevocation: authorizationSettled(status.authorization)
+          })) return state;
         if (transaction?.state === 'committed' && status.installedAligned
           && status.activeVersion === transaction.targetVersion) {
-          return setUpdateState({ state: 'committed', currentVersion: transaction.targetVersion,
+          return setRecoveredTerminalState({ state: 'committed', currentVersion: transaction.targetVersion,
             latestVersion: transaction.targetVersion, transactionId: transaction.id,
             recoveryPending: false, cancelRequested: false, code: '', message: ''
           }, recoveryOptions);
@@ -684,7 +742,7 @@
               postponeUntil: LEGACY_GUARD, etag: '', cooldownUntil: 0
             }, policy.normalizeConsentState({ snoozedVersion: transaction.targetVersion,
               snoozedUntil: Date.now() + SNOOZE_MS }), recoveryOptions)).updateState
-            : await setUpdateState(value, recoveryOptions);
+            : await setRecoveredTerminalState(value, recoveryOptions);
           runtimeStatus = null;
           if (userRestore) {
             try { await requireReloadSafePoint(); } catch (_error) { return restored; }
@@ -716,9 +774,10 @@
   function matchesRecoveryOwner(owner, state, consent) {
     return owner && owner.generation === operationGeneration
       && ['state', 'transactionId', 'operationId', 'currentVersion', 'latestVersion',
-        'recoveryPending', 'cancelRequested', 'lastCheckedAt', 'phaseStartedAt']
+        'recoveryPending', 'cancelRequested', 'lastCheckedAt', 'stagedAt', 'phaseStartedAt']
         .every(key => state[key] === owner.state[key])
-      && ['authorizationId', 'authorizedVersion', 'revokingAuthorizationId', 'revokingVersion']
+      && ['authorizationId', 'authorizedVersion', 'authorizedAt', 'revokingAuthorizationId', 'revokingVersion',
+        'revokingTransactionId', 'revokingAt']
         .every(key => consent[key] === owner.consent[key]);
   }
 
@@ -731,6 +790,19 @@
     if (owner && !matchesRecoveryOwner(owner, state, consent)) {
       throw codedError('update_recovery_superseded', 'A newer update state replaced this recovery request.');
     }
+  }
+
+  function settleTerminalTransaction(status, owner) {
+    return enqueueStateWrite(async () => {
+      const [state, consent] = await Promise.all([getUpdateState(), getConsentState()]);
+      if (activeOperation || cancellationPromise || !matchesRecoveryOwner(owner, state, consent)) return false;
+      const reconciled = root.CodexOverleafManagedUpdateProjection.reconcile(state, status.transaction, {
+        currentVersion: currentVersion(), consent, authorization: status.authorization
+      });
+      if (reconciled.action !== 'reload_tabs') return false;
+      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: reconciled.state });
+      return true;
+    });
   }
 
   // Both startup recovery and the coordinator retire the same Native journal
@@ -1027,11 +1099,6 @@
   function setConsentState(value, options = {}) {
     return enqueueStateWrite(async () => {
       assertWriteOwner(options);
-      if (options.expectedAuthorizationId) {
-        const current = await getConsentState();
-        if (current.authorizationId !== options.expectedAuthorizationId) return current;
-      }
-      assertWriteOwner(options);
       const next = policy.normalizeConsentState(value);
       await chrome.storage.local.set({ [CONSENT_STATE_KEY]: next });
       return next;
@@ -1183,5 +1250,5 @@
       .slice(0, 300);
   }
 
-  root.CodexOverleafUpdateCoordinator = Object.freeze({ init, captureRecoveryOwner, settleSupersededTransaction });
+  root.CodexOverleafUpdateCoordinator = Object.freeze({ init, captureRecoveryOwner, settleTerminalTransaction, settleSupersededTransaction });
 })(globalThis);

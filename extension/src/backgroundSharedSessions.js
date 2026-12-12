@@ -436,14 +436,38 @@
         }
         queues.delete(key);
       }
+      function close() {
+        if (closed) return;
+        closed = true;
+        const held = locks.get(heldKey);
+        if (held?.port === port) {
+          held.disconnected = true;
+          if (!held.inFlight) held.release();
+        } else if (heldKey) pump(heldKey);
+      }
+      function disconnect() {
+        if (closed) return;
+        close();
+        port.disconnect();
+      }
+      async function reviewStorage(held, work) {
+        held.inFlight += 1;
+        try { return await work(); }
+        finally {
+          held.inFlight -= 1;
+          if (held.disconnected && !held.inFlight) held.release();
+        }
+      }
       port.onMessage.addListener(message => {
+        if (closed) return;
         if (message?.type === 'release-review') {
           const held = locks.get(heldKey);
           if (held?.port !== port || held.token !== message.token || !heldKey.startsWith('review:')) return;
-          held.inFlight += 1;
-          void chromeApi.storage.local.remove(reviewLeaseKey(heldKey, held.token)).then(() => {
-            held.inFlight -= 1; held.release(); if (!closed) port.postMessage({ type: 'released' });
-          }, () => { held.inFlight -= 1; port.disconnect(); if (held.disconnected && !held.inFlight) held.release(); });
+          void reviewStorage(held, () => chromeApi.storage.local.remove(reviewLeaseKey(heldKey, held.token))).then(() => {
+            if (closed) return;
+            close();
+            port.postMessage({ type: 'released' });
+          }).catch(disconnect);
           return;
         }
         if (message?.type === 'ping') { port.postMessage({ type: 'pong' }); return; }
@@ -454,26 +478,18 @@
           if (kind === 'review' && locks.has(heldKey)) { port.postMessage({ type: 'busy' }); return; }
           job = { port, tabId: port.sender.tab.id, closed: () => closed, grant: token => {
             if (kind !== 'review') { port.postMessage({ type: 'granted', token }); return; }
-            const held = locks.get(heldKey); held.inFlight += 1;
-            void (async () => {
-              const existing = await activeReviewLease(heldKey);
-              if (existing?.deadlineAt > Date.now()) { locks.get(heldKey)?.release(); if (!closed) port.postMessage({ type: 'busy' }); return; }
-              if (!closed) port.postMessage({ type: 'granted', token });
-            })().catch(() => port.disconnect()).finally(() => { held.inFlight -= 1; if (held.disconnected && !held.inFlight) held.release(); });
+            void reviewStorage(locks.get(heldKey), () => activeReviewLease(heldKey)).then(existing => {
+              if (closed) return;
+              if (existing?.deadlineAt > Date.now()) { close(); port.postMessage({ type: 'busy' }); return; }
+              port.postMessage({ type: 'granted', token });
+            }).catch(disconnect);
           } };
           if (!queues.has(heldKey)) queues.set(heldKey, []);
           queues.get(heldKey).push(job);
           pump(heldKey);
-        } catch (_error) { port.disconnect(); }
+        } catch (_error) { disconnect(); }
       });
-      port.onDisconnect.addListener(() => {
-        closed = true;
-        const held = locks.get(heldKey);
-        if (held?.port === port) {
-          held.disconnected = true;
-          if (!held.inFlight) held.release();
-        } else if (heldKey) pump(heldKey);
-      });
+      port.onDisconnect.addListener(close);
     }
     function install() {
       chromeApi.runtime.onConnect.addListener(connect);

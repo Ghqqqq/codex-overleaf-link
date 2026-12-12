@@ -656,15 +656,17 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       await coordinator?.settleSupersededTransaction?.(response.result, recoveryOwner);
       return;
     }
+    if (['committed', 'rolled_back'].includes(transaction?.state)) {
+      if (await coordinator?.settleTerminalTransaction?.(response.result, recoveryOwner)) {
+        await reloadManagedUpdateTabs();
+      }
+      return;
+    }
     const state = await getManagedUpdateState();
     const reconciled = ManagedUpdateProjection.reconcile(state, transaction, {
       currentVersion: chrome.runtime.getManifest().version
     });
     await setManagedUpdateState(reconciled.state);
-    if (reconciled.action === 'reload_tabs') {
-      await reloadManagedUpdateTabs();
-      return;
-    }
     if (reconciled.action === 'retry_install') {
       setTimeout(() => {
         void globalThis.CodexOverleafManagedUpdateExecutor?.installAuthorizedUpdate?.().catch?.(() => {});
