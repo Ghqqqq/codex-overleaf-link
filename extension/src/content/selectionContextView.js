@@ -325,3 +325,309 @@
 
   return { create, buildChip, renderSent };
 });
+
+// Register both views from one file to stay within the installed updater's archive file limit.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports.ChatQuoteView = factory(require('../shared/chatQuotes'), require('./runResultActions'));
+  } else root.CodexOverleafModuleRegistry.define('ChatQuoteView', ['ChatQuotes', 'RunResultActions'], factory);
+})(typeof globalThis !== 'undefined' ? globalThis : window, function (ChatQuotes, RunResultActions) {
+  'use strict';
+
+  const MAIN_LOG = '[data-main] .codex-thread-section > .col-log[data-log]';
+  const SELECTION_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+  const THEME_TOKENS = ['--tl-surface-1', '--tl-fg-1', '--tl-border-strong', '--tl-hover', '--tl-accent', '--tl-text-md'];
+
+  function buildCard(quote, { document: doc, tx, expanded = false }) {
+    const card = doc.createElement('div');
+    card.className = 'codex-quote-card';
+    card.dataset.quoteId = quote.id;
+    const details = doc.createElement('details');
+    details.open = expanded;
+    const summary = doc.createElement('summary');
+    const glyph = doc.createElement('span');
+    glyph.className = 'codex-quote-glyph';
+    glyph.textContent = '“';
+    glyph.setAttribute('aria-hidden', 'true');
+    const source = doc.createElement('span');
+    source.className = 'codex-quote-source';
+    source.textContent = quote.source === 'assistant' ? tx('Answer', '回答') : tx('You', '我');
+    const snippet = doc.createElement('span');
+    snippet.className = 'codex-quote-snippet';
+    snippet.textContent = quote.text;
+    summary.append(glyph, source, snippet);
+    const body = doc.createElement('pre');
+    body.textContent = quote.text;
+    details.append(summary, body);
+    card.append(details);
+    return card;
+  }
+
+  function renderSent(host, value, { document: doc = host?.ownerDocument, tx = en => en } = {}) {
+    if (!host) return;
+    const quotes = ChatQuotes.normalizeList(value);
+    host.replaceChildren(...quotes.map(quote => buildCard(quote, { document: doc, tx })));
+    host.hidden = !quotes.length;
+  }
+
+  function create(deps) {
+    const { getPanel, getQuotes, addQuote, removeQuote, canQuote, isQuotableRun, getScopeKey, toast, tx, icons } = deps;
+    let controller = null;
+    let toolbar = null;
+    let candidate = null;
+    let selectionNodes = [];
+    let selectionTimer = null;
+    let selectingPointer = null;
+    let composer = null;
+
+    function activeTimeline() {
+      const panel = getPanel();
+      if (!panel || !canQuote() || document.hidden
+        || panel.querySelector('dialog[open]')) return null;
+      const log = panel.querySelector(MAIN_LOG);
+      return log && !log.closest('[hidden], [inert]') ? log : null;
+    }
+
+    function render() {
+      if (candidate && (candidate.scopeKey !== getScopeKey() || !activeTimeline() || !isQuotableRun(candidate.runId))) dismiss();
+      if (candidate) showToolbar(candidate.rect);
+      const host = getPanel()?.querySelector('[data-composer-quotes]');
+      if (!host) return;
+      const quotes = ChatQuotes.normalizeList(getQuotes());
+      const language = tx('en', 'zh');
+      if (composer?.host === host && composer.language === language
+        && ChatQuotes.sameList(composer.quotes, quotes)) return;
+
+      const expanded = new Set(Array.from(composer?.host.querySelectorAll('.codex-quote-card > details[open]') || [],
+        details => details.parentElement.dataset.quoteId));
+      const doc = host.ownerDocument;
+      const cards = quotes.map((quote, index) => {
+        const card = buildCard(quote, { document: doc, tx, expanded: expanded.has(quote.id) });
+        const remove = doc.createElement('button');
+        remove.type = 'button';
+        remove.className = 'codex-quote-remove';
+        remove.title = tx('Remove quote', '移除引用');
+        remove.setAttribute('aria-label', remove.title);
+        const icon = icons?.svg?.('close');
+        if (icon) remove.innerHTML = icon;
+        else remove.textContent = '×';
+        remove.addEventListener('click', () => {
+          const hadFocus = doc.activeElement === remove;
+          removeQuote(quote.id);
+          render();
+          if (hadFocus && !host.contains(remove)) {
+            const buttons = host.querySelectorAll('.codex-quote-remove');
+            const next = buttons[Math.min(index, buttons.length - 1)] || getPanel()?.querySelector('[data-task]');
+            next?.focus();
+          }
+        });
+        card.append(remove);
+        return card;
+      });
+      host.replaceChildren(...cards);
+      host.hidden = !quotes.length;
+      composer = { host, quotes, language };
+    }
+
+    function clearSelectionTimer() {
+      clearTimeout(selectionTimer);
+      selectionTimer = null;
+    }
+
+    function dismiss() {
+      clearSelectionTimer();
+      candidate = null;
+      selectionNodes = [];
+      if (!toolbar) return;
+      if (typeof toolbar.hidePopover === 'function' && toolbar.matches(':popover-open')) toolbar.hidePopover();
+      toolbar.hidden = true;
+    }
+
+    function syncToolbarAppearance() {
+      const style = window.getComputedStyle(getPanel());
+      for (const name of THEME_TOKENS) toolbar.style.setProperty(name, style.getPropertyValue(name).trim());
+      toolbar.style.fontFamily = style.fontFamily;
+      toolbar.textContent = tx('Quote', '引用');
+    }
+
+    function quoteError(code) {
+      const number = value => value.toLocaleString('en-US');
+      switch (code) {
+        case 'quote_limit_count':
+          return tx(`You can quote up to ${ChatQuotes.MAX_QUOTES} passages per message.`, `每条消息最多引用 ${ChatQuotes.MAX_QUOTES} 段。`);
+        case 'quote_too_long': {
+          const limit = number(ChatQuotes.MAX_QUOTE_TEXT);
+          return tx(`Quote a shorter passage (up to ${limit} characters).`, `请引用较短的片段，最多 ${limit} 个字符。`);
+        }
+        case 'quote_total_too_long': {
+          const limit = number(ChatQuotes.MAX_TOTAL_TEXT);
+          return tx(`Quoted passages can total at most ${limit} characters.`, `引用片段总计最多 ${limit} 个字符。`);
+        }
+        case 'quote_duplicate':
+          return tx('This passage is already quoted.', '此片段已引用。');
+        case 'quote_empty':
+        case 'quote_invalid':
+        default:
+          return tx('Select text in an answer or your message to quote.', '请选择回答或你发送的消息中的文字进行引用。');
+      }
+    }
+
+    function commitQuote(event) {
+      event.stopPropagation();
+      const selected = candidate;
+      dismiss();
+      if (!selected || selected.scopeKey !== getScopeKey() || !activeTimeline() || !isQuotableRun(selected.runId)) return;
+      const { source, runId, text } = selected;
+      const result = addQuote({ source, runId, text });
+      if (!result.ok) {
+        toast(quoteError(result.code));
+        return;
+      }
+      window.getSelection()?.removeAllRanges();
+      render();
+      getPanel()?.querySelector('[data-task]')?.focus();
+    }
+
+    function showToolbar(rect) {
+      if (!toolbar) {
+        toolbar = document.createElement('button');
+        toolbar.type = 'button';
+        toolbar.className = 'codex-quote-action';
+        toolbar.hidden = true;
+        if (typeof toolbar.showPopover === 'function') toolbar.setAttribute('popover', 'manual');
+        toolbar.addEventListener('click', commitQuote);
+        toolbar.addEventListener('wheel', dismiss, { passive: true });
+        document.body.append(toolbar);
+      }
+      syncToolbarAppearance();
+      toolbar.hidden = false;
+      if (typeof toolbar.showPopover === 'function' && !toolbar.matches(':popover-open')) toolbar.showPopover();
+      const { width, height } = toolbar.getBoundingClientRect();
+      const inset = 8;
+      const left = (rect.left + rect.right - width) / 2;
+      const above = rect.top - height - inset;
+      const top = above >= inset ? above : rect.bottom + inset;
+      toolbar.style.left = `${Math.max(inset, Math.min(left, window.innerWidth - width - inset))}px`;
+      toolbar.style.top = `${Math.max(inset, Math.min(top, window.innerHeight - height - inset))}px`;
+    }
+
+    function readSelection(log, range, scopeKey) {
+      if (!range || range.collapsed) return null;
+      function regionFor(node) {
+        const element = node.nodeType === 1 ? node : node.parentElement;
+        return element?.closest('[data-quote-source]');
+      }
+      const region = regionFor(range.startContainer);
+      if (!region || region !== regionFor(range.endContainer)
+        || !log.contains(region) || region.closest('.codex-subagent-view')) return null;
+      const { quoteSource: source, quoteRunId: runId } = region.dataset;
+      if (!ChatQuotes.SOURCES.includes(source) || !runId || !isQuotableRun(runId)) return null;
+      const text = RunResultActions.extractRangeText(range);
+      if (!text.trim()) return null;
+      const rect = range.getBoundingClientRect();
+      if (rect.bottom <= 0 || rect.top >= window.innerHeight
+        || rect.right <= 0 || rect.left >= window.innerWidth) return null;
+      return { source, runId, text, scopeKey, rect };
+    }
+
+    function captureSelection(scopeKey, { fallback = false } = {}) {
+      clearSelectionTimer();
+      const log = activeTimeline();
+      if (!log || scopeKey !== getScopeKey() || (candidate && candidate.scopeKey !== scopeKey)) {
+        dismiss();
+        return;
+      }
+      // Streaming and report renders can move the live range to a different
+      // ancestor. A selectionchange from that replacement cannot replace
+      // the snapshot taken at pointerup or keyup.
+      if (fallback && selectionNodes.some(node => !node.isConnected)) return;
+      const selection = window.getSelection();
+      const range = selection?.rangeCount === 1 ? selection.getRangeAt(0) : null;
+      const selected = readSelection(log, range, scopeKey);
+      if (!selected) {
+        dismiss();
+        return;
+      }
+      candidate = selected;
+      selectionNodes = [
+        range.startContainer.childNodes[range.startOffset] || range.startContainer,
+        range.endContainer.childNodes[range.endOffset - 1] || range.endContainer
+      ];
+      showToolbar(candidate.rect);
+    }
+
+    function start() {
+      if (controller) return;
+      controller = new AbortController();
+      const options = { capture: true, signal: controller.signal };
+      document.addEventListener('pointerdown', event => {
+        if (toolbar?.contains(event.target)) {
+          if (event.button === 0) event.preventDefault();
+          return;
+        }
+        dismiss();
+        selectingPointer = event.button === 0 ? event.pointerId : null;
+      }, options);
+      document.addEventListener('pointerup', event => {
+        if (event.pointerId === selectingPointer) selectingPointer = null;
+        if (event.button === 0 && getPanel()?.querySelector(MAIN_LOG)?.contains(event.target)) {
+          captureSelection(getScopeKey());
+        }
+      }, options);
+      document.addEventListener('pointercancel', () => {
+        selectingPointer = null;
+        dismiss();
+      }, options);
+      document.addEventListener('selectionchange', event => {
+        if (event.target !== document || selectingPointer !== null || document.activeElement === toolbar) return;
+        if (!candidate) {
+          const anchor = window.getSelection()?.anchorNode;
+          if (!anchor || !getPanel()?.querySelector(MAIN_LOG)?.contains(anchor)) return;
+        }
+        clearSelectionTimer();
+        const scopeKey = getScopeKey();
+        selectionTimer = setTimeout(() => captureSelection(scopeKey, { fallback: true }), 70);
+      }, options);
+      document.addEventListener('keyup', event => {
+        const selectAll = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a';
+        if ((SELECTION_KEYS.includes(event.key) || selectAll) && event.target !== toolbar
+          && !event.target.closest?.('input, textarea, select, [contenteditable="true"]')) {
+          captureSelection(getScopeKey());
+        }
+      }, options);
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') dismiss();
+      }, options);
+      document.addEventListener('focusin', () => {
+        if (candidate && !activeTimeline()) dismiss();
+      }, options);
+      document.addEventListener('scroll', event => {
+        if (!candidate) return;
+        const log = getPanel()?.querySelector(MAIN_LOG);
+        if (log?.contains(event.target)) dismiss();
+      }, { ...options, passive: true });
+      document.addEventListener('visibilitychange', () => { if (document.hidden) dismiss(); }, options);
+      window.addEventListener('resize', dismiss, { ...options, passive: true });
+      window.addEventListener('blur', event => {
+        if (event.target !== window) return;
+        selectingPointer = null;
+        dismiss();
+      }, options);
+      window.addEventListener('pagehide', event => { if (event.persisted) dismiss(); else destroy(); }, options);
+    }
+
+    function destroy() {
+      dismiss();
+      controller?.abort();
+      controller = null;
+      selectingPointer = null;
+      composer = null;
+      toolbar?.remove();
+      toolbar = null;
+    }
+
+    return { start, destroy, render, dismiss };
+  }
+
+  return { create, renderSent };
+});

@@ -17,7 +17,8 @@
 
   function isSubmittedComposerUnchanged(submitted, current) {
     return ['task', 'attachments', 'skillInvocation', 'selectionContext'].every(key =>
-      JSON.stringify(submitted[key] ?? null) === JSON.stringify(current[key] ?? null));
+      JSON.stringify(submitted[key] ?? null) === JSON.stringify(current[key] ?? null))
+      && JSON.stringify(submitted.chatQuotes ?? []) === JSON.stringify(current.chatQuotes ?? []);
   }
 
   async function readProjectSnapshot({ projectId, focusFiles = [], zipTimeoutMs, callPageBridge, sanitizeProject }) {

@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.7.7 - 2026-12-12
+
+### Added
+
+- Quote parts of the conversation in your next message. Select text in a Codex final answer or in one of your own sent requests in the panel and choose Quote. The passage appears as a card above the message box, where you can expand it or remove it. You can attach up to 5 passages per message. Formulas are quoted as their TeX source, and the sent message keeps showing its quotes after a reload. Codex and Antigravity both receive the passages as quoted text.
+
+### Changed
+
+- The updater now accepts update packages with up to 1,000 files, so later versions have room to grow. Updating from 2.7.6 still uses the old limit, which this release fits.
+
 ## v2.7.6 - 2026-12-09
 
 ### Fixed

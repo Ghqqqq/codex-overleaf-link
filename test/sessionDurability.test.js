@@ -9,6 +9,8 @@ const Sessions = require('../extension/src/content/sessionPersistence');
 const Transfer = require('../extension/src/shared/sharedSessionTransfer');
 const ContextUsage = require('../extension/src/shared/contextUsage');
 const ViewSync = require('../extension/src/content/sharedSessionViewSync');
+const RunExecutionSnapshot = require('../extension/src/shared/runExecutionSnapshot');
+const RunInputQueue = require('../extension/src/shared/runInputQueue');
 
 const scope = { accountScopeId: 'account-one', projectId: 'project-one' };
 const record = (id, task = '') => ({ id, ...scope, task,
@@ -273,6 +275,150 @@ test('saved conversation text and recovery survive a new page without crossing a
     assert.equal(ContextUsage.select(restored.sessions[0], { ...owner, providerRevision: 1 }), null);
     assert.equal(ContextUsage.select(restored.sessions[0], { ...owner, codexThreadId: 'replacement-thread' }), null);
     assert.equal((await connect(network, 3, 'other-account').getAllByIndex('sessions', 'projectId', scope.projectId)).length, 0);
+  } finally { network.close(); }
+});
+
+test('draft and submitted chat quotes survive shared storage without stale tabs reviving cleared quotes', async () => {
+  const network = createNetwork();
+  try {
+    const writer = connect(network, 1), peer = connect(network, 2), reader = connect(network, 3);
+    const hydrate = sessions => State.normalizePanelState({ activeSessionId: 's', sessions });
+    const readProject = db => db.claimSessionsForAccount(scope.projectId, scope.accountScopeId);
+    const legacy = { ...record('s'),
+      runs: [{ id: 'old-run', task: 'Earlier question', status: 'completed', executionSnapshot: { mode: 'ask' } }],
+      pendingInputs: [{ id: 'old-input', text: 'Legacy input', payload: { mode: 'ask' } }] };
+    await writer.putRecords('sessions', [legacy]);
+    let state = hydrate(await readProject(writer));
+    const [legacyPeer] = await readProject(peer);
+    assert.equal(Object.hasOwn(legacyPeer, 'chatQuotes'), false);
+    assert.deepEqual(state.chatQuotes, []);
+    const compactLegacySession = State.prepareStateForStorage(state).sessions[0];
+    assert.deepEqual({
+      hasChatQuotes: Object.hasOwn(compactLegacySession, 'chatQuotes'),
+      hydratedChatQuotes: hydrate([compactLegacySession]).sessions[0].chatQuotes
+    }, { hasChatQuotes: false, hydratedChatQuotes: [] });
+    assert.deepEqual(state.runs[0].executionSnapshot.chatQuotes, []);
+    assert.equal(writer.hasUnpersistedSharedSession(state.sessions[0]), false);
+
+    const draftQuotes = [{ id: 'draft-quote', source: 'assistant', runId: 'old-run',
+      text: 'Earlier answer, in the draft 中文🙂', capturedAt: legacy.updatedAt }];
+    const submittedQuotes = [{ id: 'sent-quote', source: 'user', runId: 'old-run',
+      text: 'Original prompt\n  Keep `/tmp/quoted-example.tex` verbatim.\n', capturedAt: legacy.updatedAt }];
+    const quotesOnly = State.normalizePanelState({ activeSessionId: 's', sessions: [
+      record('s'), { ...record('quotes-only'), chatQuotes: draftQuotes }
+    ] });
+    const switched = State.setActiveSession(quotesOnly, 'quotes-only');
+    assert.deepEqual(switched.chatQuotes, draftQuotes);
+    assert.equal(State.isDisplayableSession(switched.sessions.find(session => session.id === 'quotes-only')), true);
+    assert.deepEqual(State.prepareStateForStorage(switched).sessions.find(session => session.id === 'quotes-only').chatQuotes,
+      draftQuotes);
+
+    state = State.updateActiveSession(state, { chatQuotes: draftQuotes, updatedAt: legacy.updatedAt });
+    assert.equal(writer.hasUnpersistedSharedSession(state.sessions[0]), true, 'a quote-only edit counts without a timestamp change');
+    const executionSnapshot = RunExecutionSnapshot.create({ chatQuotes: submittedQuotes, capturedAt: legacy.updatedAt });
+    const legacyQueue = RunInputQueue.normalizeQueue(legacy.pendingInputs, { fallbackInput: state });
+    const queued = RunInputQueue.enqueue(legacyQueue, { id: 'new-input', text: 'New input', executionSnapshot });
+    assert.equal(queued.ok, true);
+    state = State.updateActiveSession(state, { pendingInputs: queued.queue, updatedAt: legacy.updatedAt,
+      runs: [...state.runs, { id: 'sent-run', status: 'completed', task: 'Submitted task', executionSnapshot }] });
+    const compactSession = State.prepareStateForStorage(state).sessions[0];
+    assert.deepEqual(hydrate([compactSession]).runs[1].executionSnapshot.chatQuotes, submittedQuotes);
+    await persist(writer, state);
+
+    // A peer that read a legacy missing field may write an equivalent explicit empty list.
+    // Its unchanged draft must yield to the committed quote addition.
+    await peer.putRecords('sessions', [{ ...legacyPeer, chatQuotes: [] }]);
+    const [stored] = await reader.readSharedProjectSnapshot(scope.projectId);
+    assert.deepEqual(stored.chatQuotes, draftQuotes);
+    for (const { runs, pendingInputs } of [compactSession, stored]) {
+      assert.equal(Object.hasOwn(runs[0].executionSnapshot, 'chatQuotes'), false);
+      assert.equal(Object.hasOwn(runs[0], 'chatQuotes'), false);
+      assert.equal(Object.hasOwn(runs[1].executionSnapshot, 'chatQuotes'), false);
+      assert.deepEqual(runs[1].chatQuotes, submittedQuotes);
+      const [oldItem, quotedItem] = pendingInputs;
+      assert.equal(JSON.stringify(oldItem).includes('"chatQuotes"'), false);
+      assert.deepEqual(quotedItem.executionSnapshot.chatQuotes, submittedQuotes);
+      assert.equal(JSON.stringify(quotedItem).match(/"chatQuotes"/g)?.length, 1);
+    }
+    const restored = hydrate([stored]);
+    assert.deepEqual(restored.sessions[0].chatQuotes, draftQuotes);
+    assert.deepEqual(restored.chatQuotes, draftQuotes);
+    assert.equal(Object.isFrozen(restored.chatQuotes), true);
+    assert.deepEqual(restored.runs[1].executionSnapshot.chatQuotes, submittedQuotes);
+    assert.equal(Object.hasOwn(restored.runs[1], 'chatQuotes'), false);
+    const embedded = { id: 'legacy-quoted', executionSnapshot: { ...stored.runs[1].executionSnapshot, chatQuotes: submittedQuotes } };
+    assert.deepEqual(State.normalizeRuns([embedded])[0].executionSnapshot.chatQuotes, submittedQuotes);
+    assert.deepEqual(State.normalizeRuns([{ ...embedded, chatQuotes: [] }])[0].executionSnapshot.chatQuotes, []);
+    const [oldInput, newInput] = restored.sessions[0].pendingInputs;
+    assert.deepEqual(oldInput.executionSnapshot.chatQuotes, []);
+    const claimed = RunInputQueue.claimNext([newInput], { resolveExecutionSnapshot: RunExecutionSnapshot.resolveForExecution });
+    assert.equal(claimed.ok, true);
+    assert.deepEqual(claimed.item.executionSnapshot.chatQuotes, submittedQuotes);
+
+    const latestPeer = hydrate(await readProject(peer));
+    await persist(peer, State.updateActiveSession(latestPeer, { task: 'Newer peer draft', updatedAt: '2026-10-14T00:00:00Z' }));
+    const cleared = State.updateActiveSession(state, { chatQuotes: [], updatedAt: legacy.updatedAt });
+    assert.equal(writer.hasUnpersistedSharedSession(cleared.sessions[0]), true);
+    assert.equal(Object.hasOwn(Db.buildSessionRecord(cleared.sessions[0]), 'chatQuotes'), false);
+    await persist(writer, cleared);
+
+    // A later save from the peer still sees its old quotes. The clear stays durable.
+    await persist(peer, State.updateActiveSession(latestPeer, { task: 'Peer edited again', updatedAt: '2026-10-15T00:00:00Z' }));
+    const [afterClear] = await reader.readSharedProjectSnapshot(scope.projectId);
+    assert.equal(afterClear.task, 'Peer edited again');
+    assert.equal(Object.hasOwn(afterClear, 'chatQuotes'), false);
+    assert.deepEqual(hydrate([afterClear]).chatQuotes, []);
+    assert.deepEqual(afterClear.runs[1].chatQuotes, submittedQuotes);
+    assert.deepEqual(hydrate([afterClear]).runs[1].executionSnapshot.chatQuotes, submittedQuotes);
+
+    const capturedTask = 'Submit the captured quote';
+    await persist(writer, State.updateActiveSession(hydrate(await readProject(writer)), {
+      task: capturedTask, chatQuotes: draftQuotes, updatedAt: '2026-10-16T00:00:00Z'
+    }));
+    const submitter = hydrate(await readProject(writer));
+    const appender = hydrate(await readProject(peer));
+    const peerQuote = { ...draftQuotes[0], id: 'peer-quote', text: 'Added in the peer tab' };
+    await persist(peer, State.updateActiveSession(appender, { chatQuotes: [...draftQuotes, peerQuote],
+      updatedAt: '2026-10-18T00:00:00Z' }));
+    const submittedRun = { id: 'concurrent-submit', task: capturedTask, status: 'running', runProjectId: scope.projectId,
+      executionSnapshot: RunExecutionSnapshot.create({ chatQuotes: submitter.chatQuotes }) };
+    await persist(writer, State.updateActiveSession(submitter, { task: '', chatQuotes: [],
+      runs: [...submitter.runs, submittedRun], updatedAt: '2026-10-17T00:00:00Z' }));
+    const [afterSubmit] = await reader.readSharedProjectSnapshot(scope.projectId);
+    assert.equal(afterSubmit.task, '');
+    assert.deepEqual(afterSubmit.chatQuotes, [peerQuote]);
+    assert.deepEqual(afterSubmit.runs.find(run => run.id === submittedRun.id)?.chatQuotes, draftQuotes);
+    assert.deepEqual(hydrate([afterSubmit]).runs.find(run => run.id === submittedRun.id)?.executionSnapshot.chatQuotes, draftQuotes);
+
+    // Large selections exercise the persisted JSON cap while keeping the
+    // older task/tuple budget well below its limit.
+    const makeLegacyInput = (index, selectionLength) => {
+      const id = `legacy-${index}`;
+      const snapshot = RunExecutionSnapshot.create({ capturedAt: legacy.updatedAt,
+        selectionContext: { projectId: scope.projectId, path: 'main.tex', from: 0, to: selectionLength,
+          text: 'x'.repeat(selectionLength), documentHash: 'a'.repeat(64) } });
+      const payload = RunExecutionSnapshot.toQueuePayload(snapshot);
+      const executionSnapshot = { ...snapshot };
+      delete executionSnapshot.chatQuotes;
+      delete payload.chatQuotes;
+      delete payload.executionSnapshot.chatQuotes;
+      return { id, clientUserMessageId: id, text: 'Queued task', status: 'queued',
+        createdAt: legacy.updatedAt, updatedAt: legacy.updatedAt, sourceRunId: '', linkedRunId: '',
+        claimToken: '', pauseReason: '', executionSnapshot, payload };
+    };
+    const nearCap = Array.from({ length: 9 }, (_, index) => makeLegacyInput(index, index === 8 ? 1 : 20000));
+    const available = RunInputQueue.MAX_PERSISTED_QUEUE_BYTES - RunInputQueue.estimateBytes(nearCap);
+    nearCap[8] = makeLegacyInput(8, 1 + Math.floor((available - 40) / 3));
+    const remaining = RunInputQueue.MAX_PERSISTED_QUEUE_BYTES - RunInputQueue.estimateBytes(nearCap);
+    assert.ok(remaining >= 0 && remaining < 64);
+    assert.ok(RunInputQueue.estimateLegacyBytes(nearCap) < RunInputQueue.MAX_QUEUE_BYTES);
+    const current = hydrate([{ ...record('s'), pendingInputs: nearCap }]).sessions[0];
+    assert.equal(current.pendingInputs.length, nearCap.length);
+    assert.deepEqual(current.pendingInputs[0].executionSnapshot.chatQuotes, []);
+    assert.deepEqual(Db.buildSessionRecord(current).pendingInputs, nearCap);
+    const tooLarge = RunInputQueue.enqueue(current.pendingInputs, { id: 'overflow', text: 'One more', executionSnapshot });
+    assert.equal(tooLarge.error?.code, 'queue_too_large');
+    assert.deepEqual(tooLarge.queue.map(item => item.id), nearCap.map(item => item.id));
   } finally { network.close(); }
 });
 

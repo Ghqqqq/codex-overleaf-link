@@ -87,7 +87,7 @@
       const editable = (item.status || 'queued') === 'queued';
       text.title = editable ? tr('queuedInputEdit') : item.text;
       text.disabled = !editable;
-      text.addEventListener('click', () => pullBack(item));
+      text.addEventListener('click', () => pullBack(item, state.pullBack));
       const actions = document.createElement('span');
       actions.className = 'codex-pending-input-actions';
       if (index === 0 && state.running && item.status === 'queued' && headState === 'queued') {
@@ -115,11 +115,11 @@
     }
 
     // Pull a queued message back into the composer. A typed draft is never overwritten.
-    function pullBack(item) {
+    function pullBack(item, restore) {
       const task = container?.parentElement?.querySelector('[data-task]');
       if (!task || task.readOnly || (item.status || 'queued') !== 'queued') return;
       if (String(task.value || '').trim()) { options.onToast?.(tr('queuedInputEditBlocked')); return; }
-      options.onRemove?.(item.id);
+      if (restore?.(item) !== true) return;
       task.value = item.text;
       task.dispatchEvent(new Event('input', { bubbles: true }));
       task.focus();

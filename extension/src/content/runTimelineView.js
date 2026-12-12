@@ -37,6 +37,7 @@
       formatEventTime,
       renderAttachmentPreviewList,
       renderSentSelection,
+      renderSentQuotes,
       formatModeLabel,
       undoRun,
       acceptRun,
@@ -464,6 +465,7 @@
       <div class="transcript-turn-main">
         <div class="run-attachments codex-attachment-preview-list" data-run-attachments hidden></div>
         <div class="run-selection" data-run-selection hidden></div>
+        <div class="run-quotes" data-run-quotes hidden></div>
         <div class="run-prompt" data-run-task></div>
         <div class="run-guidance-list" data-run-guidance></div>
         <div class="run-turn-meta">
@@ -489,9 +491,11 @@
 
     renderAttachmentPreviewList(run.attachments, root.querySelector('[data-run-attachments]'), { readonly: true });
     renderSentSelection?.(root.querySelector('[data-run-selection]'), run.executionSnapshot?.selectionContext, { document, tx });
+    renderSentQuotes?.(root.querySelector('[data-run-quotes]'), run.executionSnapshot?.chatQuotes, { document, tx });
     const runTask = root.querySelector('[data-run-task]');
     runTask.classList.add('run-user-message');
     runTask.textContent = run.task || '';
+    if (run.operation !== 'compact') markQuoteSource(runTask, 'user', run.id);
     root.querySelector('[data-run-status]').textContent = getRunStatusText(run);
     const process = root.querySelector('[data-run-process]');
     process.open = run.status === 'running';
@@ -618,6 +622,12 @@
 
     row.append(text);
     return row;
+  }
+
+  function markQuoteSource(element, source, runId) {
+    if (!runId) return;
+    element.dataset.quoteSource = source;
+    element.dataset.quoteRunId = runId;
   }
 
   function sanitizeRunEventForRender(event = {}, run = null) {
@@ -1013,6 +1023,13 @@
       if (mainSections.length) {
         renderMarkdownBlockText(main, mainSections.join('\n\n'));
         decorateCompletionReport(main, { tx });
+        const source = structured.conclusionSource;
+        // Writeback can render a model prefix and a status in the same
+        // paragraph. Keep the rendered passage selectable as a unit.
+        if (source?.origin !== 'product'
+          || (source.key === 'writeback' && !source.prefixKey && source.prefixLength > 0)) {
+          markQuoteSource(main, 'assistant', run?.id);
+        }
         report.append(main);
       }
 
@@ -1045,9 +1062,18 @@
     const split = splitFlatCompletionReport(flatText);
     const body = document.createElement('div');
     body.className = 'run-final-answer';
-    renderMarkdownBlockText(body, RunResultActions.projectCompletionConclusion?.(event, run, tx('en', 'zh'),
-      { flat: true, text: split.body || flatText, localizeCompileReason }) ?? (split.body || flatText));
+    const locale = tx('en', 'zh');
+    const options = { flat: true, text: split.body || flatText, localizeCompileReason };
+    const conclusion = RunResultActions.projectCompletionConclusion?.(event, run, locale, options);
+    renderMarkdownBlockText(body, conclusion ?? options.text);
     decorateCompletionReport(body, { tx });
+    // Only the existing legacy product projection can translate a flat
+    // cancellation across languages. Matching wording alone proves nothing.
+    const localizedCancellation = run?.status === 'cancelled' && conclusion !==
+      RunResultActions.projectCompletionConclusion?.(event, run, locale === 'zh' ? 'en' : 'zh', options);
+    if (split.body && !localizedCancellation && event.failure?.source !== 'panel_reload') {
+      markQuoteSource(body, 'assistant', run?.id);
+    }
     report.append(body);
     appendCompileFix(report);
     appendRejectedRedo(report);

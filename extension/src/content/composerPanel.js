@@ -25,6 +25,7 @@
           <span data-composer-skill-label></span>
           <button type="button" data-composer-skill-clear title="Clear skill" aria-label="Clear skill">${icon('close')}</button>
         </div>
+        <div class="codex-composer-quotes" data-composer-quotes hidden></div>
         <textarea data-task rows="3" placeholder="Ask Codex anything. Type @ to add context"></textarea>
         <div class="codex-context-summary" data-context-summary hidden></div>
         <div class="codex-mode-row">

@@ -34,6 +34,7 @@ if (!globalThis.CodexOverleafStorageRunActions) {
     ['CodexOverleafDirectoryCleanupProof', 'shared/directoryCleanupProof.js'],
     ['CodexOverleafUndoOperations', 'shared/undoOperations.js'],
     ['CodexOverleafSelectionContext', 'shared/selectionContext.js'],
+    ['CodexOverleafChatQuotes', 'shared/chatQuotes.js'],
     ['CodexOverleafWritebackIntent', 'shared/writebackIntent.js'],
     ['CodexOverleafWritingStyle', 'shared/writingStyle.js'],
     ['CodexOverleafStorageRunActions', 'shared/storageRunActions.js']

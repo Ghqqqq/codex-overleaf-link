@@ -150,6 +150,14 @@ The fixed-layer repair for `2.5.0 → 2.5.1` adds an internal `update.bootstrap`
 The compatibility method matrix and background retry classification are changed separately; a read-only designation does not automatically imply compatibility admission or replay after disconnection.
 Background retries are controlled by `getNativeRetryClass/canRetryNativeRequest`; unlisted methods default to `no_silent_retry`. Methods that permit reconnection receive at most one retry; see [Native execution](native-execution.md) for details.
 
+### Optional Capability Gate for Chat Quotes
+
+**Current behavior.** `bridge.ping` in [taskRunnerRuntime.handleRequest](../../native-host/src/taskRunnerRuntime.js) advertises optional `capabilities.chatQuotes: true`. In [contentRuntime](../../extension/src/content/contentRuntime.js), the `buildCodexRunParams` wrapper emits `params.chatQuotes` only for a nonempty captured list. `sendTrackedCodexRun` requires `native.capabilities.chatQuotes === true` in the evidence from that call's `NativeCompatibilityController.ensureForMethod('codex.run')`. Missing evidence for the optional capability returns `codex_chat_quotes_unsupported` before business dispatch and uses localized `chatQuotesUnsupported` copy. Unquoted calls use the base gate. Native validates the supplied lists independently and refuses quoted compaction, installer, writing-style build and steer requests under their [operation-specific rules](native-execution.md#chat-quote-admission-and-prompt-assembly).
+
+**Known gap.** The capability evidence is fresh for the Content call and has the same reconnect window as `threadCompact`. Background [getNativeCompatibilityBlock](../../extension/src/background.js) applies the general compatibility policy but has no quote-specific check or binding between the capability evidence and the Native port generation that receives the request.
+
+**Target contract.** A quoted run requires explicit capability evidence and retains the original captured list across resends. Older Native or an unsupported operation must not silently drop the excerpts. Keep the `bridge.ping` producer, Content dispatch check, Native ingress validation, and [retry presentation](run-state-and-recovery.md#captured-chat-quotes) aligned when the wire field changes.
+
 ## 5. Extension identity in Chrome Native Messaging
 
 [manifest.buildHostManifest](../../native-host/src/manifest.js) converts valid extension IDs to `chrome-extension://<id>/` entries in the Native host manifest's `allowed_origins`.

@@ -7,6 +7,10 @@
 })(typeof window !== 'undefined' ? window : globalThis, function runQueueSchedulerFactory(Queue) {
   'use strict';
 
+  function getQueuedChatQuotes(item) {
+    return (item?.executionSnapshot || item?.payload?.executionSnapshot || item?.payload)?.chatQuotes || [];
+  }
+
   function create(options = {}) {
     let scheduling = false;
 
@@ -184,7 +188,7 @@
     const guidanceKey = (sessionId, itemId) => JSON.stringify([sessionId, itemId]);
     const matchesGuidanceItem = (item, identity) => item?.id === identity.itemId
       && item.createdAt === identity.itemCreatedAt && item.text === identity.text
-      && item.clientUserMessageId === identity.clientUserMessageId;
+      && item.clientUserMessageId === identity.clientUserMessageId && !getQueuedChatQuotes(item).length;
     const matchesGuidanceScope = expected => {
       const scope = options.getGuideScope?.();
       return !expected || ['projectId', 'accountScopeId', 'generation'].every(key => scope?.[key] === expected[key]);
@@ -253,6 +257,10 @@
     async function guide(itemId) {
       const session = options.getActiveSession?.();
       const item = (session?.pendingInputs || []).find(entry => entry.id === itemId);
+      if (item?.status === 'queued' && getQueuedChatQuotes(item).length) {
+        options.toast?.(options.tr?.('queuedInputGuideQuotesUnsupported'), 'info');
+        return;
+      }
       const run = options.getCurrentRun?.();
       if (options.isGuideSupported && options.isGuideSupported(run) === false) {
         options.toast?.(options.tr?.('queuedInputGuideUnsupportedAntigravity'), 'info');
@@ -452,11 +460,31 @@
           || session.createdAt !== attempt.identity.sessionCreatedAt || !matchesGuidanceItem(item, attempt.identity);
       });
       const guideSupported = options.isGuideSupported ? options.isGuideSupported(run) !== false : true;
+      const scope = options.getGuideScope?.();
       view?.render?.(visibleQueue, {
         running: Boolean(run),
         canGuide: Boolean(guideSupported && run?.activeTurn?.turnId),
-        guideUnsupportedReason: guideSupported ? '' : 'queuedInputGuideUnsupportedAntigravity'
+        guideUnsupportedReason: guideSupported ? '' : 'queuedInputGuideUnsupportedAntigravity',
+        pullBack: item => pullBack(item, session, scope)
       });
+    }
+
+    function pullBack(item, renderedSession, renderedScope) {
+      const session = options.getActiveSession?.();
+      if (!session || session.id !== renderedSession?.id || session.createdAt !== renderedSession.createdAt) return false;
+      const scope = options.getGuideScope?.();
+      if (renderedScope && (scope?.projectId !== renderedScope.projectId
+        || scope?.accountScopeId !== renderedScope.accountScopeId)) return false;
+      const current = session.pendingInputs?.find(entry => entry.id === item.id);
+      if (!current || current.status !== 'queued' || current.createdAt !== item.createdAt || current.text !== item.text) return false;
+      if (session.chatQuotes?.length) {
+        options.toast?.(options.tr?.('queuedInputEditQuotesBlocked'), 'warning');
+        return false;
+      }
+      const chatQuotes = getQueuedChatQuotes(current);
+      if (chatQuotes.length && options.restoreQueuedChatQuotes?.(chatQuotes) !== true) return false;
+      remove(item.id);
+      return true;
     }
 
     async function startQueuedInput(item, sessionId) {

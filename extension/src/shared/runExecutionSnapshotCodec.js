@@ -1,10 +1,10 @@
 (function initCodexOverleafRunExecutionSnapshotCodec(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./selectionContext'), require('./writingStyle'));
+    module.exports = factory(require('./selectionContext'), require('./chatQuotes'), require('./writingStyle'));
   } else {
-    root.CodexOverleafModuleRegistry.define('RunExecutionSnapshotCodec', ['SelectionContext', 'WritingStyle'], factory);
+    root.CodexOverleafModuleRegistry.define('RunExecutionSnapshotCodec', ['SelectionContext', 'ChatQuotes', 'WritingStyle'], factory);
   }
-})(typeof window !== 'undefined' ? window : globalThis, function runExecutionSnapshotCodecFactory(SelectionContext, WritingStyle) {
+})(typeof window !== 'undefined' ? window : globalThis, function runExecutionSnapshotCodecFactory(SelectionContext, ChatQuotes, WritingStyle) {
   'use strict';
 
   function normalizeSelectionContext(value) {
@@ -24,7 +24,7 @@
   const isFixedProviderId = providerId => FIXED_PROVIDER_IDS.has(providerId);
   const TUPLE_FIELDS = Object.freeze([
     'mode', 'providerId', 'providerRevision', 'model', 'reasoningEffort',
-    'speedTier', 'autoRecompile', 'requireReviewing', 'focusFiles', 'selectionContext', 'writingStyle'
+    'speedTier', 'autoRecompile', 'requireReviewing', 'focusFiles', 'selectionContext', 'chatQuotes', 'writingStyle'
   ]);
   const SECRET_FIELD_PATTERN = /(?:api.?key|authorization|password|secret|access.?token|refresh.?token)/i;
 
@@ -52,6 +52,7 @@
       requireReviewing: input.requireReviewing !== false,
       focusFiles: normalizePaths(input.focusFiles),
       selectionContext: normalizeSelectionContext(input.selectionContext),
+      chatQuotes: ChatQuotes.normalizeList(input.chatQuotes),
       writingStyle: normalizeWritingStyle(input.writingStyle),
       capturedAt: normalizeTimestamp(input.capturedAt),
       source: VALID_SOURCES.has(options.source || input.source)

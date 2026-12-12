@@ -9,7 +9,8 @@ const DEFAULT_LIMITS = Object.freeze({
   maxCompressedBytes: 32 * 1024 * 1024,
   maxDecompressedBytes: 96 * 1024 * 1024,
   maxFileBytes: 16 * 1024 * 1024,
-  maxFiles: 600
+  // Older installs still extract with 600; see the update-bundle file budget.
+  maxFiles: 1000
 });
 
 function extractVerifiedUpdateBundle(options = {}) {

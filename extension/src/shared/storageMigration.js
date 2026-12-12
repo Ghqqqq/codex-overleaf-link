@@ -326,6 +326,7 @@
       codexThreadId: '',
       status: 'active',
       focusFiles: Array.isArray(legacy.focusFiles) ? legacy.focusFiles : [],
+      chatQuotes: legacy.chatQuotes,
       history: Array.isArray(legacy.history) ? legacy.history : [],
       runs: Array.isArray(legacy.runs) ? legacy.runs : [],
       task: typeof legacy.task === 'string' ? legacy.task : '',

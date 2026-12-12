@@ -73,6 +73,9 @@
     if (typeof input.prompt === 'string') {
       findings.push(...scanSensitiveText('prompt', input.prompt));
     }
+    for (const quote of Array.isArray(input.chatQuotes) ? input.chatQuotes : []) {
+      findings.push(...scanSensitiveText('quote', quote?.text));
+    }
     findings.push(...scanSensitiveProjectFiles(input.files));
     return findings;
   }

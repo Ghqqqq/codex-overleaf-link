@@ -392,6 +392,7 @@
   const panelMaintenance = Modules.PanelMaintenance.create({
     StorageDb: Modules.StorageDb,
     ChangeHistoryView: Modules.ChangeHistoryView,
+    ChatQuotes: Modules.ChatQuotes,
     getAccountScopeId: () => cachedAccountScopeId || '',
     sanitizeText: sanitizeAssistantVisibleText,
     tx,
@@ -493,6 +494,7 @@
     formatEventTime,
     renderAttachmentPreviewList,
     renderSentSelection: Modules.SelectionContextView.renderSent,
+    renderSentQuotes: Modules.ChatQuoteView.renderSent,
     formatModeLabel,
     undoRun,
     acceptRun,
@@ -649,7 +651,16 @@
     },
     callPageBridge, tx, toast: showPluginToast
   });
-  selectionContextView.start();
+  const chatQuoteView = Modules.ChatQuoteView.create({
+    getPanel: () => panel,
+    getQuotes: () => hasCurrentChatQuoteHistory() ? state?.chatQuotes : emptyChatQuotes,
+    addQuote: addChatQuote,
+    removeQuote: removeChatQuote,
+    canQuote,
+    isQuotableRun,
+    getScopeKey: getChatQuoteScopeKey,
+    toast: showPluginToast, tx, icons: Modules.PanelIcons
+  });
   const writingStyleSettings = Modules.WritingStyleSettings.create({
     tx,
     getScope: () => {
@@ -1073,6 +1084,10 @@
   let storageNoticeKeys = new Set();
   let composerSkillInvocation = null;
   let composerDraftRevision = 0;
+  const emptyChatQuotes = Object.freeze([]);
+  let chatQuoteRevision = 0;
+  let chatQuoteEditedScope = '';
+  let chatQuoteHistoryScope = null;
   // Page-local provenance only; the draft itself stays shared per conversation.
   let composerDraftEditedHere = false;
   let slashCodexOverleafSkills = [];
@@ -1144,6 +1159,8 @@
 
   root[RUNTIME_INSTALLED_FLAG] = true;
   root[RUNTIME_STATE_KEY] = { ok: true, alreadyInstalled: false };
+  selectionContextView.start();
+  chatQuoteView.start();
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === 'codex-overleaf/runtime-health-probe') {
@@ -1212,7 +1229,9 @@
     await getGlobalPreferences().initialize();
     await refreshAccountScopeId();
     storageKey = getProjectStorageKey(LEGACY_STORAGE_KEY, window.location.href);
+    const projectScope = { accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId() };
     state = normalizeLoadedPanelState(await loadStoredState());
+    chatQuoteHistoryScope = projectScope;
     composerDraftEditedHere = false;
     await getRunReviewController().recoverInterruptedUndoStatuses();
     initializeRunQueueScheduler();
@@ -1598,10 +1617,69 @@
 
   function closePanel() {
     PanelRenderer.setVisible(panel, false);
+    chatQuoteView.dismiss();
   }
 
   function isPanelOpen() {
     return panel?.classList.contains('is-open') === true;
+  }
+
+  function getChatQuoteScopeKey() {
+    return [cachedAccountScopeId, getCurrentProjectId(), state?.activeSessionId].join('|');
+  }
+
+  function hasCurrentChatQuoteHistory() {
+    return Boolean(chatQuoteHistoryScope && chatQuoteHistoryScope.projectId === getCurrentProjectId()
+      && (!chatQuoteHistoryScope.accountScopeId || chatQuoteHistoryScope.accountScopeId === cachedAccountScopeId));
+  }
+
+  function canQuote() {
+    return Boolean(state?.activeSessionId && cachedAccountScopeId && getCurrentProjectId() && isPanelOpen()
+      && !sessionManager.isTransitioning() && panel.dataset.view === 'session'
+      && panel.dataset.settingsWorkbenchOpen !== 'true');
+  }
+
+  function isQuotableRun(runId) {
+    if (!state?.activeSessionId || !hasCurrentChatQuoteHistory()) return false;
+    const run = findRunRecord(runId, state.activeSessionId);
+    return Boolean(run && !run.forkSnapshot
+      && (!run.runProjectId || run.runProjectId === getCurrentProjectId())
+      && (!run.runAccountScopeId || run.runAccountScopeId === cachedAccountScopeId));
+  }
+
+  function addChatQuote(input) {
+    if (!canQuote() || !isQuotableRun(input?.runId)) return { ok: false, code: 'quote_invalid' };
+    const created = Modules.ChatQuotes.createQuote(input);
+    if (!created.ok) return created;
+    const appended = Modules.ChatQuotes.appendQuote(state.chatQuotes, created.quote);
+    if (!appended.ok) return appended;
+    editDraftChatQuotes(appended.quotes);
+    return { ok: true };
+  }
+
+  function removeChatQuote(id) {
+    if (!canQuote() || !hasCurrentChatQuoteHistory() || !state.chatQuotes?.some(quote => quote.id === id)) return;
+    editDraftChatQuotes(Modules.ChatQuotes.removeQuote(state.chatQuotes, id));
+  }
+
+  function editDraftChatQuotes(chatQuotes) {
+    state = updateActiveSession(state, { chatQuotes });
+    noteDraftChatQuoteEdit();
+    chatQuoteView.render();
+    syncProbeStatus();
+  }
+
+  function noteDraftChatQuoteEdit() {
+    chatQuoteRevision += 1;
+    chatQuoteEditedScope = getChatQuoteScopeKey();
+    scheduleComposerDraftSave();
+    saveStateSoon();
+  }
+
+  function noteDraftChatQuotesCleared() {
+    chatQuoteRevision += 1;
+    chatQuoteEditedScope = '';
+    chatQuoteView.render();
   }
 
   function getPanelStateResponse() {
@@ -1749,7 +1827,10 @@
       contextStatus.textContent = tr('contextStatus');
     }
     // Re-render rather than patch text: the first div is the animated mark.
-    if (arguments[0]?.reprojectDynamic !== false) runTimelineView.refreshLocale?.();
+    if (arguments[0]?.reprojectDynamic !== false) {
+      runTimelineView.refreshLocale?.();
+      chatQuoteView.render();
+    }
 
     syncModeControls();
     updateOtStatusDisplay();
@@ -1958,6 +2039,12 @@
     const submittedDraft = state.task;
     const submittedRetryReplacement = pendingRetryReplacement;
     const submittedWritingStyleScope = { accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId() };
+    const queuedSnapshot = queuedInput ? RunExecutionSnapshot.fromQueuePayload(queuedInput) : null;
+    const submittedChatQuotes = (compact ? null : queuedInput ? queuedSnapshot?.chatQuotes : state.chatQuotes) ?? emptyChatQuotes;
+    const submittedChatQuoteRevision = chatQuoteRevision;
+    if (submittedChatQuotes.length && !hasCurrentChatQuoteHistory()) {
+      throw new Error(tr('chatQuotesScopeChanged'));
+    }
     const submittedPanelState = {
       mode: compact ? 'ask' : state.mode,
       providerId: state.providerId,
@@ -1967,15 +2054,19 @@
       autoRecompile: state.autoRecompile !== false,
       requireReviewing: state.requireReviewing === true,
       focusFiles: compact ? [] : getActiveFocusFiles(),
-      selectionContext: compact ? null : selectionContextView.capture()
+      selectionContext: compact ? null : selectionContextView.capture(),
+      chatQuotes: submittedChatQuotes
     };
-    const queuedSnapshot = queuedInput ? RunExecutionSnapshot.fromQueuePayload(queuedInput.payload) : null;
     const queuedContext = queuedInput
       ? RunInputQueue.normalizeSubmissionContext(queuedInput.payload?.submissionContext) : null;
     const submittedCustomInstructions = queuedContext ? queuedContext.customInstructions : getCustomInstructionsForCurrentProject();
     const submittedSkillLoadingSettings = queuedContext ? queuedContext.skillLoadingSettings : getSkillLoadingSettings();
     const submittedAttachments = queuedInput || compact ? [] : getComposerAttachmentsForRun();
     const rawSkillInvocation = compact ? null : queuedContext ? queuedContext.skillInvocation : getComposerSkillInvocationForRun();
+    if (refuseQuotedSkillInstaller(rawSkillInvocation, submittedChatQuotes)) {
+      if (queuedInput) throw Object.assign(new Error(tr('chatQuotesSkillInstallerBlocked')), { code: 'chat_quotes_skill_installer' });
+      return;
+    }
     const rawEnabledSkillIds = queuedContext ? queuedContext.enabledCodexOverleafSkillIds : getEnabledCodexOverleafSkillIds();
     const submittedSkillEnabled = { ...state.codexOverleafSkillEnabled };
     const submittedLocalSkillEnabled = { ...state.codexLocalSkillEnabled };
@@ -2149,18 +2240,21 @@
       // Binary attachments belong to this submitted turn. The run record has
       // already captured their snapshots, so clear them from the composer
       // together with the submitted text. Persistent @context remains intact.
-      const submittedComposerCleared = !queuedInput && clearTaskComposer({ keepAttachments: false, submission: {
+      const composerSubmission = {
         ...submittedWritingStyleScope,
         sessionId: submittedSessionId, task: submittedDraft, attachments: submittedAttachments,
         skillInvocation: submittedSkillInvocation, selectionContext: submittedPanelState.selectionContext,
-        selectionRevision: submittedSelectionRevision
-      } });
+        selectionRevision: submittedSelectionRevision,
+        chatQuotes: submittedChatQuotes, chatQuoteRevision: submittedChatQuoteRevision
+      };
+      const submittedComposerCleared = !queuedInput && clearTaskComposer({ keepAttachments: false, submission: composerSubmission });
       if (submittedComposerCleared && submittedSkillInvocation?.scope === 'codex-local'
         && state.activeSessionId === submittedSessionId && !panel?.querySelector('[data-task]')?.value
         && !getComposerAttachmentsForRun().length && !composerAttachmentController.getAttachmentByteUsage?.().pending
-        && !getComposerSkillInvocationForRun() && !selectionContextView.capture()) {
+        && !getComposerSkillInvocationForRun() && !selectionContextView.capture() && !state.chatQuotes?.length) {
         localSkillRestorePoint = { draftRevision: composerDraftRevision,
-          attachmentRevision: composerAttachmentController.getRevision?.(), selectionRevision: selectionContextView.getRevision?.() };
+          attachmentRevision: composerAttachmentController.getRevision?.(), selectionRevision: selectionContextView.getRevision?.(),
+          chatQuoteRevision };
       }
       syncComposerSendAvailability(true);
       appendRunEvent({
@@ -2392,6 +2486,7 @@
 
       let sensitiveFindings = await awaitRunStep(runSensitivePreflight({
         task,
+        chatQuotes: executionSnapshot.chatQuotes,
         project,
         rules: getGovernanceRulesForCurrentProject(),
         useExistingMirror
@@ -2451,7 +2546,7 @@
         otWarmStart = false;
         restrictToFocusFiles = staleRetry.restrictToFocusFiles;
         const retryFindings = await awaitRunStep(runSensitivePreflight({
-          task, project, rules: getGovernanceRulesForCurrentProject(), useExistingMirror: false
+          task, chatQuotes: executionSnapshot.chatQuotes, project, rules: getGovernanceRulesForCurrentProject(), useExistingMirror: false
         }));
         if (retryFindings.blocked) {
           await finalizeAuditRecord(runAuditDraft, {
@@ -2542,13 +2637,12 @@
           return;
         }
         if (response.error?.code === 'codex_local_skill_unavailable' && localSkillRestorePoint) {
-          restoreRejectedLocalSkillSubmission({ ...submittedWritingStyleScope, sessionId: submittedSessionId,
-            task: submittedDraft, attachments: submittedAttachments, skillInvocation: submittedSkillInvocation,
-            selectionContext: submittedPanelState.selectionContext }, localSkillRestorePoint);
+          restoreRejectedLocalSkillSubmission(composerSubmission, localSkillRestorePoint);
         }
         const runProviderId = executionSnapshot?.providerId || state?.providerId || 'builtin';
         const runThreadId = currentRunView?.codexThreadId || submittedThreadId || '';
-        const translated = translateRawError(response.error.message, {
+        const chatQuotesUnsupported = response.error?.code === 'codex_chat_quotes_unsupported';
+        const translated = chatQuotesUnsupported ? { conclusion: rawTr('chatQuotesUnsupported') } : translateRawError(response.error.message, {
           mode: submittedMode,
           locale: getLocale(),
           code: response.error?.code,
@@ -2575,7 +2669,12 @@
             : /^(?:antigravity_|ACP_)/i.test(rawErrorCode)
               ? 'antigravity_runtime_error'
               : '';
-        const codexRunFailure = antigravityFailureCode
+        const codexRunFailure = chatQuotesUnsupported
+          ? buildContentFailure('native_request_failed', { path: 'codex.run' }, {
+            technicalMessage: runErrorMessage, changedDocument: false,
+            evidence: { errorCode: rawErrorCode, requestDispatched: false }
+          })
+          : antigravityFailureCode
           ? buildContentFailure(antigravityFailureCode, { path: 'codex.run' }, {
             technicalMessage: runErrorMessage,
             evidence: { errorCode: rawErrorCode || antigravityFailureCode }
@@ -2656,7 +2755,7 @@
           operations: [],
           applyResults: [],
           nextStep: translated.nextStep,
-          errorMessage: response.error.message,
+          errorMessage: chatQuotesUnsupported ? undefined : response.error.message,
           mode: submittedMode,
           failure: codexRunFailure
         });
@@ -3328,10 +3427,12 @@
         panel.querySelector('[data-task]').value = '';
         composerDraftEditedHere = false;
         selectionContextView.clear();
-        updateSessionById(state.activeSessionId, { task: '' });
+        updateSessionById(state.activeSessionId, { task: '', chatQuotes: emptyChatQuotes });
+        noteDraftChatQuotesCleared();
         autosizeTaskTextarea();
         syncComposerSendAvailability();
       },
+      restoreQueuedChatQuotes,
       applyQueuedInput: async item => {
         RunExecutionSnapshot.resolveForExecution(
           RunExecutionSnapshot.fromQueuePayload(item.payload),
@@ -3384,6 +3485,7 @@
       focusFiles: selectedContext?.mode === 'edit' && selectedPaths.length
         ? [...new Set([...selectedPaths, selectedContext.path])] : selectedPaths,
       selectionContext: selectedContext,
+      chatQuotes: submitted.chatQuotes ?? state?.chatQuotes,
       writingStyle: Object.prototype.hasOwnProperty.call(submitted, 'writingStyle')
         ? submitted.writingStyle : writingStyleSettings.capture()
     }, {
@@ -3405,6 +3507,11 @@
     if (sessionManager.isTransitioning()) return;
     const antigravity = isAntigravityProvider(state?.providerId);
     const invocation = getComposerSkillInvocationForRun();
+    if (state?.chatQuotes?.length && !hasCurrentChatQuoteHistory()) {
+      showPluginToast(tr('chatQuotesScopeChanged'), { status: 'warning' });
+      return;
+    }
+    if (refuseQuotedSkillInstaller(invocation, state?.chatQuotes)) return;
     if (antigravity && invocation) {
       showPluginToast(
         invocation.id === 'skill-installer' && !invocation.scope
@@ -3426,6 +3533,18 @@
       return;
     }
     return runInputCoordinator?.queueComposerInput();
+  }
+
+  function refuseQuotedSkillInstaller(invocation, chatQuotes) {
+    if (invocation?.id !== 'skill-installer' || invocation.scope || !chatQuotes?.length) return false;
+    showPluginToast(tr('chatQuotesSkillInstallerBlocked'), { status: 'warning' });
+    return true;
+  }
+
+  function restoreQueuedChatQuotes(chatQuotes) {
+    if (!canQuote() || !hasCurrentChatQuoteHistory()) return false;
+    editDraftChatQuotes(chatQuotes);
+    return true;
   }
 
   function renderPendingInputs() {
@@ -3705,6 +3824,7 @@
       clientSessionId: currentRunView?.sessionId || '',
       providerSelection: RunExecutionSnapshot.toProviderSelection(executionSnapshot),
       selectionContext: executionSnapshot.selectionContext || null,
+      ...(executionSnapshot.chatQuotes?.length ? { chatQuotes: executionSnapshot.chatQuotes } : {}),
       accountScopeId: currentRunView?.runAccountScopeId || cachedAccountScopeId || '',
       writingStyle: executionSnapshot.writingStyle || null
     };
@@ -3730,6 +3850,10 @@
     }
     if (params.operation === 'compact' && compatibilityGate.compatibility?.native?.capabilities?.threadCompact !== true) {
       return { ok: false, error: { code: 'codex_compact_unsupported', message: 'This Native host does not support context compaction.' } };
+    }
+    if (params.chatQuotes?.length && compatibilityGate.compatibility?.native?.capabilities?.chatQuotes !== true) {
+      return { ok: false, error: { code: 'codex_chat_quotes_unsupported',
+        message: 'This Native host does not support quoted conversation excerpts. Update Codex Overleaf Link and try again.' } };
     }
     const tracked = nativeChannel.sendNativeTracked(nativeCompatibilityController.attachEvidence({
       method: 'codex.run',
@@ -4769,7 +4893,8 @@
     // An in-flight Accept/Undo keeps its view until it settles; refresh applies afterwards.
     isBusy: () => Boolean(pendingDraftSave || readLiveRunViewForSaveStateGuard() || trackedChangeInFlight.size
       || runReviewController?.hasActiveReview?.() || document.querySelector('dialog[open]')),
-    hasLocalDraft: current => Boolean(current.task) && composerDraftEditedHere,
+    hasLocalDraft: current => chatQuoteEditedScope === getChatQuoteScopeKey()
+      || (Boolean(current.task) && composerDraftEditedHere),
     normalize: normalizePanelState,
     render: () => {
       applyStateToPanel();
@@ -4871,9 +4996,11 @@
     // from chrome.storage.local so the per-project session list reflects
     // the project the user just navigated into.
     try {
+      const projectScope = { accountScopeId: cachedAccountScopeId, projectId: newProjectId };
       storageKey = getProjectStorageKey(LEGACY_STORAGE_KEY, window.location.href);
       const reloaded = await loadStoredState();
       state = normalizeLoadedPanelState(reloaded);
+      chatQuoteHistoryScope = projectScope;
       composerDraftEditedHere = false;
       await getRunReviewController().recoverInterruptedUndoStatuses();
       applyStateToPanel();
@@ -4972,6 +5099,8 @@
       void saveState({ draftScope: pendingDraftSave });
     }
     resetDraftSave();
+    chatQuoteView.dismiss();
+    chatQuoteView.render();
     const generation = ++spaRouteGeneration;
     activeTurnControl.cancelRecovery();
     const url = new URL(window.location.href);
@@ -6180,6 +6309,7 @@
           title: session.title || '',
           titleSource: session.titleSource || 'auto',
           focusFiles: session.focusFiles || [], selectionContext: session.selectionContext?.projectId === projectId ? session.selectionContext : null,
+          chatQuotes: Modules.SessionState.normalizeChatQuotes(session.chatQuotes),
           projectReferenceFiles: session.projectReferenceFiles || [],
           codexThreadId: session.codexThreadId || '',
           contextUsage: session.contextUsage || null,
@@ -6290,6 +6420,7 @@
       }
       const savedDraft = !projectIdOverride && pendingDraftSave?.scope === getComposerDraftScope()
         ? pendingDraftSave : null;
+      const savedQuoteEdit = savedDraft && chatQuoteEditedScope === getChatQuoteScopeKey();
       const compactState = prepareStateForStorage(state, { onAggressive: notifyAggressiveCompactionOnce });
       compactState.autoRecompile = state.autoRecompile;
       compactState.loadCodexLocalSkills = state.loadCodexLocalSkills !== false;
@@ -6390,12 +6521,17 @@
         }
         if (committed.ok) {
           if (savedDraft && pendingDraftSave === savedDraft) {
-            const capturedTask = stateSnapshot.sessions.find(item => item.id === stateSnapshot.activeSessionId)?.task;
-            const storedTask = StorageDb.buildSessionRecord({ task: capturedTask }).task;
-            if (!(written || []).some(session => session.id === stateSnapshot.activeSessionId && session.task === storedTask)) {
+            const captured = stateSnapshot.sessions.find(item => item.id === stateSnapshot.activeSessionId);
+            const stored = (written || []).find(session => session.id === stateSnapshot.activeSessionId);
+            const savedTask = !savedDraft.taskEdited || stored?.task === StorageDb.buildSessionRecord({ task: captured?.task }).task;
+            // Another page may have durably appended quotes to the same draft.
+            const savedQuotes = !savedQuoteEdit || (captured?.chatQuotes || []).every(quote =>
+              stored?.chatQuotes?.some(item => item.id === quote.id && item.text === quote.text));
+            if (!stored || !savedTask || !savedQuotes) {
               throw Object.assign(new Error(tx('The latest draft could not be saved. It is still available in this page.',
                 '最新草稿未能保存，内容仍保留在当前页面。')), { code: 'draft_state_not_persisted' });
             }
+            if (savedQuoteEdit && !captured?.chatQuotes?.length) chatQuoteEditedScope = '';
             // A newer input revision keeps its own timer, even if this save finishes later.
             resetDraftSave();
           }
@@ -6553,12 +6689,18 @@
       if (currentRunView?.sessionId === state.activeSessionId) delete currentRunView.draftConsumption;
     }
     state = next;
+    scheduleComposerDraftSave({ taskEdited: true });
+  }
+
+  function scheduleComposerDraftSave({ taskEdited = false } = {}) {
     const now = Date.now(), scope = getComposerDraftScope();
+    const previous = pendingDraftSave?.scope === scope ? pendingDraftSave : null;
     pendingDraftSave = {
       scope,
       projectId: getCurrentProjectId(),
       accountScopeId: cachedAccountScopeId,
-      firstAt: pendingDraftSave?.scope === scope ? pendingDraftSave.firstAt : now
+      taskEdited: taskEdited || previous?.taskEdited === true,
+      firstAt: previous?.firstAt ?? now
     };
     if (draftSaveTimer) clearTimeout(draftSaveTimer);
     const delay = Math.max(0, Math.min(DRAFT_SAVE_DELAY_MS, pendingDraftSave.firstAt + DRAFT_SAVE_MAX_WAIT_MS - now));
@@ -6854,18 +6996,22 @@
     if (submission) {
       if (submission.projectId !== getCurrentProjectId()
         || submission.accountScopeId !== cachedAccountScopeId) return false;
-      if (findSessionById(submission.sessionId)?.task !== submission.task) return false;
+      const submittedSession = findSessionById(submission.sessionId);
+      if (submittedSession?.task !== submission.task) return false;
       if (state.activeSessionId !== submission.sessionId) {
-        updateSessionById(submission.sessionId, { task: '' });
+        const clearQuotes = Modules.ChatQuotes.sameList(submittedSession.chatQuotes, submission.chatQuotes);
+        updateSessionById(submission.sessionId, { task: '', ...(clearQuotes ? { chatQuotes: emptyChatQuotes } : {}) });
         recordSubmittedDraftConsumption(submission.sessionId, submission.task);
         saveStateSoon();
         return false;
       }
       if (composerAttachmentController.getAttachmentByteUsage?.().pending > 0
-        || selectionContextView.getRevision?.() !== submission.selectionRevision) return false;
+        || selectionContextView.getRevision?.() !== submission.selectionRevision
+        || chatQuoteRevision !== submission.chatQuoteRevision) return false;
       if (!runController.isSubmittedComposerUnchanged(submission, {
         task: taskInput?.value, attachments: getComposerAttachmentsForRun(),
-        skillInvocation: getComposerSkillInvocationForRun(), selectionContext: selectionContextView.capture()
+        skillInvocation: getComposerSkillInvocationForRun(), selectionContext: selectionContextView.capture(),
+        chatQuotes: state.chatQuotes
       })) return false;
     }
     if (taskInput) {
@@ -6879,7 +7025,8 @@
     composerSkillInvocation = null;
     renderComposerSkillInvocation();
     selectionContextView.clear();
-    state = updateActiveSession(state, { task: '' });
+    state = updateActiveSession(state, { task: '', chatQuotes: emptyChatQuotes });
+    noteDraftChatQuotesCleared();
     if (submission) recordSubmittedDraftConsumption(submission.sessionId, submission.task);
     else if (currentRunView?.sessionId === state.activeSessionId) delete currentRunView.draftConsumption;
     saveStateSoon();
@@ -6903,14 +7050,18 @@
       || getComposerAttachmentsForRun().length || composerAttachmentController.getAttachmentByteUsage?.().pending
       || composerAttachmentController.getRevision?.() !== checkpoint.attachmentRevision
       || selectionContextView.getRevision?.() !== checkpoint.selectionRevision
+      || chatQuoteRevision !== checkpoint.chatQuoteRevision || state.chatQuotes?.length
       || selectionContextView.capture() || getComposerSkillInvocationForRun()) return false;
     if (!composerAttachmentController.restoreSubmittedAttachments?.(submission.attachments, checkpoint.attachmentRevision)) return false;
     composerDraftRevision += 1;
     composerSkillInvocation = submission.skillInvocation;
     input.value = submission.task;
-    state = updateActiveSession(state, { task: submission.task, selectionContext: submission.selectionContext });
+    state = updateActiveSession(state, { task: submission.task, selectionContext: submission.selectionContext,
+      chatQuotes: submission.chatQuotes });
+    if (submission.chatQuotes.length) noteDraftChatQuoteEdit();
     renderComposerSkillInvocation();
     selectionContextView.render();
+    chatQuoteView.render();
     syncProbeStatus();
     autosizeTaskTextarea();
     syncComposerSendAvailability();
@@ -6920,8 +7071,10 @@
 
   function applyStateToPanel(options = {}) {
     if (pendingDraftSave && pendingDraftSave.scope !== getComposerDraftScope()) resetDraftSave();
+    if (chatQuoteEditedScope !== getChatQuoteScopeKey()) chatQuoteEditedScope = '';
     contextUsageView?.close();
     selectionContextView.render();
+    chatQuoteView.render();
     writingStyleSettings.sync();
     applyPanelTheme(getThemePreference());
     if ((state.providerId || 'builtin') === 'builtin' && !modelSelectHasOption(state.model)) {
@@ -7049,6 +7202,14 @@
   function prepareRetryReplacement(run, task) {
     const sessionId = state?.activeSessionId || '';
     const source = findRunRecord(run?.id, sessionId);
+    const sourceQuotes = source?.executionSnapshot?.chatQuotes;
+    const runQuotes = run?.executionSnapshot?.chatQuotes;
+    if ((sourceQuotes?.length || runQuotes?.length)
+      && (sessionManager.isTransitioning() || !isQuotableRun(run?.id)
+        || !Modules.ChatQuotes.sameList(sourceQuotes, runQuotes))) {
+      showPluginToast(tr('chatQuotesScopeChanged'), { status: 'warning' });
+      return false;
+    }
     const eligible = source && !source.forkSnapshot
       && (!source.runProjectId || source.runProjectId === getCurrentProjectId())
       && runController.isRetryReplacementEligible(
@@ -7058,6 +7219,9 @@
     const returnToDraft = eligible && !currentRunView
       && ['cancelled', 'rejected'].includes(source.status);
     const draft = { task: typeof task === 'string' ? task : String(run?.task || '') };
+    if (!state.chatQuotes?.length && sourceQuotes?.length) {
+      draft.chatQuotes = sourceQuotes;
+    }
     if (returnToDraft) {
       const snapshot = source.executionSnapshot || {};
       const mode = snapshot.mode || source.mode;
@@ -7068,9 +7232,11 @@
     }
     // Persist the composer through its session owner, not only the top-level alias.
     state = updateActiveSession(state, draft);
+    if (draft.chatQuotes) noteDraftChatQuoteEdit();
     pendingRetryReplacement = eligible && !returnToDraft ? { sessionId, runId: source.id } : null;
     if (returnToDraft) applyStateToPanel({ preserveScroll: true });
-    return Boolean(eligible);
+    else if (draft.chatQuotes) chatQuoteView.render();
+    return true;
   }
 
   function startRunView({

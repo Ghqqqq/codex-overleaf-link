@@ -7,6 +7,7 @@ const { stopCodexAppServer, throwIfAborted } = require('./codexSessionTiming');
 const { spawn } = require('node:child_process');
 const { normalizeSafeProjectPath } = require('../../extension/src/shared/projectFiles');
 const { createHash } = require('node:crypto');
+const ChatQuotes = require('../../extension/src/shared/chatQuotes');
 const NativeRequestIdentity = require('../../extension/src/shared/nativeRequestIdentity');
 const { buildOperationSummary, splitDeletePlan } = require('../../extension/src/shared/summary');
 const {
@@ -65,6 +66,20 @@ async function handleRequest(request, env = process.env, emit = () => {}) {
     return quotaErrorResponse(request.id, quotaError);
   }
 
+  // Refuse invalid quotes before CLI discovery or the project stop-barrier check.
+  if (request.method === 'codex.run' && request.params?.chatQuotes !== undefined) {
+    const params = request.params;
+    const validated = ChatQuotes.validateList(params.chatQuotes);
+    if (!validated.ok) {
+      return errorResponse(request.id, validated.code, validated.message);
+    }
+    if (validated.quotes.length
+      && (params.operation === 'compact' || isSkillInstallerRun(params) || params.writingStyleBuild != null)) {
+      return chatQuotesUnsupportedResponse(request.id);
+    }
+    request = { ...request, params: { ...params, chatQuotes: validated.quotes } };
+  }
+
   if (['bridge.ping', 'codex.run', 'codex.models', 'codex.thread.fork'].includes(request.method)) {
     env = refreshCodexRuntimeEnv(env);
   }
@@ -75,7 +90,13 @@ async function handleRequest(request, env = process.env, emit = () => {}) {
       platform: getNativeRuntimePlatform({ env }),
       protocolVersion: 2,
       supportedProtocol: { ...SUPPORTED_NATIVE_PROTOCOL },
-      capabilities: { ...Object.fromEntries(REQUIRED_CAPABILITIES.map(capability => [capability, true])), literalProjectPaths: true, threadCompact: true, antigravityRuntime: true },
+      capabilities: {
+        ...Object.fromEntries(REQUIRED_CAPABILITIES.map(capability => [capability, true])),
+        literalProjectPaths: true,
+        threadCompact: true,
+        antigravityRuntime: true,
+        chatQuotes: true
+      },
       minExtensionVersion: MIN_COMPATIBLE_EXTENSION_VERSION,
       version: PACKAGE_VERSION,
       environment: summarizeNativeEnvironment(env)
@@ -250,8 +271,7 @@ async function handleCodexRun(request, env, emit) {
     if (params.operation === 'compact') {
       return errorResponse(request.id, 'antigravity_unsupported_operation', 'Context compaction is not supported for Antigravity sessions.');
     }
-    if (String(params.skillInvocation?.id || '').trim() === 'skill-installer'
-      && (!params.skillInvocation?.scope || params.skillInvocation.scope === 'builtin')) {
+    if (isSkillInstallerRun(params)) {
       return errorResponse(request.id, 'antigravity_unsupported_operation', 'Skill installation requires Codex CLI and is not supported with Antigravity.');
     }
   } else if (!unconfirmedAntigravityActive) {
@@ -411,6 +431,9 @@ async function handleCodexRun(request, env, emit) {
 
 async function handleCodexSteer(request) {
   const params = request.params || {};
+  if (Object.hasOwn(params, 'chatQuotes')) {
+    return chatQuotesUnsupportedResponse(request.id);
+  }
   const entry = findActiveRunEntry(params);
   if (params.providerSelection?.providerId === 'antigravity'
     || isAntigravityThreadId(params.threadId)
@@ -644,8 +667,11 @@ function hasRunnableProjectSnapshotEvidence(params = {}) {
 }
 
 function isSnapshotlessSkillInstallerRun(params = {}) {
-  return params.skipMirrorSync === true
-    && String(params.skillInvocation?.id || '').trim() === 'skill-installer'
+  return params.skipMirrorSync === true && isSkillInstallerRun(params);
+}
+
+function isSkillInstallerRun(params) {
+  return String(params.skillInvocation?.id || '').trim() === 'skill-installer'
     && (!params.skillInvocation?.scope || params.skillInvocation.scope === 'builtin');
 }
 
@@ -1403,6 +1429,10 @@ function errorResponse(id, code, message, details = {}) {
       ...details
     }
   };
+}
+
+function chatQuotesUnsupportedResponse(id) {
+  return errorResponse(id, 'chat_quotes_unsupported_operation', 'Quoted conversation excerpts cannot be sent with this operation.');
 }
 
 function getActiveNativeWorkState(env = process.env) {

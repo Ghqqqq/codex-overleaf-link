@@ -7,6 +7,96 @@
   const { splitFlatCompletionReport, projectNotStartedRun, projectFinishedRun, projectCompletionConclusion, projectCompletionBody, projectCompletionMeta, summarizeCompletionMeta } = RunCompletionMeta;
 
 
+  const QUOTE_EXCLUSIONS = [
+    '.run-outcome', '.run-outcome-details', '.run-final-heading',
+    '.run-final-answer__meta', '.run-final-answer__facts', '.run-system-label',
+    '.run-change-summary', '.run-change-receipts',
+    'button', '[role="button"]', '.codex-line-reference'
+  ].join(', ');
+  const VERBATIM = 'pre, code, [data-quote-source="user"]';
+  const tagOf = node => node.tagName?.toLowerCase();
+
+  function elementFor(node) {
+    return node?.nodeType === 1 ? node : node?.parentElement;
+  }
+
+  function isQuoteExcluded(node) {
+    return Boolean(elementFor(node)?.closest(QUOTE_EXCLUSIONS));
+  }
+
+  function extractNodeText(node) {
+    return extractText(node, null);
+  }
+
+  function extractRangeText(range) {
+    if (!range || range.collapsed || isQuoteExcluded(range.commonAncestorContainer)) return '';
+    const common = range.commonAncestorContainer;
+    const element = elementFor(common);
+    // Use the enclosing formula or table to retain TeX and cell/row separators.
+    // Keep a selection within one cell rooted at its original ancestor.
+    const tableBoundary = element?.closest('td, th, table');
+    const root = element?.closest('.run-math') || (tableBoundary?.matches('table') ? tableBoundary : common);
+    return extractText(root, range, Boolean(element?.closest(VERBATIM)));
+  }
+
+  function extractText(node, range, verbatim = false) {
+    if (range && (!range.intersectsNode(node) || node.matches?.(QUOTE_EXCLUSIONS))) return '';
+    if (node.nodeType === 3) {
+      const text = String(node.textContent || '');
+      const start = range?.startContainer === node ? range.startOffset : 0;
+      const end = range?.endContainer === node ? range.endOffset : text.length;
+      const selected = text.slice(Math.max(0, Math.min(start, text.length)), Math.max(0, Math.min(end, text.length)));
+      return verbatim ? selected : selected.replace(/\s+/g, ' ');
+    }
+    const tag = tagOf(node);
+    if (tag === 'br') return '\n';
+    if (tag === 'pre' || tag === 'code') {
+      if (!range) return node.textContent || '';
+      verbatim = true;
+    }
+    if (node.classList?.contains('run-math')) {
+      const source = node.dataset.mathRendered === 'false'
+        ? node.textContent || ''
+        : node.querySelector('annotation[encoding="application/x-tex"]')?.textContent || '';
+      const delimiter = node.dataset.mathDisplay === 'block' ? '$$' : '$';
+      return source ? `${delimiter}${source}${delimiter}` : '';
+    }
+    const children = Array.from(node.childNodes || []);
+    const read = child => extractText(child, range, verbatim);
+    if (tag === 'ul' || tag === 'ol') {
+      const start = Number(node.getAttribute('start') || 1);
+      return children.filter(child => tagOf(child) === 'li')
+        .map((child, index) => {
+          const value = read(child);
+          if (range && !value) return null;
+          return `${tag === 'ol' ? `${start + index}. ` : '- '}${value}`;
+        }).filter(item => item !== null).join('\n');
+    }
+    if (tag === 'table') {
+      return Array.from(node.querySelectorAll('tr'), row => {
+        if (!range) return Array.from(row.children, read).join('\t');
+        if (!range.intersectsNode(row) || isQuoteExcluded(row)) return null;
+        return Array.from(row.children).filter(cell => range.intersectsNode(cell) && !isQuoteExcluded(cell))
+          .map(read).join('\t');
+      }).filter(row => row !== null).join('\n');
+    }
+    let text = '';
+    let previousBlock = false;
+    for (const child of children) {
+      const value = read(child);
+      if (!value) continue;
+      const block = /^(p|h[1-6]|blockquote|ul|ol|pre|table|div)$/.test(tagOf(child))
+        || child.dataset?.mathDisplay === 'block';
+      if (text && (previousBlock || block)) {
+        const newlines = (text.match(/\n*$/)?.[0].length || 0) + (value.match(/^\n*/)?.[0].length || 0);
+        text += '\n'.repeat(Math.max(0, 2 - newlines));
+      }
+      text += value;
+      previousBlock = block;
+    }
+    return text;
+  }
+
   function isAntigravityRun(run) {
     return Boolean(
       run?.executionSnapshot?.providerId === 'antigravity'
@@ -112,47 +202,7 @@
     function readConclusionText(root) {
       const answer = root.querySelector('.run-completion-report .run-final-answer');
       if (!answer) return '';
-      return extractConclusionText(answer).replace(/\u200b/g, '').replace(/[ \t]+$/gm, '').trim();
-    }
-
-    function extractConclusionText(node) {
-      if (node.nodeType === 3) return String(node.textContent || '').replace(/\s+/g, ' ');
-      const tag = node.tagName?.toLowerCase();
-      if (tag === 'br') return '\n';
-      if (tag === 'pre' || tag === 'code') return node.textContent || '';
-      if (node.classList?.contains('run-math')) {
-        const source = node.dataset.mathRendered === 'false'
-          ? node.textContent || ''
-          : node.querySelector('annotation[encoding="application/x-tex"]')?.textContent || '';
-        const delimiter = node.dataset.mathDisplay === 'block' ? '$$' : '$';
-        return source ? `${delimiter}${source}${delimiter}` : '';
-      }
-      const children = Array.from(node.childNodes || []);
-      if (tag === 'ul' || tag === 'ol') {
-        const start = Number(node.getAttribute('start') || 1);
-        return children.filter(child => child.tagName?.toLowerCase() === 'li')
-          .map((child, index) => `${tag === 'ol' ? `${start + index}. ` : '- '}${extractConclusionText(child)}`)
-          .join('\n');
-      }
-      if (tag === 'table') {
-        return Array.from(node.querySelectorAll('tr'), row => Array.from(row.children,
-          cell => extractConclusionText(cell)).join('\t')).join('\n');
-      }
-      let text = '';
-      let previousBlock = false;
-      for (const child of children) {
-        const value = extractConclusionText(child);
-        if (!value) continue;
-        const block = /^(p|h[1-6]|blockquote|ul|ol|pre|table|div)$/.test(child.tagName?.toLowerCase())
-          || child.dataset?.mathDisplay === 'block';
-        if (text && (previousBlock || block)) {
-          const newlines = (text.match(/\n*$/)?.[0].length || 0) + (value.match(/^\n*/)?.[0].length || 0);
-          text += '\n'.repeat(Math.max(0, 2 - newlines));
-        }
-        text += value;
-        previousBlock = block;
-      }
-      return text;
+      return extractNodeText(answer).replace(/\u200b/g, '').replace(/[ \t]+$/gm, '').trim();
     }
 
     async function writeClipboardText(text) {
@@ -191,5 +241,5 @@
     });
   }
 
-  return Object.freeze({ create });
+  return Object.freeze({ create, extractNodeText, extractRangeText });
 });

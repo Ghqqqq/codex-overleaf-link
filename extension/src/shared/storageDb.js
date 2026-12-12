@@ -305,6 +305,8 @@
       accountScopeUnavailable: accountScopeUnavailable,
       safeTaskSummary: safeTaskSummary
     };
+    var chatQuotes = SessionState.normalizeChatQuotes(input.chatQuotes);
+    if (chatQuotes.length) record.chatQuotes = chatQuotes;
     // Optional provenance for the automatic clear of one captured submission.
     // It is envelope metadata, not run/review authority; no schema migration is needed.
     if (record.task === '' && typeof input.draftConsumption?.task === 'string'

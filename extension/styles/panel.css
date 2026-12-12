@@ -7316,6 +7316,123 @@
   background: var(--tl-border-strong);
 }
 
+#codex-overleaf-panel :is([data-composer-quotes], [data-run-quotes]) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+#codex-overleaf-panel :is([data-composer-quotes], [data-run-quotes])[hidden] { display: none; }
+#codex-overleaf-panel [data-composer-quotes] { margin: 8px 10px 0; }
+#codex-overleaf-panel [data-run-quotes] { margin-bottom: 6px; justify-items: end; }
+#codex-overleaf-panel .codex-quote-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--tl-fg-2);
+  font-size: var(--tl-text-sm, 12px);
+  line-height: 1.5;
+}
+#codex-overleaf-panel .codex-quote-card details {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+#codex-overleaf-panel .codex-quote-card summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--tl-border-strong);
+  border-radius: 7px;
+  background: var(--tl-surface-1);
+  list-style: none;
+  cursor: pointer;
+}
+#codex-overleaf-panel .codex-quote-card summary::-webkit-details-marker { display: none; }
+#codex-overleaf-panel .codex-quote-card summary:hover { background: var(--tl-hover); }
+#codex-overleaf-panel .codex-quote-glyph {
+  color: var(--tl-accent);
+  font-size: var(--tl-text-lg, 15px);
+  font-weight: 650;
+  line-height: 1;
+}
+#codex-overleaf-panel .codex-quote-source {
+  flex: 0 0 auto;
+  color: var(--tl-fg-3);
+  font-weight: 600;
+}
+#codex-overleaf-panel .codex-quote-snippet {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#codex-overleaf-panel .codex-quote-card pre {
+  box-sizing: border-box;
+  margin: 4px 0 0;
+  max-height: 140px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--tl-border-strong);
+  border-radius: 7px;
+  background: var(--tl-surface-1);
+  color: var(--tl-fg-2);
+  font-size: var(--tl-text-xs, 11px);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#codex-overleaf-panel .col-log .codex-quote-card pre { overflow-y: auto; }
+#codex-overleaf-panel button.codex-quote-remove {
+  flex: 0 0 26px;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-lg, 15px);
+  line-height: 1;
+}
+#codex-overleaf-panel button.codex-quote-remove svg { width: 14px; height: 14px; }
+#codex-overleaf-panel button.codex-quote-remove:hover { background: var(--tl-hover); color: var(--tl-fg-1); }
+#codex-overleaf-panel .codex-quote-card :is(summary, .codex-quote-remove):focus-visible {
+  outline: 2px solid var(--tl-accent);
+  outline-offset: 2px;
+}
+button.codex-quote-action {
+  all: unset;
+  position: fixed;
+  inset: auto;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  min-height: 32px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--tl-border-strong, #d8dde3);
+  border-radius: 7px;
+  background: var(--tl-surface-1, #fff);
+  color: var(--tl-fg-1, #24292f);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .16);
+  font-size: var(--tl-text-md, 13px);
+  font-weight: 500;
+  line-height: 18px;
+  text-align: center;
+  cursor: pointer;
+}
+button.codex-quote-action[hidden] { display: none !important; }
+button.codex-quote-action:hover { background: var(--tl-hover, #f0f3f6); }
+button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2f73b8); outline-offset: 2px; }
+
 /* Writing style: a project-scoped reference library in General. */
 #codex-overleaf-panel .ws2 {
   --ws-accent: #35764b;

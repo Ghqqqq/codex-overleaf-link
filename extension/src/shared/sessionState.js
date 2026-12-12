@@ -5,6 +5,7 @@
       require('./settlementFacts'),
       require('./runInputQueue'),
       require('./selectionContext'),
+      require('./chatQuotes'),
       require('./lineReferences'),
       require('./pathRedaction'),
       require('./sessionTitle'),
@@ -18,7 +19,7 @@
   } else {
     root.CodexOverleafModuleRegistry.define(
       'SessionState',
-      ['I18n', 'SettlementFacts', 'RunInputQueue', 'SelectionContext', 'LineReferences', 'PathRedaction', 'SessionTitle', 'RunActivityModel', 'SubagentActivityModel', 'WritebackIntent', 'DirectoryCleanupProof', 'UndoOperations', 'ContextUsage'],
+      ['I18n', 'SettlementFacts', 'RunInputQueue', 'SelectionContext', 'ChatQuotes', 'LineReferences', 'PathRedaction', 'SessionTitle', 'RunActivityModel', 'SubagentActivityModel', 'WritebackIntent', 'DirectoryCleanupProof', 'UndoOperations', 'ContextUsage'],
       factory
     );
   }
@@ -27,6 +28,7 @@
   SettlementFacts,
   RunInputQueue,
   SelectionContext,
+  ChatQuotes,
   LineReferences,
   PathRedaction,
   SessionTitle,
@@ -250,6 +252,7 @@
       requireReviewing: session.requireReviewing !== false,
       focusFiles: normalizeFocusFiles(session.focusFiles),
       selectionContext: SelectionContext.normalize(session.selectionContext),
+      chatQuotes: ChatQuotes.normalizeList(session.chatQuotes),
       projectReferenceFiles: normalizeProjectReferenceFiles(session.projectReferenceFiles),
       codexThreadId: typeof session.codexThreadId === 'string' ? session.codexThreadId : '',
       contextUsage: ContextUsage.normalize(session.contextUsage),
@@ -340,6 +343,7 @@
     state.task = typeof active.task === 'string' ? active.task : '';
     state.focusFiles = normalizeFocusFiles(active.focusFiles);
     state.selectionContext = SelectionContext.normalize(active.selectionContext);
+    state.chatQuotes = ChatQuotes.normalizeList(active.chatQuotes);
     state.mode = normalizeMode(active.mode);
     state.requireReviewing = active.requireReviewing !== false;
 
@@ -376,6 +380,7 @@
       requireReviewing: overrides.requireReviewing !== false,
       focusFiles: normalizeFocusFiles(overrides.focusFiles),
       selectionContext: SelectionContext.normalize(overrides.selectionContext),
+      chatQuotes: ChatQuotes.normalizeList(overrides.chatQuotes),
       projectReferenceFiles: normalizeProjectReferenceFiles(overrides.projectReferenceFiles),
       codexThreadId: typeof overrides.codexThreadId === 'string' ? overrides.codexThreadId : '',
       contextUsage: ContextUsage.normalize(overrides.contextUsage),
@@ -588,11 +593,12 @@
       return false;
     }
     const hasTask = typeof session.task === 'string' && session.task.trim().length > 0;
+    const hasQuotes = Array.isArray(session.chatQuotes) && session.chatQuotes.length > 0;
     const hasRuns = Array.isArray(session.runs) && session.runs.length > 0;
     const hasHistory = Array.isArray(session.history) && session.history.length > 0;
     const title = typeof session.title === 'string' ? session.title.trim() : '';
     const hasRealTitle = title.length > 0 && title !== LEGACY_DEFAULT_SESSION_TITLE;
-    return hasTask || hasRuns || hasHistory || hasRealTitle;
+    return hasTask || hasQuotes || hasRuns || hasHistory || hasRealTitle;
   }
 
   function selectVisibleSessionsForList(sessions, activeSessionId, options = {}) {
@@ -775,7 +781,7 @@
     };
 
     if (run.executionSnapshot && typeof run.executionSnapshot === 'object') {
-      normalized.executionSnapshot = sanitizeAssistantVisibleValue(run.executionSnapshot);
+      normalized.executionSnapshot = normalizeStoredExecutionSnapshot(run);
     }
     const storedSettlement = run.settlement && typeof run.settlement === 'object'
       ? run.settlement
@@ -1288,8 +1294,10 @@
       contextUsage: ContextUsage.normalize(session.contextUsage),
       forkedFromSessionId: normalizeTextField(session.forkedFromSessionId, 160),
       forkedFromRunId: normalizeTextField(session.forkedFromRunId, 160),
-      pendingInputs: normalizePendingInputs(session.pendingInputs)
+      pendingInputs: RunInputQueue.compactForStorage(normalizePendingInputs(session.pendingInputs))
     };
+    const chatQuotes = ChatQuotes.normalizeList(session.chatQuotes);
+    if (chatQuotes.length) compact.chatQuotes = chatQuotes;
     // Welcome-panel + write-guard: preserve the four
     // Recent-projects fields through compaction so they round-trip when state
     // is reloaded from chrome.storage.local. The active record builder in
@@ -1401,7 +1409,9 @@
       delete compact.recoveryRetention.coreRetained;
     }
     if (run.executionSnapshot && typeof run.executionSnapshot === 'object') {
-      compact.executionSnapshot = sanitizeAssistantVisibleValue(run.executionSnapshot);
+      compact.executionSnapshot = normalizeStoredExecutionSnapshot(run);
+      if (compact.executionSnapshot.chatQuotes?.length) compact.chatQuotes = compact.executionSnapshot.chatQuotes;
+      delete compact.executionSnapshot.chatQuotes;
     }
     if (settlementFacts && typeof settlementFacts === 'object') {
       compact.settlement = settlementFacts;
@@ -1658,6 +1668,15 @@
     return [];
   }
 
+  function normalizeStoredExecutionSnapshot(run) {
+    const snapshot = run.executionSnapshot;
+    if (Array.isArray(snapshot)) return sanitizeAssistantVisibleValue(snapshot);
+    const { chatQuotes, ...metadata } = snapshot;
+    const normalized = sanitizeAssistantVisibleValue(metadata);
+    normalized.chatQuotes = ChatQuotes.normalizeList(Object.hasOwn(run, 'chatQuotes') ? run.chatQuotes : chatQuotes);
+    return normalized;
+  }
+
   function sanitizeAssistantVisibleValue(value, depth = 0) {
     if (typeof value === 'string') {
       return sanitizeAssistantVisibleText(value);
@@ -1826,6 +1845,7 @@
     normalizeProjectReferenceFiles,
     normalizeComposerAttachmentsForPersistence,
     normalizeSelectionContext: SelectionContext.normalize,
+    normalizeChatQuotes: ChatQuotes.normalizeList,
     prepareStateForStorage,
     estimateJsonBytes,
     computeSafeTaskSummary

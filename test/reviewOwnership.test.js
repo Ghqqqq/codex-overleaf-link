@@ -176,6 +176,48 @@ test('a peer draft and manual title saved after terminal staging survive the nex
   } finally { network.close(); }
 });
 
+test('review accepts legacy empty and quoted runs but rejects changes to the submitted quotes', async () => {
+  const quote = { id: 'q', source: 'user', runId: 'prior-run', text: 'Submitted excerpt', capturedAt: '' };
+  for (const [action, quotes] of [['undoRun', []], ['undoRun', [quote]], ['acceptRun', [quote]]]) {
+    const network = createNetwork();
+    try {
+      const original = seed(network, action === 'acceptRun', { autoRecompile: false });
+      const { id, projectId, accountScopeId } = original;
+      const run = original.runs[0];
+      delete run.executionSnapshot.chatQuotes;
+      if (quotes.length) run.chatQuotes = quotes;
+      network.db.seed('sessions', { id, projectId, accountScopeId, record: original, revision: 1 });
+      const h = page(network, 1, original);
+
+      const error = await observe(h.controller[action](run.id));
+      assert.equal(error, null);
+      if (action === 'undoRun') {
+        assert.equal(stored(network).undoStatus, 'applied');
+        assert.equal(h.effects.filter(method => method === 'applyOperations').length, 1);
+        assert.equal(h.documentText, before);
+      } else {
+        assert.equal(stored(network).trackedChangeStatus, 'accepted');
+        assert.equal(h.effects.filter(method => method === 'acceptTrackedChanges').length, 1);
+      }
+
+      const saved = await h.db.getRecord('sessions', id);
+      const { chatQuotes, ...savedRun } = saved.runs[0];
+      assert.deepEqual(chatQuotes, run.chatQuotes);
+      const snapshot = savedRun.executionSnapshot;
+      assert.equal(JSON.stringify(snapshot), JSON.stringify(run.executionSnapshot));
+      const proposal = patch => ({ ...saved, runs: [{ ...savedRun, ...patch }] });
+      const scope = { projectId, accountScopeId, runId: run.id };
+      await h.db.withSharedReviewLock(scope, async () => {
+        await h.db.putSessionReviewState(proposal({ executionSnapshot: { chatQuotes: quotes, ...snapshot } }), [run.id]);
+        const changed = [{ ...quote, text: 'A different submitted excerpt' }];
+        for (const patch of [{ executionSnapshot: { ...snapshot, chatQuotes: changed } }, { chatQuotes: changed }]) {
+          await assert.rejects(h.db.putSessionReviewState(proposal(patch), [run.id]), { code: 'review_context_changed' });
+        }
+      });
+    } finally { network.close(); }
+  }
+});
+
 for (const action of ['undoRun', 'acceptRun']) {
   test(`${action} durably records its verified outcome despite a genuine envelope conflict at terminal`, async () => {
     const network = createNetwork(), notices = [];

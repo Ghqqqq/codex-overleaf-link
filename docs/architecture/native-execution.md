@@ -96,7 +96,7 @@ The ordinary project flow in `runCodexSession` is:
 
 1. Synchronize or obtain the mirror; prepare selection boundaries, project skills, attachments, and writing-style context.
 2. Generate sandbox/approval parameters from the mode and skill type; create the subagent broker according to the official-skill switch.
-3. Build parent `developerInstructions` with `codexPromptAssembly.buildCodexDeveloperInstructions({params})`, and dynamic turn text with `buildCodexTurnPrompt`; append writing-style context and the captured selection in that order. `validatePromptSize` counts the rules and complete turn text, including the fallback separator. Execute the parent task; stop the broker on parent failure, or drain remaining workers after a normal return.
+3. Build parent `developerInstructions` with `codexPromptAssembly.buildCodexDeveloperInstructions({params})`, and dynamic turn text with `buildCodexTurnPrompt`. Append writing-style context, the captured editor selection, and chat quotes in that order. `validatePromptSize` counts the rules and complete turn text, including the fallback separator. Execute the parent task; stop the broker on parent failure, or drain remaining workers after a normal return.
 4. Collect mirror changes, then apply selection restrictions, focus restrictions, and subagent blocked paths in that order.
 5. Mark the mirror dirty when changes or unsupported items exist. Ask returns empty `syncChanges/unsupportedChanges` and retains an event with the ignored count.
 6. Auto prepares binary assets and text diffs/patches, then limits the response budget through `reduceTaskResult`.
@@ -114,6 +114,16 @@ Run results may still include local workspace changes. Filtering and budgets det
 | Extension run settlement | Page and postprocessing evidence has been classified | The result may contain partial failures, unknown save status, or later recovery actions |
 
 These milestones have different owners. Changes to “completed” wording or the conditions for starting the next queue item must also consult [WritebackSettlement](../../extension/src/shared/writebackSettlement.js).
+
+### Chat Quote Admission and Prompt Assembly
+
+**Current behavior.** After the envelope quota check, [taskRunnerRuntime.handleRequest](../../native-host/src/taskRunnerRuntime.js) validates supplied `codex.run` `params.chatQuotes` through [ChatQuotes.validateList](../../extension/src/shared/chatQuotes.js) before runtime refresh, CLI discovery, the project stop barrier, or mirror work. The field carries `{id, source, runId, text, capturedAt}` records, with `source` equal to `user` or `assistant`. Native checks shape, unique IDs and the shared text limits. Invalid lists return `chat_quotes_invalid`. Omission, `null` and an empty array carry no excerpts.
+
+Nonempty lists on `operation: 'compact'`, `isSkillInstallerRun(params)` or `params.writingStyleBuild != null` are refused with `chat_quotes_unsupported_operation`. `handleCodexSteer` refuses the same field whenever present on `codex.steer`, including an empty list. Content has an independent pre-dispatch [capability check](protocols-and-trust.md#optional-capability-gate-for-chat-quotes).
+
+[codexSessionRunner.runCodexSession](../../native-host/src/codexSessionRunner.js) appends `ChatQuotes.formatPromptBlock` after the editor-selection block and before `validatePromptSize`. This assembled turn text is shared by the Codex and Antigravity executors. The block includes only the speaker label and excerpt text, with JSON-escaped angle brackets. See [stable instructions and per-turn materials](context-and-governance.md#stable-instructions-and-per-turn-materials) for framing and scanning scope.
+
+**Known gap.** Antigravity's permission continuation reuses the same ACP session. `runAntigravitySession` builds that new prompt from the permission outcome and the original `userTask`, so the prompt carries no second copy of the quote block. [Antigravity ACP executor](#antigravity-acp-executor)
 
 ## 4. Threads, Turns, Steer, and Activity Events
 
@@ -323,6 +333,7 @@ The release suite keeps a few observable contracts. Select additional checks onl
 | Change intent | Required dependencies to inspect | Change-driven verification |
 | --- | --- | --- |
 | New Native method / request identity | Owner, index routing, compatibility, background retry classification, quota, Content consumer | Send a valid request through the changed dispatch path and a mismatched identity; inspect the actual consumer result. |
+| Chat quote fields or framing | Content snapshot and capability gate, `handleRequest`, `handleCodexSteer`, and `runCodexSession` | [antigravityRuntime](../../test/antigravityRuntime.test.js) checks capability advertisement, invalid lists, operation refusals, and literal role-marker escaping in the first prompt sent to fake ACP. |
 | CLI selection and Codex home | index environment initialization, pre-request refresh, runtime identity, runner home, skill switches | Start the installed Native with the affected environment and confirm the selected CLI/home without reading unrelated credentials. |
 | Stream-event or result shape | Producer, envelope, background journal, Content reducer/timeline | Use the retained framing contract for byte transport; trace changed event fields through the journal and visible result separately. |
 | Process cancellation / lack of progress | Runtime controller, runner fail, timing, stop barrier, page cancellation, state projection | Cancel an isolated active operation and verify its own process stops before permitting a rerun or collecting changes. |

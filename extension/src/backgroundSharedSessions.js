@@ -1,9 +1,10 @@
 (function (root, factory) {
-  const api = factory(typeof module === 'object' && module.exports
-    ? require('./shared/sharedSessionTransfer') : root.CodexOverleafSharedSessionTransfer);
+  const api = typeof module === 'object' && module.exports
+    ? factory(require('./shared/sharedSessionTransfer'), require('./shared/chatQuotes'))
+    : factory(root.CodexOverleafSharedSessionTransfer, root.CodexOverleafChatQuotes);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.CodexOverleafSharedSessionsBackground = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer, ChatQuotes) {
   'use strict';
   const MESSAGE = 'codex-overleaf/shared-sessions-v1';
   const LOCK_PORT = 'codex-overleaf/shared-session-lock-v1';
@@ -99,6 +100,18 @@
       && (record.runs || []).some(run => run.id === marker.runId && !run.forkSnapshot
         && run.runProjectId === record.projectId) ? marker : null;
   }
+  function mergeChatQuotes(base, current, incoming) {
+    const proposed = ChatQuotes.normalizeList(incoming);
+    const baseIds = new Set(ChatQuotes.normalizeList(base).map(quote => quote.id));
+    const proposedIds = new Set(proposed.map(quote => quote.id));
+    // A draft clear removes the quotes the tab saw. Keep additions from peers.
+    const retained = ChatQuotes.normalizeList(current).filter(quote => !baseIds.has(quote.id) || proposedIds.has(quote.id));
+    const retainedIds = new Set(retained.map(quote => quote.id));
+    const added = proposed.filter(quote => !baseIds.has(quote.id) && !retainedIds.has(quote.id));
+    const result = ChatQuotes.validateList([...retained, ...added]);
+    if (!result.ok) throw conflict();
+    return result.quotes;
+  }
   function mergeSession(base, current, incoming) {
     const currentConsumption = draftConsumption(current), incomingConsumption = draftConsumption(incoming);
     const consumed = marker => marker && marker.task === base.task && !equal(marker, base.draftConsumption);
@@ -118,7 +131,9 @@
     if (task === '' && (incomingConsumption || currentConsumption))
       result.draftConsumption = clone(consumed(incomingConsumption)
         ? incomingConsumption : currentConsumption || incomingConsumption);
-    const derived = new Set(['title', 'titleSource', 'task', 'safeTaskSummary', 'draftConsumption', 'sharedRevision']);
+    const chatQuotes = mergeChatQuotes(base.chatQuotes, current.chatQuotes, incoming.chatQuotes);
+    if (chatQuotes.length) result.chatQuotes = chatQuotes;
+    const derived = new Set(['title', 'titleSource', 'task', 'safeTaskSummary', 'draftConsumption', 'chatQuotes', 'sharedRevision']);
     for (const key of new Set([...Object.keys(base), ...Object.keys(current), ...Object.keys(incoming)])) {
       if (derived.has(key)) continue;
       const value = mergeValue(base[key], current[key], incoming[key], key);

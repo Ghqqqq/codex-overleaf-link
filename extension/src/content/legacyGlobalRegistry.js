@@ -20,6 +20,8 @@
     'AuditRecords',
     'SelectionContext',
     'SelectionContextView',
+    'ChatQuotes',
+    'ChatQuoteView',
     'WritebackIntent',
     'DirectoryCleanupProof',
     'ChangeHistoryModel',

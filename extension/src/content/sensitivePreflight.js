@@ -17,7 +17,7 @@
   }) {
     async function runSensitivePreflight(options) {
       options = options || {};
-      const { task, project, rules, useExistingMirror = false, guidance = false } = options;
+      const { task, chatQuotes, project, rules, useExistingMirror = false, guidance = false } = options;
       const normalizedRules = normalizeGovernanceRules(rules);
       if (normalizedRules.sensitiveCheckEnabled === false) {
         return { blocked: false, findings: [] };
@@ -28,6 +28,7 @@
       let findings = SensitiveScan?.scanSensitiveInputs
         ? SensitiveScan.scanSensitiveInputs({
           task,
+          chatQuotes,
           files: guidance ? [] : (project?.files || []).filter(isTextSnapshotFile)
         })
         : [];
@@ -137,7 +138,7 @@
           finding?.path || '',
           finding?.preview || ''
         ].join('\u0000');
-        if (seen.has(key)) {
+        if (seen.has(key) && finding?.source !== 'quote') {
           continue;
         }
         seen.add(key);

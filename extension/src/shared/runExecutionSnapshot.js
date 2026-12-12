@@ -44,10 +44,11 @@
     const captured = {};
     let inferred = false;
     for (const field of Codec.TUPLE_FIELDS) {
-      if (Codec.hasOwn(raw, field)) captured[field] = Codec.cloneValue(raw[field]);
-      // Old queued tasks never opted into a later selection or style profile.
-      // These references cannot be inferred from the current composer.
-      else if (field === 'writingStyle' || field === 'selectionContext') captured[field] = null;
+      if (Codec.hasOwn(raw, field)) {
+        captured[field] = field === 'chatQuotes' ? raw[field] : Codec.cloneValue(raw[field]);
+      }
+      // Old queued tasks never opted into later selections, quotes, or styles.
+      else if (field === 'writingStyle' || field === 'selectionContext' || field === 'chatQuotes') captured[field] = null;
       else {
         captured[field] = Codec.cloneValue(fallback[field]);
         inferred = true;
@@ -123,6 +124,7 @@
       requireReviewing: snapshot.requireReviewing,
       focusFiles: [...snapshot.focusFiles],
       selectionContext: snapshot.selectionContext ? { ...snapshot.selectionContext } : null,
+      chatQuotes: snapshot.chatQuotes,
       writingStyle: snapshot.writingStyle ? { ...snapshot.writingStyle } : null
     };
   }
@@ -162,7 +164,8 @@
       speedTier: snapshot.speedTier,
       mode: snapshot.mode,
       focusFiles: [...snapshot.focusFiles],
-      selectionContext: snapshot.selectionContext ? { ...snapshot.selectionContext } : null
+      selectionContext: snapshot.selectionContext ? { ...snapshot.selectionContext } : null,
+      chatQuotes: snapshot.chatQuotes
     };
   }
 

@@ -320,7 +320,7 @@ Phase deadlines are declared centrally in `PHASE_TIMEOUTS`; individual network/p
 
 Signatures establish signer identity, hashes establish the integrity of corresponding bytes, and archive validation establishes the checked structural constraints. They do not prove the archive's logic is defect-free.
 The current signed manifest anchors SHA-256 for the entire bundle. A tar header checksum is archive-format validation and must not be described as independent signature authentication of each file.
-Default archive limits are 32 MiB compressed, 96 MiB decompressed, 16 MiB per file, and 600 entries. Symbolic links and other unsupported types are rejected.
+Default archive limits are 32 MiB compressed, 96 MiB decompressed, 16 MiB per file, and `DEFAULT_LIMITS.maxFiles` (1000 entries; Natives up to v2.7.6 use 600). Symbolic links and other unsupported types are rejected.
 
 `requestRelease()` in [releaseTransport.js](../../native-host/src/releaseTransport.js) enforces a shared deadline, per-request/no-data deadlines, and bounded retries for network reads.
 The default maximum is 3 attempts, with a configurable cap of 5. Statuses 408, 429, 500, 502, 503, and 504 are retryable; 404, certificate failures, size-limit violations, and explicit cancellation stop retries.
@@ -381,6 +381,14 @@ For a target manifest with `bootstrapMigration`, `confirmThroughInstalledBootstr
 `--local-test-key` injects temporary trust material only into isolated processes, leaving the digests of the target Native package and original release manifest/signature/bundle unchanged. It verifies the update flow, not the correctness of the official release key or public assets.
 “Coverage of the oldest supported version” requires an additional explicit base ref and evidence; the default rehearsal from the previous stable cannot establish that conclusion automatically.
 
+### Coordinated Update Bundle File Budget
+
+**Current behavior.** The already-installed Native runs [extractVerifiedUpdateBundle](../../native-host/src/updateArchive.js) while staging and applying the next coordinated update. Its `DEFAULT_LIMITS.maxFiles` caps the combined archive; a larger bundle fails with `update_archive_file_count_limit` before the target Native can run. Natives up to v2.7.6 enforce 600 entries; later Natives enforce 1000.
+
+[createCoordinatedUpdateBundle](../../scripts/build-release.mjs) packages the Managed extension runtime and the Native file manifest. [buildRuntimeFileManifest](../../native-host/src/runtimeInstaller.js) copies `extension/src/shared` into the Native runtime too. Each new shared runtime file therefore costs two entries, and each new extension-only content file costs one. The published v2.7.6 bundle contains 598 entries. Including [chatQuotes.js](../../extension/src/shared/chatQuotes.js) brings the v2.7.7 bundle to 600, so `ChatQuoteView` shares [selectionContextView.js](../../extension/src/content/selectionContextView.js).
+
+**Target contract.** A release must fit the limit of the oldest Native that can update to it. v2.7.7 raises the limit to 1000 while its own bundle still fits the 600 entries enforced by v2.7.6, so later releases may grow beyond 600 only once installations no longer update directly from v2.7.6 or earlier. When a later release exceeds that limit, the supported Managed update path must account for installations still on the older extractor. Verify that path with the previous-release update hop.
+
 ## 11. Related Changes and Verification Entry Points
 
 The release matrix retains [managedLifecycle.test.js](../../test/platform/managedLifecycle.test.js) and [nativeShutdown.test.js](../../test/platform/nativeShutdown.test.js). The lifecycle cases check: registration-write failure leaves the old pair runnable; a same-version failed reinstall preserves old Native bytes; a signed update activates matching versions and the installed Native confirms health; and a failed restoration remains retryable until a runnable source pair is restored; and a corrupted manifest signature or modified archive is rejected before staging can replace that pair. The shutdown case checks a real owned helper stops before Native Host exit while an acknowledged unrelated cancellation leaves it running.
@@ -408,7 +416,7 @@ npm run verify:update-boundary
 npm run verify:release-artifacts -- --require-signature
 ```
 
-The artifact command requires existing signed artifacts. `npm run build:release` generates content and release directories and already verifies the npm package before packing. An additional npm dry-run is unnecessary. `npm run verify:update-hop` accesses actual old assets and operates an isolated temporary installation. When the target manifest includes `bootstrapMigration`, it calls `confirmThroughInstalledBootstrap()` to run the installed Bootstrap with substituted Chrome APIs as described in Section 10. Without that descriptor, it sends `update.confirm` directly to Native and verifies that Bootstrap bytes remain unchanged; the current `2.7.6` builder produces this non-migration path.
+The artifact command requires existing signed artifacts. `npm run build:release` generates content and release directories and already verifies the npm package before packing. An additional npm dry-run is unnecessary. `npm run verify:update-hop` accesses actual old assets and operates an isolated temporary installation. When the target manifest includes `bootstrapMigration`, it calls `confirmThroughInstalledBootstrap()` to run the installed Bootstrap with substituted Chrome APIs as described in Section 10. Without that descriptor, it sends `update.confirm` directly to Native and verifies that Bootstrap bytes remain unchanged; the current `2.7.7` builder produces this non-migration path.
 
 For pushes to `main` or `codex/**` work branches and for pull requests, the Ubuntu core job builds candidate artifacts and runs one update-hop with a local signing key. These checks do not publish. During tag CI, that rehearsal is skipped and stable publication verifies the final production-signed update instead. Local release preflight is orchestrated by the release skill rather than a repository script: it runs the metadata/update-boundary checks, the core suite, this host's platform cases, and the build and artifact verification; stable releases then run `npm run verify:update-hop:local` against those artifacts with a local signing key, without rebuilding. CI executes the platform cases on each supported host, without repeating the platform-independent core suite there.
 

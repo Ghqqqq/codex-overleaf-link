@@ -11,7 +11,7 @@
     const previous = options.getState(), scope = options.getScope();
     const input = sessions.length ? { ...previous, sessions } : {
       ...previous, session: null, sessions: [], runs: [], activeSessionId: '',
-      task: '', focusFiles: [], selectionContext: null, composerAttachments: []
+      task: '', focusFiles: [], selectionContext: null, chatQuotes: [], composerAttachments: []
     };
     const next = options.normalize(input, { restoreRunningRuns: false });
     const unchangedSnapshot = JSON.stringify(next);
@@ -42,7 +42,7 @@
     let saving = 0, version = 0, pending = false, timer = null, refreshing = false, stopped = false;
     let retryCount = 0;
     const signature = state => JSON.stringify([state.activeSessionId,
-      (state.sessions || []).map(session => [session.id, session.updatedAt, session.task])]);
+      (state.sessions || []).map(session => [session.id, session.updatedAt, session.task, session.chatQuotes ?? []])]);
     function schedule(delay = 250) {
       if (stopped || timer || !pending) return;
       timer = setTimeout(() => { timer = null; void refresh(); }, delay);
@@ -55,7 +55,7 @@
       const local = getState();
       // A locally edited draft or a not-yet-persisted edit takes priority over
       // passive history refresh. Callers may distinguish imported shared drafts.
-      if ((options.hasLocalDraft ? options.hasLocalDraft(local) : Boolean(local.task))
+      if ((options.hasLocalDraft ? options.hasLocalDraft(local) : Boolean(local.task || local.chatQuotes?.length))
         || (local.sessions || []).some(session => StorageDb.hasUnpersistedSharedSession(session))) {
         schedule(1500); return;
       }

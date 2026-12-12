@@ -32,6 +32,7 @@
       getCurrentRunView,
       getSettingsPanelInstance,
       prepareRetryReplacement,
+      ChatQuotes,
       StorageDb
     } = deps;
 
@@ -199,7 +200,7 @@
     // normalization can reconstruct old summary runs and the Native thread.
     const clearedState = normalizePanelState({
       ...getState(), session: null, sessions: [], runs: [], activeSessionId: '',
-      task: '', focusFiles: [], selectionContext: null, composerAttachments: []
+      task: '', focusFiles: [], selectionContext: null, chatQuotes: [], composerAttachments: []
     });
     const freshSession = clearedState.sessions[0];
     // The shared store rejects createdAt <= its clear marker. A new session
@@ -264,11 +265,13 @@
       showPluginToast(tx('Nothing to refill: the original task text is unavailable.', '无法回填：原任务文本不可用。'));
       return;
     }
-    if (input.value.trim() && input.value.trim() !== task.trim()) {
+    const draftQuotes = getState().chatQuotes;
+    const differentQuotes = run && draftQuotes?.length && !ChatQuotes.sameList(draftQuotes, run.executionSnapshot?.chatQuotes);
+    if ((input.value.trim() && input.value.trim() !== task.trim()) || differentQuotes) {
       showPluginToast(tx('Kept your draft. Clear the composer, then try again to refill this task.', '已保留你的草稿。清空输入框后再试一次，即可回填这条任务。'));
       return;
     }
-    prepareRetryReplacement?.(run || null, task);
+    if (prepareRetryReplacement?.(run || null, task) === false) return;
     input.value = task;
     getState().task = task;
     autosizeTaskTextarea();

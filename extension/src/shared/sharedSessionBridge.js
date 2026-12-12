@@ -1,7 +1,7 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sharedSessionTransfer'));
-  else root.CodexOverleafModuleRegistry.define('SharedSessionBridge', ['SharedSessionTransfer'], factory);
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sharedSessionTransfer'), require('./chatQuotes'));
+  else root.CodexOverleafModuleRegistry.define('SharedSessionBridge', ['SharedSessionTransfer', 'ChatQuotes'], factory);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer, ChatQuotes) {
   'use strict';
   const MESSAGE = 'codex-overleaf/shared-sessions-v1';
   const LOCK_PORT = 'codex-overleaf/shared-session-lock-v1';
@@ -184,7 +184,8 @@
     }
     function hasLocalChanges(session) {
       const base = baselines.get(cacheKey(capture(), session.id));
-      return Boolean(base && (session.updatedAt !== base.updatedAt || session.task !== base.task));
+      return Boolean(base && (session.updatedAt !== base.updatedAt || session.task !== base.task
+        || JSON.stringify(ChatQuotes.normalizeList(session.chatQuotes)) !== JSON.stringify(ChatQuotes.normalizeList(base.chatQuotes))));
     }
     function wasStored(id) { return baselines.has(cacheKey(capture(), id)); }
     function acknowledgeReviewBaseline(base, record, receipt, runIds) {
@@ -245,8 +246,16 @@
         if (latest.projectId !== value.projectId || latest.accountScopeId !== value.accountScopeId)
           throw failure('shared_store_scope_mismatch', 'The session does not belong to the captured account and project.');
         const proposed = new Map((record.runs || []).map(run => [run.id, run]));
-        const identity = run => JSON.stringify(['id', 'runProjectId', 'runAccountScopeId', 'startedAt', 'nativeEventSeq',
-          'codexThreadId', 'codexTurnId', 'executionSnapshot', 'forkSnapshot'].map(key => run[key] ?? null));
+        const identity = run => {
+          const snapshot = run.executionSnapshot;
+          const { chatQuotes, ...metadata } = snapshot ?? {};
+          return JSON.stringify([
+            ...['id', 'runProjectId', 'runAccountScopeId', 'startedAt', 'nativeEventSeq',
+              'codexThreadId', 'codexTurnId', 'forkSnapshot'].map(key => run[key] ?? null),
+            snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? metadata : snapshot ?? null,
+            ChatQuotes.normalizeList(Object.hasOwn(run, 'chatQuotes') ? run.chatQuotes : chatQuotes)
+          ]);
+        };
         for (const id of ids) {
           const current = latest.runs?.find(run => run.id === id), incoming = proposed.get(id);
           if (!current || !incoming || incoming.runProjectId !== value.projectId

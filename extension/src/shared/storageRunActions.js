@@ -1,10 +1,10 @@
 (function initStorageRunActions(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./selectionContext'), require('./writebackIntent'), require('./writingStyle'), require('./directoryCleanupProof'), require('./undoOperations'));
+    module.exports = factory(require('./selectionContext'), require('./chatQuotes'), require('./writebackIntent'), require('./writingStyle'), require('./directoryCleanupProof'), require('./undoOperations'));
   } else {
-    root.CodexOverleafModuleRegistry.define('StorageRunActions', ['SelectionContext', 'WritebackIntent', 'WritingStyle', 'DirectoryCleanupProof', 'UndoOperations'], factory);
+    root.CodexOverleafModuleRegistry.define('StorageRunActions', ['SelectionContext', 'ChatQuotes', 'WritebackIntent', 'WritingStyle', 'DirectoryCleanupProof', 'UndoOperations'], factory);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : window, function storageRunActionsFactory(SelectionContext, WritebackIntent, WritingStyle, DirectoryCleanupProof, UndoOperations) {
+})(typeof globalThis !== 'undefined' ? globalThis : window, function storageRunActionsFactory(SelectionContext, ChatQuotes, WritebackIntent, WritingStyle, DirectoryCleanupProof, UndoOperations) {
   'use strict';
 
   // Share a bounded budget across the retained history, rather than expiring
@@ -275,7 +275,8 @@
     }
     compact.selectionContext = SelectionContext.normalize(snapshot.selectionContext);
     compact.writingStyle = WritingStyle.normalizeSnapshot(snapshot.writingStyle);
-    return { executionSnapshot: compact };
+    var chatQuotes = ChatQuotes.normalizeList(Object.hasOwn(run, 'chatQuotes') ? run.chatQuotes : snapshot.chatQuotes);
+    return chatQuotes.length ? { executionSnapshot: compact, chatQuotes } : { executionSnapshot: compact };
   }
 
   function compactProviderSnapshot(value) {

@@ -7,6 +7,7 @@ const { version: PACKAGE_VERSION } = require('../../package.json');
 const { SUBAGENT_QUEUE_DIR, collectMirrorChangesDetailed, getProjectMirror, markMirrorDirty, syncOverleafToMirror } = require('./mirrorWorkspace');
 const { computeLineDiff } = require('./diffEngine');
 const { prepareSelectionScope, filterSelectionChanges } = require('./selectionScope');
+const ChatQuotes = require('../../extension/src/shared/chatQuotes');
 const { normalizeSafeProjectPath } = require('../../extension/src/shared/projectFiles');
 const WritingStyleRuntime = require('./writingStyleRuntime');
 const { createRecoveringStyleRunner } = require('./codexModelRecovery');
@@ -259,7 +260,8 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
           + JSON.stringify(selectionScope.selection)
           + (selectionScope.selection.mode === 'edit'
             ? '\nEdit only this selected span. Surrounding text and all other project files must remain unchanged. The writeback layer enforces this boundary.'
-            : '\nUse this snapshot as reference for the user request; it does not limit the edit scope.') : '');
+            : '\nUse this snapshot as reference for the user request; it does not limit the edit scope.') : '')
+        + ChatQuotes.formatPromptBlock(params.chatQuotes);
     if (!validatePromptSize(task, '\n\n', developerInstructions).ok) {
       throw new Error('Codex prompt exceeds the native messaging character limit.');
     }

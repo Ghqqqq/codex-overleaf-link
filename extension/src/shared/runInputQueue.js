@@ -83,7 +83,7 @@
       payload: buildPayload(executionSnapshot, input.payload?.submissionContext)
     };
     const next = [...queue, item];
-    if (estimateLegacyBytes(next) > MAX_QUEUE_BYTES || estimateBytes(next) > MAX_PERSISTED_QUEUE_BYTES) {
+    if (exceedsBudget(next)) {
       return failure(queue, 'queue_too_large');
     }
     return { ok: true, queue: next, item };
@@ -246,13 +246,15 @@
 
   function trimToBudget(items) {
     const queue = items.slice(-MAX_ITEMS);
-    while (queue.length && (
-      estimateLegacyBytes(queue) > MAX_QUEUE_BYTES
-      || estimateBytes(queue) > MAX_PERSISTED_QUEUE_BYTES
-    )) {
+    while (queue.length && exceedsBudget(queue)) {
       queue.shift();
     }
     return queue;
+  }
+
+  function exceedsBudget(items) {
+    return estimateLegacyBytes(items) > MAX_QUEUE_BYTES
+      || estimateBytes(items.map(toPersistedItem)) > MAX_PERSISTED_QUEUE_BYTES;
   }
 
   function estimateBytes(value) {
@@ -286,6 +288,17 @@
     }));
   }
 
+  function toPersistedItem(item) {
+    const executionSnapshot = { ...item.executionSnapshot };
+    const payload = { ...item.payload, executionSnapshot: { ...item.payload.executionSnapshot } };
+    // The durable item snapshot owns the quotes. The payload keeps its legacy
+    // configuration fields, and hydration reconstructs the in-memory copies.
+    if (!executionSnapshot.chatQuotes.length) delete executionSnapshot.chatQuotes;
+    delete payload.chatQuotes;
+    delete payload.executionSnapshot.chatQuotes;
+    return { ...item, executionSnapshot, payload };
+  }
+
   function compactForStorage(items, helpers = {}) {
     const normalizeField = helpers.normalizeField || (value => String(value || ''));
     const normalizeDisplay = helpers.normalizeDisplay || normalizeField;
@@ -299,7 +312,7 @@
           ...snapshot,
           focusFiles: normalizePaths(snapshot.focusFiles)
         });
-        return {
+        return toPersistedItem({
           id: normalizeField(item?.id, 160),
           clientUserMessageId: normalizeField(item?.clientUserMessageId, 160),
           text: normalizeDisplay(item?.text, MAX_TEXT_CHARS),
@@ -312,7 +325,7 @@
           pauseReason: normalizeField(item?.pauseReason, 160),
           executionSnapshot: compactSnapshot,
           payload: buildPayload(compactSnapshot, payload.submissionContext, { normalizeDisplay })
-        };
+        });
       })
       .filter(item => item.id && item.text);
   }
