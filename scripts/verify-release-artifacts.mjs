@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { verifyPackagePaths } from './verify-npm-package.mjs';
+import { assertUpdateBundleBudget } from './build-release.mjs';
+import { managedRuntimeAssets } from './update-hop-manifest.mjs';
 
 const require = createRequire(import.meta.url);
 const { verifySignedReleaseManifest } = require('../native-host/src/updateTrust.js');
@@ -121,6 +123,8 @@ function getExpectedReleaseAssets({ version, packageName, includeSignature = fal
 
 function verifyExtensionZip(filePath, errors) {
   const entries = listZipEntries(filePath);
+  verifyManagedRuntime(entries, 'runtime/', 'extension zip', errors,
+    () => readZipEntry(filePath, 'runtime/runtime-manifest.json'));
   requireEntries(entries, [
     'manifest.json',
     'bootstrap/background.js',
@@ -216,6 +220,7 @@ export function verifyBootstrapMigrationArtifacts({ releaseDir, version, extensi
 }
 
 function verifyUpdateBundle(filePath, errors) {
+  assertUpdateBundleBudget(filePath);
   const entries = listTarEntries(filePath);
   requireEntries(entries, [
     'extension-runtime/runtime-manifest.json',
@@ -228,25 +233,23 @@ function verifyUpdateBundle(filePath, errors) {
   assertNoForbiddenEntries(entries, 'coordinated update bundle', errors);
   const invalid = entries.filter(entry => !isAllowedUpdatePath(entry));
   if (invalid.length) errors.push(`Coordinated update bundle contains invalid entries:\n${invalid.map(entry => `  - ${entry}`).join('\n')}`);
-  try {
-    const runtimeManifest = JSON.parse(readTarEntry(filePath, 'extension-runtime/runtime-manifest.json'));
-    const runtimeFiles = [
-      ...(Array.isArray(runtimeManifest.js) ? runtimeManifest.js : []),
-      ...(Array.isArray(runtimeManifest.css) ? runtimeManifest.css : [])
-    ];
-    const declaredEntries = runtimeFiles.map(relativePath => (
-      `extension-runtime/${String(relativePath || '').replace(/\\/g, '/')}`
-    ));
-    requireEntries(entries, declaredEntries, 'coordinated update runtime manifest', errors);
-  } catch (error) {
-    errors.push(`Coordinated update runtime manifest is invalid: ${error.message}`);
-  }
+  verifyManagedRuntime(entries, 'extension-runtime/', 'coordinated update bundle', errors,
+    () => readTarEntry(filePath, 'extension-runtime/runtime-manifest.json'));
   verifyKatexFontUrls(
     readTarEntry(filePath, 'extension-runtime/vendor/katex/katex.min.css'),
     'coordinated update bundle',
     'chrome-extension://__MSG_@@extension_id__/runtime/vendor/katex/fonts/',
     errors
   );
+}
+
+function verifyManagedRuntime(entries, prefix, label, errors, readManifest) {
+  try {
+    const assets = managedRuntimeAssets(JSON.parse(readManifest()));
+    requireEntries(entries, assets.map(asset => prefix + asset), `${label} runtime`, errors);
+  } catch (error) {
+    errors.push(`${label} runtime manifest is invalid: ${error.message}`);
+  }
 }
 
 function verifyKatexFontUrls(css, label, expectedPrefix, errors) {
@@ -297,6 +300,8 @@ function escapeRegExp(value) {
 
 function verifyNpmTarball(filePath, errors) {
   const entries = listTarEntries(filePath);
+  verifyManagedRuntime(entries, 'extension/', 'npm tarball', errors,
+    () => readTarEntry(filePath, 'package/extension/runtime-manifest.json'));
   const verification = verifyPackagePaths(entries);
   if (!verification.ok) {
     errors.push(`npm tarball verification failed:\n${verification.errors.join('\n')}`);
