@@ -553,6 +553,11 @@
       fallbackUserMessage: 'Antigravity reached a request rate or quota limit.',
       fallbackNextAction: 'Wait briefly before retrying, or switch to another model or provider.'
     },
+    antigravity_prompt_too_large: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'This message is too large for Antigravity.',
+      fallbackNextAction: 'Reduce the size or number of images and send the message again.'
+    },
     antigravity_runtime_error: {
       stage: 'codex', severity: 'error', defaultRetryable: true,
       fallbackUserMessage: 'Antigravity could not complete this request.',
