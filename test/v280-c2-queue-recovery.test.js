@@ -65,7 +65,7 @@ async function openTab(network, tabId) {
       normalizeCustomInstructionsByProject: value => value || {}
     }), { rebase: true, ...options });
     if (!result.ok) throw Object.assign(new Error(result.reason), { code: result.reason });
-    return true;
+    if (options.requireDurable) return true;
   }
   return { scope, bridge, db, session, save };
 }
@@ -140,6 +140,7 @@ for (const [status, continueQueue, delivered, expected] of [
     const dispatched = deferred(), receipt = deferred(), starts = [];
     const coordinator = Scheduler.createCoordinator({ getSession: () => session, getActiveSession: () => session,
       getCurrentRun: () => run, setQueue: (_id, items) => { session.pendingInputs = Queue.normalizeQueue(items); },
+      save: async ({ requireDurable }) => requireDurable,
       sendSteer: () => { dispatched.resolve(); return receipt.promise; }, run: item => starts.push(item.id) });
     const pending = coordinator.guide('guide');
     await dispatched.promise;
@@ -165,8 +166,8 @@ test('a conflicting Resume restores only unchanged paused rows and the next clic
   const scheduler = Scheduler.create({ getQueue: () => session.pendingInputs,
     setQueue: (_id, items) => { session.pendingInputs = Queue.normalizeQueue(items); },
     onChange: () => renders.push(session.pendingInputs[0].status), start: item => starts.push(item.id),
-    persist: async ({ queueMutation }) => {
-      if (queueMutation.type !== 'transition' || ++transitions !== 1) return;
+    persist: async ({ queueMutation, requireDurable }) => {
+      if (queueMutation.type !== 'transition' || ++transitions !== 1) return requireDurable;
       session.pendingInputs = Queue.remove(session.pendingInputs, 'removed');
       session.pendingInputs[1].text = 'Newer text';
       session.pendingInputs = Queue.enqueue(session.pendingInputs, { id: 'added', text: 'Added' }).queue;
@@ -257,10 +258,59 @@ test('a claim replaced between owner inventory and recovery is not released usin
 
 async function saveClaim(tab, rest = []) {
   const { session } = tab;
-  const { item, queue } = Queue.claimNext(Queue.enqueue([], { id: 'claim', text: 'Keep me' }).queue);
-  session.pendingInputs = [...queue, ...rest];
-  await tab.save({ queueMutation: { type: 'claim', sessionId: session.id, itemId: item.id, claimToken: item.claimToken } });
+  const queued = Queue.enqueue([], { id: 'claim', text: 'Keep me' });
+  session.pendingInputs = [...queued.queue, ...rest];
+  await tab.save({ requireDurable: true, queueMutation: { type: 'enqueue', sessionId: session.id, itemId: queued.item.id } });
+  const { item, queue } = Queue.claimNext(session.pendingInputs);
+  session.pendingInputs = queue;
+  await tab.save({ requireDurable: true,
+    queueMutation: { type: 'claim', sessionId: session.id, itemId: item.id, claimToken: item.claimToken } });
 }
+
+test('a peer that starts and tombstones a recovered input prevents a second start on stale Resume', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  context.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const reader = await openTab(network, 1);
+  await saveClaim(reader);
+  context.mock.timers.tick(61000);
+  const starts = [];
+  async function resume(tab) {
+    const { session } = tab;
+    const finished = deferred();
+    const scheduler = Scheduler.create({ getQueue: () => session.pendingInputs,
+      setQueue: (_id, items) => { session.pendingInputs = items; },
+      async persist(options) {
+        const receipt = await tab.save(options);
+        if (options.queueMutation.type === 'release') finished.resolve();
+        return receipt;
+      },
+      start(item) {
+        starts.push(item.id);
+        finished.resolve(scheduler.markExecuting(session.id, item.id));
+      } });
+    await scheduler.resume(session.id);
+    await finished.promise;
+  }
+  await recover(reader, { persist: async options => {
+    const receipt = await reader.save(options);
+    const peer = await openTab(network, 2);
+    await resume(peer);
+    return receipt;
+  } });
+  assert.deepEqual(starts, ['claim']);
+  assert.equal(reader.session.pendingInputs[0].status, 'paused');
+  await reader.save();
+  network.messages.length = 0;
+  await resume(reader);
+  assert.equal(reader.session.pendingInputs[0].pauseReason, 'queue_claim_conflict');
+  assert.deepEqual(starts, ['claim']);
+  assert.equal(network.messages.some(({ message }) => message.meta?.queueClaims?.claim), false);
+  const meta = await reader.bridge.readMeta(reader.scope);
+  assert.ok(meta.queueTombstones.claim);
+  assert.deepEqual(meta.queueClaims, {});
+  assert.deepEqual((await reader.db.getRecord('sessions', reader.session.id)).pendingInputs, []);
+});
 
 test('a peer draft edit during claim grace survives the stale reader’s durable recovery', async context => {
   const network = createNetwork();
@@ -515,7 +565,10 @@ test('a post-claim render error clears the startup owner before the item can sta
     getContainer: () => ({}), createView: () => ({ render() {
       if (!rendered) { rendered = true; throw new Error('render failed'); }
     } }),
-    save: async ({ queueMutation }) => { if (queueMutation.type === 'release') released.resolve(); }
+    save: async ({ queueMutation, requireDurable }) => {
+      if (queueMutation.type === 'release') released.resolve();
+      return requireDurable;
+    }
   });
   assert.equal(coordinator.scheduler.scheduleOne(session.id), true);
   await released.promise;
