@@ -1324,13 +1324,18 @@ function runExternalAgent(agentSpec, params, emit = () => {}, options = {}) {
       if (!trackOutputBytes(chunk) || settled) {
         return;
       }
-      const parsed = parseAgentEventLines(`${stderrRemainder}${chunk}`);
-      stderrRemainder = parsed.remainder;
-      stderr += parsed.stderr;
-      for (const event of parsed.events) {
-        emitTaskEvent(emit, event.type || 'agent.progress', event.title || event.type || 'Agent progress', event.detail || {}, event.status || 'running');
-      }
+      handleEventLines(`${stderrRemainder}${chunk}`);
     });
+    function handleEventLines(text) {
+      try {
+        const parsed = parseAgentEventLines(text);
+        stderrRemainder = parsed.remainder;
+        stderr += parsed.stderr;
+        for (const event of parsed.events) {
+          emitTaskEvent(emit, event.type || 'agent.progress', event.title || event.type || 'Agent progress', event.detail || {}, event.status || 'running');
+        }
+      } catch (error) { fail(error); }
+    }
     child.stdin.on('error', fail);
     child.on('error', fail);
     child.on('close', code => {
@@ -1338,11 +1343,8 @@ function runExternalAgent(agentSpec, params, emit = () => {}, options = {}) {
         return;
       }
       if (stderrRemainder) {
-        const parsed = parseAgentEventLines(`${stderrRemainder}\n`);
-        stderr += parsed.stderr;
-        for (const event of parsed.events) {
-          emitTaskEvent(emit, event.type || 'agent.progress', event.title || event.type || 'Agent progress', event.detail || {}, event.status || 'running');
-        }
+        handleEventLines(`${stderrRemainder}\n`);
+        if (settled) return;
       }
 
       if (code !== 0) {
@@ -1384,7 +1386,9 @@ function parseAgentEventLines(text) {
     }
 
     try {
-      events.push(JSON.parse(line.slice('CODEX_OVERLEAF_EVENT '.length)));
+      const event = JSON.parse(line.slice('CODEX_OVERLEAF_EVENT '.length));
+      if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error('Expected an event object');
+      events.push(event);
     } catch (error) {
       stderrLines.push(`Invalid agent event: ${error.message}`);
     }

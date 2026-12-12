@@ -5,7 +5,7 @@ const { stopCodexAppServer, throwIfAborted } = require('./codexSessionTiming');
 const { spawn } = require('node:child_process');
 const { version: PACKAGE_VERSION } = require('../../package.json');
 const { buildCodexHomeEnv } = require('./codexHome');
-const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexCommand');
+const { buildCodexInvocation, resolveCodexCommand } = require('./codexCommand');
 const { buildCodexAppServerArgs } = require('./codexSessionRunner');
 
 function forkCodexThread(params = {}, env = process.env) {
@@ -27,12 +27,12 @@ function runForkProcess(params, env, signal) {
   if (!command) return Promise.reject(codedError('codex_not_found', 'Codex CLI was not found.'));
 
   return new Promise((resolve, reject) => {
-    const child = spawn(command, buildCodexAppServerArgs({
+    const invocation = buildCodexInvocation(command, buildCodexAppServerArgs({
       speedTier: params.speedTier || 'standard',
       loadCodexLocalSkills: params.loadCodexLocalSkills !== false
-    }), {
-      env: childEnv,
-      shell: shouldUseShellForCommand(command, childEnv),
+    }), childEnv);
+    const child = spawn(invocation.command, invocation.args, {
+      ...invocation.options,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe']
     });
@@ -51,7 +51,9 @@ function runForkProcess(params, env, signal) {
       buffer += chunk;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
-      for (const line of lines) if (line.trim()) handleMessage(line);
+      try {
+        for (const line of lines) if (!settled && line.trim()) handleMessage(line);
+      } catch (error) { finish(error); }
     });
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.stdin.on('error', finish);
@@ -86,6 +88,7 @@ function runForkProcess(params, env, signal) {
     function handleMessage(line) {
       let message;
       try { message = JSON.parse(line); } catch (_error) { return; }
+      if (!message || typeof message !== 'object' || Array.isArray(message)) return;
       if (Object.prototype.hasOwnProperty.call(message, 'id') && (message.result !== undefined || message.error)) {
         const waiter = pending.get(message.id);
         if (!waiter) return;

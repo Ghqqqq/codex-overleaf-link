@@ -6,7 +6,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { version: PACKAGE_VERSION } = require('../../package.json');
 const { getCodexOverleafSkillsRoot } = require('./localSkills');
-const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexCommand');
+const { buildCodexInvocation, resolveCodexCommand } = require('./codexCommand');
 const { runOwnedNativeHelper } = require('./nativeHelperLifecycle');
 const { stopCodexAppServer, throwIfAborted, getAbortReason } = require('./codexSessionTiming');
 
@@ -183,8 +183,9 @@ function runSkillsMetadataProcess(env, signal, timeoutMs) {
   if (!command) throw codedError('codex_not_found', 'Codex CLI was not found.');
   return new Promise((resolve, reject) => {
     throwIfAborted(signal);
-    const child = spawn(command, ['app-server', '--listen', 'stdio://'], {
-      cwd: env.CODEX_HOME, env, shell: shouldUseShellForCommand(command, env),
+    const invocation = buildCodexInvocation(command, ['app-server', '--listen', 'stdio://'], env);
+    const child = spawn(invocation.command, invocation.args, {
+      cwd: env.CODEX_HOME, ...invocation.options,
       detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe']
     });
     const pending = new Map();
@@ -200,9 +201,10 @@ function runSkillsMetadataProcess(env, signal, timeoutMs) {
       buffer += chunk;
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || '';
-      for (const line of lines) {
-        if (settled) break;
-        if (line.trim()) handleMessage(line);
+      try {
+        for (const line of lines) if (!settled && line.trim()) handleMessage(line);
+      } catch {
+        finish(codedError('codex_local_skills_failed', 'Local Codex skill discovery failed.'));
       }
     });
     // Stderr may contain user configuration paths or server diagnostics. Count
@@ -236,12 +238,13 @@ function runSkillsMetadataProcess(env, signal, timeoutMs) {
     function handleMessage(line) {
       let message;
       try { message = JSON.parse(line); } catch { return; }
-      const waiter = pending.get(message?.id);
+      if (!message || typeof message !== 'object' || Array.isArray(message)) return;
+      const waiter = pending.get(message.id);
       if (waiter && (Object.hasOwn(message, 'result') || message.error)) {
         pending.delete(message.id);
         if (message.error) waiter.reject(codedError('codex_local_skills_failed', 'Codex could not list local skills.'));
         else waiter.resolve(message.result);
-      } else if (message && Object.hasOwn(message, 'id') && message.method) {
+      } else if (Object.hasOwn(message, 'id') && message.method) {
         child.stdin.write(`${JSON.stringify({ id: message.id, error: { code: -32601, message: 'Unsupported during skill discovery' } })}\n`);
       }
     }

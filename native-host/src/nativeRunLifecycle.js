@@ -19,11 +19,15 @@ function register({ controller, projectKey, rootDir }) {
       if (closingError) quarantine(entry, identity);
     },
     complete() {
-      active.delete(entry);
       try {
-        if (entry.processes.some(identity => identity.quarantined)) processStopBarrier.isBlocked(projectKey, rootDir);
+        if (entry.processes.some(identity => identity.quarantined)) {
+          processStopBarrier.isBlocked(projectKey, rootDir, { retryPending: true });
+        }
       } catch (error) { logDebug('native_transport.quarantine_cleanup_failed', { projectKey, message: error.message }); }
-      finally { resolveDone(); }
+      finally {
+        active.delete(entry);
+        resolveDone();
+      }
     }
   };
 }

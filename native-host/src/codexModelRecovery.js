@@ -36,7 +36,7 @@ function formatModelUpgradeError(error, env, options = {}) {
   const identity = getCodexRuntimeIdentityFromEnv(env);
   const selected = identity.selected || {};
   const version = selected.version || env.CODEX_OVERLEAF_CODEX_VERSION || 'unknown';
-  const pinned = identity.selectedBy === 'explicit-path' || identity.selectedBy === 'legacy-path';
+  const pinned = Boolean(identity.pinnedPath) || identity.selectedBy === 'explicit-path' || identity.selectedBy === 'legacy-path';
   const chinese = /^zh\b/i.test(String(options.locale || ''));
   const message = chinese
     ? '模型 ' + model + ' 要求更新的 Codex 运行时。本次使用 CLI ' + version + '。'

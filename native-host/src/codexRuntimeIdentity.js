@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { buildCodexInvocation, executableExtensions, isAbsoluteExecutablePath, isExecutableFile, resolveCodexPath } = require('./codexCommand');
 
 const RUNTIME_ENV_KEY = 'CODEX_OVERLEAF_CODEX_RUNTIME_JSON';
 const MAX_CODEX_CANDIDATES = 8;
@@ -13,8 +14,10 @@ function buildCodexRuntimeIdentity(options = {}) {
   const env = options.env || process.env;
   const platform = options.platform || process.platform;
   const delimiter = options.delimiter || (platform === 'win32' ? ';' : path.delimiter);
-  const selectedPath = String(options.selectedPath || '').trim();
-  const discovered = discoverCodexCandidates(options.pathValue || env.PATH || '', {
+  const requestedPath = String(options.selectedPath || '').trim();
+  const pathValue = options.pathValue ?? env.PATH ?? '';
+  const selectedPath = resolveCodexPath(requestedPath, env, platform, { pathValue, delimiter, fs });
+  const discovered = discoverCodexCandidates(pathValue, {
     delimiter,
     env,
     platform
@@ -41,6 +44,7 @@ function buildCodexRuntimeIdentity(options = {}) {
 
   return {
     schemaVersion: 1,
+    ...(options.selectionPolicy === 'explicit-path' && requestedPath ? { pinnedPath: requestedPath } : {}),
     selected,
     candidates,
     multipleInstallations: candidates.length > 1,
@@ -124,11 +128,11 @@ function discoverCodexCandidates(pathValue, options = {}) {
 
   for (const rawSegment of String(pathValue || '').split(delimiter)) {
     const segment = rawSegment.trim();
-    if (!segment) continue;
+    if (!isAbsoluteExecutablePath(segment, platform)) continue;
     for (const extension of extensions) {
       const candidate = path.join(segment, `codex${extension}`);
       const key = platform === 'win32' ? candidate.toLowerCase() : candidate;
-      if (seen.has(key) || !isExecutableFile(candidate, platform)) continue;
+      if (seen.has(key) || !isExecutableFile(candidate, platform, fs)) continue;
       seen.add(key);
       result.push(candidate);
       break;
@@ -137,33 +141,14 @@ function discoverCodexCandidates(pathValue, options = {}) {
   return result;
 }
 
-function executableExtensions(env, platform) {
-  if (platform !== 'win32') return [''];
-  const configured = String(env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
-    .split(';')
-    .map(value => value.trim().toLowerCase())
-    .filter(Boolean);
-  return ['', ...new Set(configured)];
-}
-
-function isExecutableFile(candidate, platform) {
-  try {
-    if (!fs.statSync(candidate).isFile()) return false;
-    fs.accessSync(candidate, platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function readCodexVersion(candidatePath, options = {}) {
   if (!candidatePath) return '';
   const platform = options.platform || process.platform;
-  const result = spawnSync(candidatePath, ['--version'], {
+  const invocation = buildCodexInvocation(candidatePath, ['--version'], options.env || process.env, platform);
+  const result = spawnSync(invocation.command, invocation.args, {
+    ...invocation.options,
     encoding: 'utf8',
-    env: options.env || process.env,
     maxBuffer: 64 * 1024,
-    shell: platform === 'win32' && /\.(?:cmd|bat)$/i.test(candidatePath),
     timeout: VERSION_TIMEOUT_MS,
     windowsHide: true
   });
@@ -206,23 +191,25 @@ function serializeCodexRuntimeIdentity(identity) {
   return JSON.stringify(identity || emptyIdentity());
 }
 
-function getCodexRuntimeIdentityFromEnv(env = process.env) {
+function getCodexRuntimeIdentityFromEnv(env = process.env, platform = env.CODEX_OVERLEAF_PLATFORM || process.platform) {
   try {
     const parsed = JSON.parse(String(env[RUNTIME_ENV_KEY] || ''));
     if (parsed && typeof parsed === 'object' && Array.isArray(parsed.candidates)) return parsed;
   } catch {
     // Fall through to the legacy single-path representation.
   }
-  const selectedPath = String(env.CODEX_OVERLEAF_CODEX_PATH || '').trim();
+  const pinnedPath = String(env.CODEX_OVERLEAF_CODEX_PATH || '').trim();
+  const selectedPath = isAbsoluteExecutablePath(pinnedPath, platform) ? pinnedPath : '';
   const selected = selectedPath ? {
     path: selectedPath,
-    displayPath: compactHomePath(selectedPath, env, env.CODEX_OVERLEAF_PLATFORM || process.platform),
+    displayPath: compactHomePath(selectedPath, env, platform),
     version: String(env.CODEX_OVERLEAF_CODEX_VERSION || ''),
-    source: String(env.CODEX_OVERLEAF_CODEX_SOURCE || classifyCodexSource(selectedPath)),
+    source: String(env.CODEX_OVERLEAF_CODEX_SOURCE || 'path'),
     selected: true
   } : null;
   return {
     schemaVersion: 1,
+    ...(pinnedPath ? { pinnedPath } : {}),
     selected,
     candidates: selected ? [selected] : [],
     multipleInstallations: false,
@@ -287,7 +274,10 @@ module.exports = {
   buildCodexRuntimeIdentity,
   compareCodexVersions,
   discoverCodexCandidates,
+  executableExtensions,
   getCodexRuntimeIdentityFromEnv,
+  isExecutableFile,
   readCodexVersion,
+  resolveCodexPath,
   serializeCodexRuntimeIdentity
 };
