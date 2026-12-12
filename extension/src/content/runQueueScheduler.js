@@ -11,6 +11,11 @@
     return (item?.executionSnapshot || item?.payload?.executionSnapshot || item?.payload)?.chatQuotes || [];
   }
 
+  function getQueueOwner(scope, sessionId, itemId, status) {
+    return { requestId: 'queue:' + JSON.stringify([scope.accountScopeId, sessionId, itemId, status]),
+      projectKey: scope.projectId, sessionId, clientRunId: itemId };
+  }
+
   function create(options = {}) {
     let scheduling = false;
 
@@ -71,20 +76,21 @@
       }
       options.onChange?.(sessionId);
       if (shouldContinue && !inactive) {
-        scheduleOne(sessionId);
+        scheduleOne(sessionId, { deferForGuide: true });
       }
     }
 
-    function scheduleOne(sessionId) {
+    function scheduleOne(sessionId, { deferForGuide = false } = {}) {
       if (scheduling || options.isRunning?.()) {
         return false;
       }
       const canStart = options.canStart?.(sessionId);
-      if (canStart === false || canStart === 'session_transition') {
-        return false;
-      }
+      if (canStart === false) return false;
       const initialQueue = options.getQueue?.(sessionId) || [];
-      if (!initialQueue.some(item => item?.status === 'queued')) {
+      if (deferForGuide && initialQueue[0]?.status === 'steering') {
+        options.onSteeringBlocked?.(sessionId, initialQueue[0]);
+      }
+      if (canStart === 'session_transition' || initialQueue[0]?.status !== 'queued') {
         return false;
       }
       scheduling = true;
@@ -122,6 +128,8 @@
         })
         .catch(error => {
           scheduling = false;
+          if (claimed && !claimed.ok && !claimed.error) return;
+          options.onClaimFailed?.(claimed?.item);
           const paused = Queue.pauseAll(
             options.getQueue?.(sessionId) || claimed?.queue || initialQueue,
             error?.code || 'start_failed'
@@ -176,10 +184,22 @@
     }
 
     async function resume(sessionId) {
-      options.setQueue?.(sessionId, Queue.resumeAll(options.getQueue?.(sessionId) || []));
-      await options.persist?.({
-        queueMutation: { type: 'transition', sessionId }
-      });
+      const queue = options.getQueue?.(sessionId) || [];
+      if (Queue.hasActive(queue) || !queue.some(item => item.status === 'paused')) return;
+      const paused = new Map(queue.filter(item => item.status === 'paused').map(item => [item.id, item]));
+      const resumed = Queue.resumeAll(queue);
+      const applied = new Map(resumed.map(item => [item.id, JSON.stringify(item)]));
+      options.setQueue?.(sessionId, resumed);
+      try {
+        await options.persist?.({ queueMutation: { type: 'transition', sessionId } });
+      } catch (error) {
+        const latest = options.getQueue?.(sessionId) || [];
+        const restored = latest.map(item => paused.has(item.id) && applied.get(item.id) === JSON.stringify(item)
+          ? paused.get(item.id) : item);
+        if (restored.some((item, index) => item !== latest[index])) options.setQueue?.(sessionId, restored);
+        options.onChange?.(sessionId);
+        throw error;
+      }
       options.onChange?.(sessionId);
       scheduleOne(sessionId);
     }
@@ -190,6 +210,7 @@
   function createCoordinator(options = {}) {
     let view = null;
     const guidanceAttempts = new Map();
+    const startingClaims = new Map();
     const guidanceKey = (sessionId, itemId) => JSON.stringify([sessionId, itemId]);
     const matchesGuidanceItem = (item, identity) => item?.id === identity.itemId
       && item.createdAt === identity.itemCreatedAt && item.text === identity.text
@@ -209,13 +230,34 @@
       const key = guideErrorKeys[error?.code];
       return (key && options.tr?.(key)) || error?.message || options.tr?.('queuedInputGuideFailed');
     }
+    function getQueueOwners() {
+      const owners = [...startingClaims.values()];
+      for (const { scope, identity } of guidanceAttempts.values()) {
+        if (scope && matchesGuidanceScope(scope)) {
+          owners.push(getQueueOwner(scope, identity.sessionId, identity.itemId, 'steering'));
+        }
+      }
+      return owners;
+    }
+    function persistQueue(persistenceOptions) {
+      const mutation = persistenceOptions.queueMutation;
+      if (mutation?.type !== 'claim') return options.save?.(persistenceOptions);
+      const scope = options.getGuideScope?.();
+      if (scope) startingClaims.set(mutation.claimToken, getQueueOwner(scope, mutation.sessionId, mutation.itemId, 'claimed'));
+      return options.save?.(persistenceOptions);
+    }
     const scheduler = create({
       getQueue: sessionId => options.getSession?.(sessionId)?.pendingInputs || [],
       setQueue: (sessionId, pendingInputs) => options.setQueue?.(sessionId, pendingInputs),
-      persist: persistenceOptions => options.save?.(persistenceOptions),
+      persist: persistQueue,
+      onClaimFailed: item => startingClaims.delete(item?.claimToken),
+      onSteeringBlocked: (sessionId, item) => {
+        const attempt = guidanceAttempts.get(guidanceKey(sessionId, item.id));
+        if (attempt && matchesGuidanceItem(item, attempt.identity)) attempt.continueQueue = true;
+      },
       isRunning: () => Boolean(options.getCurrentRun?.()),
       canStart: sessionId => options.canStart?.(sessionId),
-      start: (item, sessionId) => startQueuedInput(item, sessionId),
+      start: (item, sessionId) => startQueuedInput(item, sessionId).finally(() => startingClaims.delete(item.claimToken)),
       onChange: () => render(),
       onDequeued: (item, context) => options.removeGuidance?.(item.id, {
         sessionId: context.sessionId,
@@ -300,6 +342,10 @@
         attempt.previewToken = null;
         if (token) options.clearGuidancePreview?.(token);
       }
+      function resolveSteering(queue) {
+        options.setQueue?.(identity.sessionId, queue);
+        attempt.resolved = true;
+      }
       const assertCurrent = () => {
         const currentRun = options.getCurrentRun?.();
         if (options.isGuideCancelled?.() || currentRun !== run || options.getActiveSession?.()?.id !== identity.sessionId
@@ -316,7 +362,7 @@
         clearPreview();
         const latest = ownedItemSession();
         if (latest) {
-          options.setQueue?.(identity.sessionId, Queue.returnToQueue(latest.pendingInputs, itemId));
+          resolveSteering(Queue.returnToQueue(latest.pendingInputs, itemId));
           render();
           try {
             await options.save?.({ queueMutation: { type: 'transition', sessionId: identity.sessionId, itemId } });
@@ -325,7 +371,7 @@
           }
         }
       }
-      options.setQueue?.(session.id, Queue.markSteering(session.pendingInputs, itemId));
+      options.setQueue?.(session.id, Queue.markSteering(session.pendingInputs, itemId, identity.recordId));
       guidanceAttempts.set(attemptKey, attempt);
       try {
         try {
@@ -364,7 +410,7 @@
             const paused = latest.pendingInputs.map(entry => entry.id === itemId
               ? { ...entry, status: 'paused', pauseReason: 'steer_delivery_unknown' }
               : entry);
-            options.setQueue?.(identity.sessionId, Queue.normalizeQueue(paused));
+            resolveSteering(Queue.normalizeQueue(paused));
           }
           options.toast?.(formatGuideError(error), 'warning');
           render();
@@ -377,8 +423,7 @@
         // awaiting acknowledgement. A confirmed receipt also consumes that
         // paused copy, so Resume cannot send an already accepted input again.
         const latest = ownedItemSession(Boolean(response?.ok));
-        if (latest) options.setQueue?.(
-          identity.sessionId,
+        if (latest) resolveSteering(
           response?.ok ? Queue.remove(latest.pendingInputs, itemId)
             : Queue.returnToQueue(latest.pendingInputs, itemId, response?.error?.code || 'steer_failed')
         );
@@ -407,7 +452,12 @@
         else if (response?.ok && ownedSession()) await options.save?.();
       } finally {
         clearPreview();
-        if (guidanceAttempts.get(attemptKey) === attempt) guidanceAttempts.delete(attemptKey);
+        if (guidanceAttempts.get(attemptKey) === attempt) {
+          guidanceAttempts.delete(attemptKey);
+          if (attempt.continueQueue && attempt.resolved && ownedSession() && options.getActiveSession?.()?.id === identity.sessionId) {
+            scheduler.scheduleOne(identity.sessionId, { deferForGuide: true });
+          }
+        }
         render();
       }
     }
@@ -468,6 +518,7 @@
       const scope = options.getGuideScope?.();
       view?.render?.(visibleQueue, {
         running: Boolean(run),
+        resumeBlocked: Queue.hasActive(session?.pendingInputs),
         canGuide: Boolean(guideSupported && run?.activeTurn?.turnId),
         guideUnsupportedReason: guideSupported ? '' : 'queuedInputGuideUnsupportedAntigravity',
         pullBack: item => pullBack(item, session, scope)
@@ -481,7 +532,8 @@
       if (renderedScope && (scope?.projectId !== renderedScope.projectId
         || scope?.accountScopeId !== renderedScope.accountScopeId)) return false;
       const current = session.pendingInputs?.find(entry => entry.id === item.id);
-      if (!current || current.status !== 'queued' || current.createdAt !== item.createdAt || current.text !== item.text) return false;
+      if (!current || !['queued', 'paused'].includes(current.status) || current.status !== item.status
+        || current.createdAt !== item.createdAt || current.text !== item.text) return false;
       if (session.chatQuotes?.length) {
         options.toast?.(options.tr?.('queuedInputEditQuotesBlocked'), 'warning');
         return false;
@@ -508,6 +560,7 @@
     }
 
     return {
+      getQueueOwners,
       guide,
       queueComposerInput,
       remove,
@@ -517,5 +570,5 @@
     };
   }
 
-  return { create, createCoordinator };
+  return { create, createCoordinator, getQueueOwner };
 });

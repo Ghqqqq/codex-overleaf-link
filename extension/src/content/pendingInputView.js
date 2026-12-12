@@ -51,6 +51,7 @@
       if (head.state === 'paused') {
         const resume = createButton(tr('queuedInputResume'), () => options.onResume?.());
         resume.className = 'codex-pending-resume';
+        resume.disabled = state.resumeBlocked || items.some(item => ['claimed', 'steering', 'executing'].includes(item.status));
         header.append(resume);
       }
       const list = document.createElement('ol');
@@ -84,7 +85,7 @@
       text.type = 'button';
       text.className = 'codex-pending-input-text';
       text.textContent = item.text;
-      const editable = (item.status || 'queued') === 'queued';
+      const editable = ['queued', 'paused'].includes(item.status || 'queued');
       text.title = editable ? tr('queuedInputEdit') : item.text;
       text.disabled = !editable;
       text.addEventListener('click', () => pullBack(item, state.pullBack));
@@ -117,7 +118,7 @@
     // Pull a queued message back into the composer. A typed draft is never overwritten.
     function pullBack(item, restore) {
       const task = container?.parentElement?.querySelector('[data-task]');
-      if (!task || task.readOnly || (item.status || 'queued') !== 'queued') return;
+      if (!task || task.readOnly || !['queued', 'paused'].includes(item.status || 'queued')) return;
       if (String(task.value || '').trim()) { options.onToast?.(tr('queuedInputEditBlocked')); return; }
       if (restore?.(item) !== true) return;
       task.value = item.text;

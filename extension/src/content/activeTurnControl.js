@@ -7,10 +7,37 @@
 })(typeof window !== 'undefined' ? window : globalThis, function activeTurnControlFactory() {
   'use strict';
 
+  const CLAIM_TTL_MS = 60 * 1000;
+  const QUEUE_OWNER_RECHECK_MS = 5000;
+
   // Startup has an owner before a Native request exists. This identity is only
   // for ownership probes; nativeRequestId remains reserved for the actual RPC.
   function getStartupRequestId(sessionId, runId) {
     return `startup:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`;
+  }
+
+  function queueRecoveryDelay(session, item, scope, meta, options, now, checkRuns = true) {
+    if (!['claimed', 'steering'].includes(item.status) || !session.id || !item.id
+      || meta.sessionTombstones?.[session.id] || meta.queueTombstones?.[item.id]
+      || (session.projectId && session.projectId !== scope.projectId)
+      || (session.accountScopeId && session.accountScopeId !== scope.accountScopeId)) return Infinity;
+    const claimed = item.status === 'claimed';
+    const linkedId = claimed ? item.linkedRunId : item.sourceRunId;
+    for (const run of checkRuns ? session.runs || [] : []) {
+      if (!(linkedId && run.id === linkedId) && !(claimed && run.queueItemId === item.id)) continue;
+      if (run.status === 'running' || (!claimed && run.status === 'pending') || options.isLiveRun?.(run, session)
+        || (run.runProjectId && run.runProjectId !== scope.projectId)
+        || (run.runAccountScopeId && run.runAccountScopeId !== scope.accountScopeId)) return Infinity;
+    }
+    const claim = meta.queueClaims?.[item.id];
+    if ((claim?.sessionId && claim.sessionId !== session.id) || (claim?.itemId && claim.itemId !== item.id)) return Infinity;
+    const claimedAt = Date.parse(claim ? claim.claimedAt || '' : claimed ? item.updatedAt : '');
+    return claimedAt ? Math.max(0, claimedAt + CLAIM_TTL_MS + 1 - now) : 0;
+  }
+
+  function sameQueueClaim(observed, current) {
+    if (!observed || !current) return !observed && !current;
+    return ['ownerId', 'sessionId', 'queueRevision', 'claimToken', 'claimedAt'].every(key => observed[key] === current[key]);
   }
 
   function create(options = {}) {
@@ -23,6 +50,7 @@
     let bindingSequence = 0;
     let recoveryTimer = null;
     let recoveryGeneration = 0;
+    let recoveryFlight = null;
     const inventoryRetries = new Map();
 
     function connect() {
@@ -140,10 +168,21 @@
       return known;
     }
 
+    async function readOwners(owners, key, result) {
+      const known = await knownJournals(owners.map(owner => owner.requestId), owners, delay => {
+        const attempts = inventoryRetries.get(key) || 0;
+        if (attempts >= 3) return;
+        inventoryRetries.set(key, attempts + 1);
+        result.recheckAfterMs = Math.min(result.recheckAfterMs ?? Infinity, delay);
+      }).catch(() => null);
+      if (known) inventoryRetries.delete(key);
+      return known;
+    }
+
     // Native journals and live browser-only owners are separate evidence. A
     // missing journal alone cannot establish that another page stopped retrying.
-    async function recoverOrphanedRuns(projectKey, options, result, isCurrent) {
-      const now = Date.now(), candidates = [];
+    async function readOrphanedRuns(projectKey, options, result, isCurrent) {
+      const now = Date.now(), owners = [];
       let recheckAfterMs = Infinity;
       const sessions = () => options.listSessions?.() || [];
       const requestIdFor = (session, record) => record.nativeRequestId || getStartupRequestId(session.id, record.id);
@@ -159,59 +198,183 @@
           if (!Number.isFinite(started)) continue;
           const remaining = started + (options.orphanGraceMs ?? 60000) - now;
           if (remaining > 0) { recheckAfterMs = Math.min(recheckAfterMs, remaining); continue; }
-          candidates.push({ session, record, requestId: requestIdFor(session, record) });
+          owners.push({ requestId: requestIdFor(session, record), projectKey, clientRunId: record.id, sessionId: session.id,
+            ...(!record.nativeRequestId ? { preDispatch: true } : {}) });
         }
       }
       result.recheckAfterMs = Number.isFinite(recheckAfterMs) ? recheckAfterMs : null;
-      if (!candidates.length) return;
-      const known = await knownJournals(candidates.map(item => item.requestId), candidates.map(({ session, record, requestId }) => ({
-        requestId, projectKey, clientRunId: record.id, sessionId: session.id,
-        ...(!record.nativeRequestId ? { preDispatch: true } : {})
-      })), delay => {
-        const key = `${options.accountScopeId || ''}:${projectKey}`;
-        const attempts = inventoryRetries.get(key) || 0;
-        if (attempts >= 3) return;
-        inventoryRetries.set(key, attempts + 1);
-        result.recheckAfterMs = Math.min(result.recheckAfterMs ?? Infinity, delay);
-      }).catch(() => null);
+      if (!owners.length) return;
+      const known = await readOwners(owners, `${options.accountScopeId || ''}:${projectKey}`, result);
       if (!known || !isCurrent()) return;
-      inventoryRetries.delete(`${options.accountScopeId || ''}:${projectKey}`);
-      for (const { session, record, requestId } of candidates) {
-        const currentSession = sessions().find(value => value.id === session.id);
-        // State normalization can replace run objects while inventory is pending.
-        if (!currentSession?.runs?.includes(record) || !eligible(currentSession, record)
-          || requestIdFor(currentSession, record) !== requestId || known.has(requestId)) continue;
-        if (!record.runProjectId) record.runProjectId = projectKey;
-        options.normalizeInterruptedRun?.(record);
-        record.status = 'interrupted';
-        record.interruptedDraft = { requestId, threadId: currentSession.codexThreadId || '',
-          turnId: record.codexTurnId || '', lastEventSeq: record.nativeEventSeq || 0, reason: 'extension_reloaded' };
-        options.pauseSessionQueue?.(currentSession, 'page_reload');
-        result.changed = true;
-        result.recoveredRuns.push({ sessionId: currentSession.id, runId: record.id,
-          projectId: projectKey, accountScopeId: options.accountScopeId });
+      return touch => {
+        for (const { sessionId, clientRunId, requestId } of owners) {
+          const session = sessions().find(value => value.id === sessionId);
+          const record = session?.runs?.find(run => run.id === clientRunId);
+          if (!record || !eligible(session, record) || requestIdFor(session, record) !== requestId
+            || known.has(requestId)) continue;
+          touch(session, record.id);
+          if (!record.runProjectId) record.runProjectId = projectKey;
+          options.normalizeInterruptedRun?.(record);
+          record.status = 'interrupted';
+          record.interruptedDraft = { requestId, threadId: session.codexThreadId || '',
+            turnId: record.codexTurnId || '', lastEventSeq: record.nativeEventSeq || 0, reason: 'extension_reloaded' };
+          if (!options.requireOwnerLost) options.pauseSessionQueue?.(session, 'page_reload');
+          result.recoveredRuns.push({ sessionId, runId: record.id, projectId: projectKey, accountScopeId: options.accountScopeId });
+        }
+      };
+    }
+
+    async function readQueueOwners(projectKey, options, result, isCurrent) {
+      const scope = { projectId: projectKey, accountScopeId: options.accountScopeId };
+      const sessions = () => options.listSessions?.() || [];
+      const candidates = new Map(), probes = new Map();
+      let meta, known, refreshMeta;
+      function probe(sessionId, itemId, status) {
+        const owner = options.getQueueOwner(scope, sessionId, itemId, status);
+        probes.set(owner.requestId, owner);
+        return owner.requestId;
+      }
+      const ready = (session, item, checkRuns) => {
+        const delay = queueRecoveryDelay(session, item, scope, meta, options, Date.now(), checkRuns);
+        if (delay > 0 && Number.isFinite(delay)) result.recheckAfterMs = Math.min(result.recheckAfterMs ?? Infinity, delay);
+        return delay === 0;
+      };
+      if (scope.accountScopeId && options.getQueueOwner && options.readQueueMeta
+        && sessions().some(session => session.pendingInputs?.some(item => ['claimed', 'steering'].includes(item.status)))) {
+        meta = await options.readQueueMeta(scope).catch(() => null);
+        if (!isCurrent()) return;
+        for (const session of meta ? sessions() : []) {
+          for (const item of session.pendingInputs || []) {
+            if (!ready(session, item, false)) continue;
+            const requestId = probe(session.id, item.id, item.status);
+            const claim = meta.queueClaims?.[item.id];
+            candidates.set(requestId, { createdAt: item.createdAt, claimToken: item.claimToken,
+              claim: claim && { ...claim }, claimRequestId: claim && probe(claim.sessionId || session.id, item.id, 'claimed') });
+          }
+        }
+        if (candidates.size) {
+          const owners = [...probes.values()];
+          known = await readOwners(owners, `queue:${scope.accountScopeId}:${projectKey}`, result);
+          if (!isCurrent()) return;
+          if (known && owners.some(owner => !known.has(owner.requestId))) {
+            refreshMeta = async () => { meta = await options.readQueueMeta(scope).catch(() => null); };
+          }
+        }
+      }
+      return { refreshMeta, reconcile };
+      function reconcile(touch) {
+        const recovered = new Set(result.recoveredRuns.map(run => run.sessionId));
+        for (const session of sessions()) {
+          const inputs = (session.pendingInputs || []).map(item => {
+            let staleClaim;
+            if (item.status === 'queued') {
+              if (!recovered.has(session.id)) return item;
+            } else {
+              if (!meta || !known || !ready(session, item, true)) return item;
+              const { requestId } = options.getQueueOwner(scope, session.id, item.id, item.status);
+              const candidate = candidates.get(requestId);
+              if (!candidate || candidate.createdAt !== item.createdAt || candidate.claimToken !== item.claimToken) return item;
+              if (known.has(requestId) || known.has(candidate.claimRequestId)
+                || !sameQueueClaim(candidate.claim, meta.queueClaims?.[item.id])) {
+                result.recheckAfterMs = Math.min(result.recheckAfterMs ?? Infinity, QUEUE_OWNER_RECHECK_MS);
+                return item;
+              }
+              staleClaim = candidate.claim;
+            }
+            const change = touch(session);
+            change.inputs.set(item.id, item);
+            result.queueMutations.push({ sessionId: session.id, itemId: item.id,
+              ...(staleClaim ? { type: 'release', claimToken: staleClaim.claimToken } : { type: 'transition' }) });
+            return { ...item, status: 'paused', claimToken: '', linkedRunId: '', updatedAt: change.updatedAt,
+              pauseReason: item.status === 'steering' ? 'steer_delivery_unknown' : 'page_reload' };
+          });
+          if (inputs.some((item, index) => item !== session.pendingInputs[index])) session.pendingInputs = inputs;
+        }
       }
     }
 
     function cancelRecovery() {
       recoveryGeneration++;
+      recoveryFlight = null;
       clearTimeout(recoveryTimer);
       recoveryTimer = null;
     }
 
-    async function recoverJournals(options = {}) {
-      cancelRecovery();
+    function recoverJournals(options = {}) {
+      if (recoveryFlight) {
+        recoveryFlight.rerun = true;
+        return recoveryFlight.promise;
+      }
+      const flight = recoveryFlight = { retry: options.retry };
+      flight.promise = (async () => {
+        let result, changed = false;
+        do {
+          flight.rerun = false;
+          result = await recoverOnce(options, flight);
+          changed ||= result.changed;
+        } while (flight.rerun && recoveryFlight === flight && options.isCurrent?.() !== false);
+        return { ...result, changed };
+      })().finally(() => {
+        if (recoveryFlight === flight) recoveryFlight = null;
+      });
+      return flight.promise;
+    }
+
+    async function recoverOnce(options, flight) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = null;
       const generation = recoveryGeneration;
       const isCurrent = () => !destroyed && generation === recoveryGeneration && options.isCurrent?.() !== false;
       const projectKey = String(options.projectKey || '');
-      if (!projectKey) {
-        return { changed: false, acknowledgeIds: [] };
-      }
+      const result = { changed: false, acknowledgeIds: [], recoveredRuns: [], queueMutations: [], recheckAfterMs: null };
+      if (!projectKey || !isCurrent()) return result;
       const journals = await listJournals(projectKey).catch(() => []);
-      if (!isCurrent()) return { changed: false, acknowledgeIds: [], recoveredRuns: [] };
-      let changed = false;
-      const acknowledgeIds = [];
-      const recoveredRuns = [];
+      if (!isCurrent()) return result;
+      const settleOrphans = await readOrphanedRuns(projectKey, options, result, isCurrent);
+      if (!isCurrent()) return result;
+      const queueRecovery = options.requireOwnerLost && await readQueueOwners(projectKey, options, result, isCurrent);
+      if (!isCurrent()) return result;
+      await options.beforeApply?.();
+      if (!isCurrent()) return result;
+      if (queueRecovery?.refreshMeta) await queueRecovery.refreshMeta();
+      if (!isCurrent()) return result;
+      const changes = new Map();
+      function touch(session, runId) {
+        if (!changes.has(session.id)) {
+          const updatedAt = new Date(Math.max(Date.now(), (Date.parse(session.updatedAt) || 0) + 1)).toISOString();
+          changes.set(session.id, { previous: session.updatedAt, updatedAt, task: session.task,
+            threadId: session.codexThreadId, contextUsage: session.contextUsage, inputs: new Map(), runs: new Map() });
+          session.updatedAt = updatedAt;
+          result.changed = true;
+        }
+        const change = changes.get(session.id);
+        if (runId && !change.runs.has(runId)) {
+          const original = session.runs?.find(run => run.id === runId);
+          change.runs.set(runId, original ? structuredClone(original) : null);
+        }
+        return change;
+      }
+      function rollback() {
+        if (!isCurrent()) return;
+        for (const session of options.listSessions?.() || []) {
+          const change = changes.get(session.id);
+          if (!change) continue;
+          if (change.inputs.size) session.pendingInputs = (session.pendingInputs || []).map(item => {
+            const original = change.inputs.get(item.id);
+            return original && item.status === 'paused' && item.createdAt === original.createdAt
+              && item.updatedAt === change.updatedAt && item.text === original.text ? original : item;
+          });
+          if (change.runs.size && session.runs) {
+            const restored = session.runs.map(run => change.runs.has(run.id) && run.status === 'interrupted'
+              && !options.isLiveRun?.(run, session) ? change.runs.get(run.id) : run).filter(Boolean);
+            session.runs.splice(0, session.runs.length, ...[...(change.pruned || []), ...restored].slice(-20));
+            if (session.codexThreadId === change.appliedThreadId) session.codexThreadId = change.threadId;
+            if (session.contextUsage?.observedAt === change.appliedUsageAt) session.contextUsage = change.contextUsage;
+          }
+          if (session.updatedAt === change.updatedAt && session.task === change.task) session.updatedAt = change.previous;
+        }
+      }
+      const { acknowledgeIds, recoveredRuns } = result;
       for (const journal of journals) {
         if (!journal?.terminal && !journal?.ownerLost) {
           continue;
@@ -226,17 +389,22 @@
           || (options.accountScopeId && session.accountScopeId && session.accountScopeId !== options.accountScopeId)) {
           continue;
         }
-        let record = (session.runs || []).find(run => run.id === journal.clientRunId);
-        if (!record && journal.clientRunId) {
-          record = options.createInterruptedRun?.(journal, projectKey);
-          if (record) {
-            session.runs = [...(session.runs || []), record].slice(-20);
-          }
-        }
+        const existing = (session.runs || []).find(run => run.id === journal.clientRunId);
+        const record = existing || (journal.clientRunId && options.createInterruptedRun?.(journal, projectKey));
         if (!record || options.isLiveRun?.(record, session)) {
           continue;
         }
         if (record.runProjectId && record.runProjectId !== projectKey) continue;
+        if (options.requireOwnerLost && existing && !['running', 'pending'].includes(record.status)) {
+          acknowledgeIds.push(journal.requestId);
+          continue;
+        }
+        const change = touch(session, record.id);
+        if (!existing) {
+          session.runs ||= [];
+          if (session.runs.length >= 20) (change.pruned ||= []).push(session.runs.shift());
+          session.runs.push(record);
+        }
         if (!record.runProjectId) record.runProjectId = projectKey;
         if (journal.operation === 'compact') {
           record.operation = 'compact';
@@ -292,20 +460,39 @@
             reason: journal.ownerLost ? 'page_owner_lost' : 'page_reload'
           };
         }
-        options.pauseSessionQueue?.(session, 'page_reload');
-        changed = true;
+        if (!options.requireOwnerLost) options.pauseSessionQueue?.(session, 'page_reload');
+        change.appliedThreadId = session.codexThreadId;
+        change.appliedUsageAt = session.contextUsage?.observedAt;
         acknowledgeIds.push(journal.requestId);
         recoveredRuns.push({ sessionId: session.id, runId: record.id,
           projectId: projectKey, accountScopeId: options.accountScopeId });
       }
-      const result = { changed, acknowledgeIds, recoveredRuns };
-      await recoverOrphanedRuns(projectKey, options, result, isCurrent);
-      if (isCurrent() && result.recheckAfterMs !== null && typeof options.onRecheck === 'function') {
+      settleOrphans?.(touch);
+      if (queueRecovery) queueRecovery.reconcile(touch);
+      function scheduleRecheck(delay, retry = false) {
+        if (!isCurrent() || typeof options.onRecheck !== 'function') return;
+        clearTimeout(recoveryTimer);
         recoveryTimer = setTimeout(() => {
           recoveryTimer = null;
-          if (isCurrent()) Promise.resolve(options.onRecheck()).catch(() => {});
-        }, Math.min(result.recheckAfterMs, 2147483647));
+          if (isCurrent()) Promise.resolve(options.onRecheck(retry)).catch(() => {});
+        }, Math.min(delay, 2147483647));
       }
+      if (result.changed && options.persist) {
+        try {
+          await options.persist({ recoveryRuns: recoveredRuns, queueMutations: result.queueMutations, requireDurable: true });
+        } catch (error) {
+          rollback();
+          if (error?.code !== 'queue_revision_conflict' || flight.retry) throw error;
+          flight.retry = true;
+          if (!flight.rerun) scheduleRecheck(250, true);
+          return { changed: false, acknowledgeIds: [] };
+        }
+      }
+      if (options.persist) for (const requestId of acknowledgeIds) {
+        if (!isCurrent()) break;
+        await acknowledge(requestId).catch(() => false);
+      }
+      if (result.recheckAfterMs !== null) scheduleRecheck(result.recheckAfterMs);
       return result;
     }
 
