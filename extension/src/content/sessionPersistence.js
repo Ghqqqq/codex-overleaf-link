@@ -7,6 +7,8 @@
 })(typeof window !== 'undefined' ? window : globalThis, function sessionPersistenceFactory(Migration) {
   'use strict';
 
+  const confirmedDeletions = new WeakMap();
+
   function migration() {
     return Migration;
   }
@@ -31,6 +33,12 @@
       && record.accountScopeId === accountScopeId;
   }
 
+  async function flushPendingQueueSave(pending, inFlight, flush) {
+    if (!inFlight && !pending?.queueMutation && !pending?.queueMutations?.length) return;
+    if (inFlight) await inFlight;
+    await flush({ requireDurable: true });
+  }
+
   async function writeSessions(options = {}) {
     const { StorageDb, projectId } = options;
     const accountScopeId = typeof options.accountScopeId === 'string'
@@ -52,11 +60,38 @@
     const queueTombstones = options.queueTombstones && typeof options.queueTombstones === 'object'
       ? options.queueTombstones
       : {};
-    const rawSessionRecords = (options.sessionRecords || [])
-      .filter(record => !deleted.has(record.id) && record.accountScopeId === accountScopeId);
-    const rawExistingSessions = (await StorageDb.getAllByIndex('sessions', 'projectId', projectId))
-      .filter(record => record?.accountScopeId === accountScopeId);
+    const shared = StorageDb.sharedSessionsEnabled?.() === true;
+    const reviewRunIds = new Set(options.reviewRunIds || []);
+    const claims = options.claimsToVerify || [];
+    const required = new Set([...claims, ...(options.recoveryRuns || [])].map(item => item.sessionId));
+    for (const id of options.queueSessionIds || []) required.add(id);
+    let unchangedActive;
+    const rawSessionRecords = (options.sessionRecords || []).filter(record => {
+      if (deleted.has(record.id) || record.accountScopeId !== accountScopeId) return false;
+      if (!shared || required.has(record.id) || record.runs?.some(run => reviewRunIds.has(run.id))
+        || !StorageDb.matchesSharedSessionBaseline?.(record)) return true;
+      if (record.id === options.activeSessionId) unchangedActive = record;
+      return false;
+    });
+    const lookups = unchangedActive ? [...rawSessionRecords, unchangedActive] : rawSessionRecords;
+    const needsCleanup = options.needsProjectCleanup ?? (deleted.size > 0 || Object.keys(queueTombstones).length > 0
+      || Object.keys(options.queueClaims || {}).length > 0);
+    const confirmed = confirmedDeletions.get(StorageDb);
+    const single = shared && lookups.length === 1 && !needsCleanup && (!deleted.size
+      || (confirmed?.accountScopeId === accountScopeId && confirmed.projectId === projectId
+        && [...deleted].every(id => confirmed.ids.has(id))));
+    const stored = single ? [await StorageDb.getRecord('sessions', lookups[0].id, { adopt: false })]
+      : await StorageDb.getAllByIndex('sessions', 'projectId', projectId);
+    const rawExistingSessions = stored.filter(record => record?.accountScopeId === accountScopeId && record.projectId === projectId);
     const rawExistingById = new Map(rawExistingSessions.map(record => [record.id, record]));
+    if (unchangedActive && !rawExistingById.has(unchangedActive.id)) {
+      throw Object.assign(new Error('The session no longer exists.'), { code: 'shared_session_deleted' });
+    }
+    for (const claim of claims) {
+      const existing = rawExistingById.get(claim.sessionId), proposed = rawSessionRecords.find(record => record.id === claim.sessionId);
+      if (queueTombstones[claim.itemId] || !existing?.pendingInputs?.some(item => item?.id === claim.itemId)
+        || !hasClaim(proposed, claim)) throw claimError();
+    }
     const sessionRecords = rawSessionRecords
       .map(record => applyQueuePolicy(
         record,
@@ -74,45 +109,62 @@
       .filter(record => !deleted.has(record.id))
       .map(record => [record.id, record]));
     const mergedRecords = sessionRecords.map(record => StorageDb.mergeSessionReviewState?.(
-      record, existingById.get(record.id), options.reviewRunIds, { shared: StorageDb.sharedSessionsEnabled?.() === true }
+      record, existingById.get(record.id), options.reviewRunIds, { shared }
     ) || record);
-    const reviewRunIds = new Set(options.reviewRunIds || []);
     // Shared storage merges local edits and explicitly requested Undo markers
     // against the page baseline. Legacy and ordinary stale saves keep the age guard.
     const writable = mergedRecords.filter(record => {
       const existing = existingById.get(record.id);
       if (!existing) return true;
       return (Date.parse(record.updatedAt || '') || 0) >= (Date.parse(existing.updatedAt || '') || 0)
-        || (StorageDb.sharedSessionsEnabled?.() === true
-          && (StorageDb.hasUnpersistedSharedSession?.(record) === true
+        || (shared
+          && (required.has(record.id) || StorageDb.hasUnpersistedSharedSession?.(record) === true
             || (record.runs || []).some(run => reviewRunIds.has(run.id) && run.undoOwnerProtocol === 1)));
     });
+    const writableIds = new Set(writable.map(record => record.id));
     const cleanedExisting = existingSessions.filter((record, index) =>
-      record !== rawExistingSessions[index] && !writable.some(item => item.id === record.id)
+      record !== rawExistingSessions[index] && !deleted.has(record.id) && !writableIds.has(record.id)
     );
+    let written = [];
     if (cleanedExisting.length || writable.length) {
       const reviewReceipts = [];
-      if (StorageDb.sharedSessionsEnabled?.() === true && reviewRunIds.size) {
+      if (shared && reviewRunIds.size) {
         for (const record of writable) {
           const ids = (record.runs || []).filter(run => reviewRunIds.has(run.id)).map(run => run.id);
           if (ids.length) reviewReceipts.push(await StorageDb.putSessionReviewState(record, ids));
         }
       }
-      let written;
       try {
         written = await StorageDb.putRecords('sessions', [...cleanedExisting, ...writable], {
-          reviewRunIds: options.reviewRunIds, reviewReceipts
+          reviewRunIds: options.reviewRunIds, reviewReceipts,
+          submittedViews: new Map(sessionRecords.filter(record => writableIds.has(record.id)).map(record => [record.id, record]))
         });
       } catch (error) {
         if (error.code === 'shared_session_conflict' && reviewReceipts.length)
           Object.defineProperty(error, 'reviewReceipts', { value: reviewReceipts, configurable: true });
         throw error;
       }
-      // Check the actual durable result, including a decision already saved
-      // from another origin, instead of acknowledging only the proposed view.
-      return written.filter(record => writable.some(candidate => candidate.id === record.id));
     }
-    return writable;
+    for (const claim of claims) {
+      if (!written.some(record => record.accountScopeId === accountScopeId && record.projectId === projectId
+        && hasClaim(record, claim))) throw claimError();
+    }
+    const receipts = written.filter(record => writableIds.has(record.id));
+    if (unchangedActive) {
+      const current = written.find(record => record.id === unchangedActive.id) || rawExistingById.get(unchangedActive.id);
+      if ((Date.parse(unchangedActive.updatedAt) || 0) >= (Date.parse(current.updatedAt) || 0)) receipts.push(current);
+    }
+    if (shared && !single) confirmedDeletions.set(StorageDb, { accountScopeId, projectId, ids: deleted });
+    return receipts;
+  }
+
+  function hasClaim(record, claim) {
+    return record?.id === claim.sessionId && record.pendingInputs?.some(item => item?.id === claim.itemId
+      && item.status === 'claimed' && item.claimToken === claim.claimToken);
+  }
+
+  function claimError() {
+    return Object.assign(new Error('The queued input claim was not durably saved.'), { code: 'queue_claim_conflict' });
   }
 
   function applyQueuePolicy(record, existingRecord, options, queueTombstones) {
@@ -144,6 +196,7 @@
     getDeletedSessionIds,
     addTombstones,
     isVisibleRecord,
+    flushPendingQueueSave,
     writeSessions
   };
 });

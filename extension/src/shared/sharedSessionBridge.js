@@ -1,7 +1,7 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sharedSessionTransfer'), require('./chatQuotes'));
-  else root.CodexOverleafModuleRegistry.define('SharedSessionBridge', ['SharedSessionTransfer', 'ChatQuotes'], factory);
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer, ChatQuotes) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./sharedSessionTransfer'), require('./chatQuotes'), require('./sessionState'));
+  else root.CodexOverleafModuleRegistry.define('SharedSessionBridge', ['SharedSessionTransfer', 'ChatQuotes', 'SessionState'], factory);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Transfer, ChatQuotes, SessionState) {
   'use strict';
   const MESSAGE = 'codex-overleaf/shared-sessions-v1';
   const LOCK_PORT = 'codex-overleaf/shared-session-lock-v1';
@@ -19,6 +19,7 @@
     const chromeApi = environment.chrome;
     const clientId = environment.crypto?.randomUUID?.() || 'page-' + Date.now() + '-' + Math.random();
     const migrations = new Map(), baselines = new Map(), heldLocks = new Map();
+    const serializedBaselines = new WeakMap();
     let legacy, wrapped;
     function enabled() {
       return Boolean(chromeApi?.runtime?.sendMessage && chromeApi?.runtime?.connect
@@ -188,6 +189,24 @@
         || JSON.stringify(ChatQuotes.normalizeList(session.chatQuotes)) !== JSON.stringify(ChatQuotes.normalizeList(base.chatQuotes))));
     }
     function wasStored(id) { return baselines.has(cacheKey(capture(), id)); }
+    function matchesBaseline(record) {
+      const base = baselines.get(cacheKey(capture(record.projectId, record.accountScopeId), record.id));
+      if (!base || base.projectId !== record.projectId || record.updatedAt !== base.updatedAt || record.task !== base.task) return false;
+      const { sharedRevision, ...view } = record;
+      const proposed = JSON.stringify(view);
+      let cached = serializedBaselines.get(base);
+      if (!cached) {
+        cached = { raw: JSON.stringify(base) };
+        serializedBaselines.set(base, cached);
+      }
+      if (proposed === cached.raw) return true;
+      if (cached.projected === undefined) {
+        const session = SessionState.normalizePanelState({ sessions: [base] }).sessions[0];
+        cached.projected = JSON.stringify(legacy.buildSessionRecord({ ...session, projectId: base.projectId,
+          accountScopeId: base.accountScopeId }, { preserveRunActionPayload: true }));
+      }
+      return proposed === cached.projected;
+    }
     function acknowledgeReviewBaseline(base, record, receipt, runIds) {
       if (!base || !receipt) return base;
       // Only this caller's acknowledged review fields have been submitted.
@@ -217,8 +236,12 @@
         const written = await request(transfer.method, value, { ...transfer.payload, reviewRunIds: options.reviewRunIds || [] });
         // Keep the caller's submitted view as its merge baseline. A merged
         // remote change has not necessarily been applied to the visible UI.
-        if (options.adopt !== false)
-          for (const entry of entries) baselines.set(cacheKey(value, entry.record.id), clean(entry.record));
+        if (options.adopt !== false) {
+          for (const entry of entries) {
+            const view = options.submittedViews ? options.submittedViews.get(entry.record.id) : entry.record;
+            if (view) baselines.set(cacheKey(value, view.id), clean(view));
+          }
+        }
         return written;
       });
     }
@@ -300,7 +323,7 @@
       route('buildSessionRecord', (input, options) => {
         const record = api.buildSessionRecord(input, options);
         const base = input[BASE] || baselines.get(cacheKey({ accountScopeId: record.accountScopeId }, record.id));
-        if (base) Object.defineProperty(record, BASE, { value: clone(base), enumerable: true });
+        if (base) Object.defineProperty(record, BASE, { value: base, enumerable: true });
         return record;
       });
       route('getAllSessions', () => list());
@@ -356,6 +379,7 @@
         readSharedProjectSnapshot: projectId => list(projectId, false),
         adoptSharedSessionBaseline: adopt,
         hasUnpersistedSharedSession: hasLocalChanges,
+        matchesSharedSessionBaseline: matchesBaseline,
         wasSharedSessionStored: wasStored,
         putSessionReviewState
       });

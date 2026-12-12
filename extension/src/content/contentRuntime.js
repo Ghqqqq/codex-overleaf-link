@@ -3419,7 +3419,10 @@
           enabledCodexLocalSkillIds: getEnabledCodexLocalSkillIds()
         })
       }),
-      prepareClaim: () => providerSettingsCoordinator.ensureLoaded(),
+      prepareClaim: async () => {
+        await Modules.SessionPersistence.flushPendingQueueSave(pendingSaveStateOptions, saveStateInFlightPromise, flushQueuedSaveState);
+        await providerSettingsCoordinator.ensureLoaded();
+      },
       resolveExecutionSnapshot: snapshot => RunExecutionSnapshot.resolveForExecution(snapshot, {
         catalog: providerSettingsCoordinator.getCatalog()
       }),
