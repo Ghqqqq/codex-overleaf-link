@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
+const { setImmediate: nextTick } = require('node:timers/promises');
+const { fakeProcess } = require('./helpers/nativeProcessFixture');
 const {
   MAX_NATIVE_INPUT_MESSAGE_BYTES, MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
   decodeFrames, encodeMessage
@@ -286,5 +288,97 @@ test('fatal Native events quarantine before abort, await cleanup, and exit withi
         assert.deepEqual(calls, ['quarantine', 'abort', ['exit', 1]]);
       }
     }
+  }
+});
+
+test('unconfirmed stop is reported once before a provider cleanup failure and remains the primary error', async () => {
+  const stopError = Object.assign(new Error('still running'), { code: 'codex_process_stop_unconfirmed', processId: 101 });
+  const cleanupError = Object.assign(new Error('catalog busy'), { code: 'EBUSY' });
+  const events = [];
+  const { child, load } = fakeProcess({
+    stop: async () => { throw stopError; },
+    close: async () => { events.push('close'); throw cleanupError; }
+  });
+  const running = load('codexSessionRunner').runCodexSession({
+    params: { projectId: 'paper', operation: 'compact', threadId: 'thread' }, env: {},
+    onStopUnconfirmed: error => events.push(error)
+  });
+  await nextTick();
+  child.emit('error', new Error('child failed'));
+  await assert.rejects(running, error => {
+    assert.equal(error, stopError);
+    assert.equal(error.cleanupError, cleanupError);
+    return true;
+  });
+  assert.deepEqual(events, [stopError, 'close']);
+});
+
+test('a null app-server line cannot escape the session listener or hide a subsequent child error', async () => {
+  const { child, load } = fakeProcess();
+  const running = load('codexSessionRunner').runCodexAppServerSession({ env: {}, emit() {} });
+  await nextTick();
+  const failure = new Error('child failed');
+  try { assert.doesNotThrow(() => child.stdout.write('null\n')); }
+  finally {
+    child.emit('error', failure);
+    await assert.rejects(running, error => error === failure);
+  }
+});
+
+test('a session event handler error rejects only the affected operation', async () => {
+  const { child, load } = fakeProcess();
+  const failure = new Error('event handler failed');
+  const running = load('codexSessionRunner').runCodexAppServerSession({ env: {}, emit() { throw failure; } });
+  await nextTick();
+  try { assert.doesNotThrow(() => child.stdout.write('{"method":"turn/started","params":{}}\n')); }
+  finally {
+    child.emit('close', 1);
+    await assert.rejects(running, error => error === failure);
+  }
+});
+
+test('a fork ignores a null line and still consumes the next RPC response', async () => {
+  const { child, load } = fakeProcess();
+  const running = load('codexThreadFork').forkCodexThread({ threadId: 'thread', lastTurnId: 'turn' }, {});
+  try {
+    assert.doesNotThrow(() => child.stdout.write('null\n{"id":1,"result":{}}\n'));
+    await nextTick();
+    child.stdout.write('{"id":2,"result":{"threadId":"fork"}}\n');
+    assert.equal((await running).threadId, 'fork');
+  } finally {
+    child.emit('close', 1);
+    await running.catch(() => {});
+  }
+});
+
+test('skills metadata ignores non-objects and contains a failed RPC response write', async () => {
+  const { child, load } = fakeProcess();
+  const running = load('codexLocalSkills').listCodexLocalSkills({ env: {} });
+  await nextTick();
+  try {
+    assert.doesNotThrow(() => child.stdout.emit('data', 'null\n[]\nfalse\n'));
+    child.stdin.write = () => { throw new Error('write failed'); };
+    assert.doesNotThrow(() => child.stdout.emit('data', '{"id":3,"method":"unknown"}\n'));
+    await assert.rejects(running, { code: 'codex_local_skills_failed' });
+  } finally {
+    child.emit('close', 1);
+    await running.catch(() => {});
+  }
+});
+
+test('legacy task events ignore non-objects in streamed and trailing stderr', async () => {
+  const { child, load } = fakeProcess();
+  const events = [];
+  const running = load('taskRunnerRuntime').handleRequest({ id: 'run', method: 'task.run', params: { mode: 'ask' } },
+    { CODEX_OVERLEAF_AGENT_FILE: 'fixture' }, event => events.push(event.type));
+  try {
+    assert.doesNotThrow(() => child.stderr.write('CODEX_OVERLEAF_EVENT null\nCODEX_OVERLEAF_EVENT {"type":"valid"}\nCODEX_OVERLEAF_EVENT null'));
+    child.stdout.write('{}');
+    assert.doesNotThrow(() => child.emit('close', 0));
+    assert.equal((await running).ok, true);
+    assert.ok(events.includes('valid'));
+  } finally {
+    child.emit('error', new Error('end fixture'));
+    await running;
   }
 });

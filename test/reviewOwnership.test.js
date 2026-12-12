@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createNetwork, deferred } = require('./_helpers/sharedSessionServiceHarness');
+const { createNetwork, deferred, event } = require('./_helpers/sharedSessionServiceHarness');
 const State = require('../extension/src/shared/sessionState');
 const Db = require('../extension/src/shared/storageDb');
 const Undo = require('../extension/src/shared/undoOperations');
@@ -635,3 +635,42 @@ test('a cancelled Retry result and cleanup cannot change a replacement account o
     assert.equal(replacement.settlement.fileSettlements.find(file => file.path === 'main.tex').applied, 'failed');
   });
 });
+
+for (const failure of ['scan', 'release']) {
+  test(`a local disconnect after lease ${failure} failure drops the review lock but not durable evidence`, async scenario => {
+    const network = createNetwork();
+    scenario.after(() => network.close());
+    const { runtime, storage } = network.chromeApi;
+    const { bridge, scope } = network.client(2);
+    const review = { ...scope, runId: 'run' }, peer = bridge.decorate({});
+    const sender = { id: runtime.id, tab: { id: 1 }, url: 'https://www.overleaf.com/project/' + scope.projectId };
+    const granted = deferred(), disconnected = deferred(), drain = deferred();
+    let dispatch;
+    const port = { name: 'codex-overleaf/shared-session-lock-v1', sender, onMessage: event(), onDisconnect: event(),
+      postMessage(message) { granted.resolve(message.token); }, disconnect() { disconnected.resolve(); } };
+    runtime.onConnect.emit(port);
+    const method = failure === 'scan' ? 'get' : 'remove';
+    const original = storage.local[method];
+    storage.local[method] = async () => { throw new Error('storage unavailable'); };
+    port.onMessage.emit({ type: 'acquire', kind: 'review', scope: review });
+    if (failure === 'release') {
+      const token = await granted.promise;
+      const save = storage.local.set;
+      storage.local.set = async values => { await drain.promise; return save(values); };
+      dispatch = network.service.handle({ method: 'review-dispatched', scope, runId: review.runId, reviewToken: token }, sender);
+      port.onMessage.emit({ type: 'release-review', token });
+    }
+    await disconnected.promise;
+    storage.local[method] = original;
+    if (failure === 'release') {
+      await assert.rejects(peer.withSharedReviewLock(review, assert.fail), { code: 'review_busy' });
+      drain.resolve();
+      await assert.rejects(dispatch, { code: 'storage_lock_lost' });
+      const [lease] = Object.values(network.local);
+      assert.ok(lease.deadlineAt > Date.now());
+      await assert.rejects(peer.withSharedReviewLock(review, assert.fail), { code: 'review_busy' });
+      lease.deadlineAt = Date.now() - 1;
+    }
+    assert.equal(await peer.withSharedReviewLock(review, async () => 'acquired'), 'acquired');
+  });
+}

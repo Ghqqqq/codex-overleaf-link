@@ -1530,3 +1530,33 @@ test('case-insensitive mirror volumes reject file and folder case collisions bef
   const zhTranslated = Transcript.translateRawError('', { code: 'project_path_unrepresentable', path: 'main.tex', locale: 'zh' });
   assert.notEqual(enTranslated.conclusion, zhTranslated.conclusion);
 });
+
+test('Native patches preserve both code-point boundaries and UTF-16 offsets', () => {
+  for (const prefix of ['Equation:\n', '😀 Equation:\n', 'A long expression with \\']) {
+    for (const replacement of ['𝔹', '🔸']) {
+      const before = prefix + '𝔸', after = prefix + replacement;
+      const patches = computeTextPatches(before, after);
+      let applied = before;
+      for (const patch of patches.slice().reverse()) {
+        assert.equal(before.slice(patch.from, patch.to), patch.expected);
+        assert.ok(patch.expected.includes('𝔸') && patch.insert.includes(replacement));
+        applied = applied.slice(0, patch.from) + patch.insert + applied.slice(patch.to);
+      }
+      assert.equal(applied, after);
+      if (prefix.endsWith('\n')) assert.deepEqual(patches, [
+        { from: prefix.length, to: before.length, expected: '𝔸', insert: replacement }
+      ]);
+    }
+  }
+});
+
+test('Native patches do not trim a shared low surrogate from the suffix', () => {
+  const prefix = '𝔸 Equation:\n';
+  for (const original of ['🛠', '🛠️']) {
+    const before = prefix + original, after = prefix + '🫠';
+    const patches = computeTextPatches(before, after);
+    assert.deepEqual(patches, [{ from: prefix.length, to: before.length, expected: original, insert: '🫠' }]);
+    const [patch] = patches;
+    assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
+  }
+});

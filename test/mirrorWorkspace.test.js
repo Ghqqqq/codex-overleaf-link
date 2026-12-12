@@ -8,7 +8,6 @@ const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const Mirror = require('../native-host/src/mirrorWorkspace');
-const { computeTextPatches } = require('../native-host/src/textPatch');
 const { hashText } = require('../extension/src/shared/otText');
 const otController = require('../extension/src/content/otWarmMirrorController');
 const mirrorHealth = require('../extension/src/content/mirrorHealth');
@@ -42,36 +41,6 @@ test('invalid UTF-8 in a mirror is unsupported, never a replacement write or del
   assert.equal(Mirror.getMirrorStatus(location.projectId, location).exists, false);
   await Mirror.syncOverleafToMirror({ ...location, project });
   assert.deepEqual(fs.readFileSync(target), Buffer.from('caf�'));
-});
-
-test('Native patches preserve both code-point boundaries and UTF-16 offsets', () => {
-  for (const prefix of ['Equation:\n', '😀 Equation:\n', 'A long expression with \\']) {
-    for (const replacement of ['𝔹', '🔸']) {
-      const before = prefix + '𝔸', after = prefix + replacement;
-      const patches = computeTextPatches(before, after);
-      let applied = before;
-      for (const patch of patches.slice().reverse()) {
-        assert.equal(before.slice(patch.from, patch.to), patch.expected);
-        assert.ok(patch.expected.includes('𝔸') && patch.insert.includes(replacement));
-        applied = applied.slice(0, patch.from) + patch.insert + applied.slice(patch.to);
-      }
-      assert.equal(applied, after);
-      if (prefix.endsWith('\n')) assert.deepEqual(patches, [
-        { from: prefix.length, to: before.length, expected: '𝔸', insert: replacement }
-      ]);
-    }
-  }
-});
-
-test('Native patches do not trim a shared low surrogate from the suffix', () => {
-  const prefix = '𝔸 Equation:\n';
-  for (const original of ['🛠', '🛠️']) {
-    const before = prefix + original, after = prefix + '🫠';
-    const patches = computeTextPatches(before, after);
-    assert.deepEqual(patches, [{ from: prefix.length, to: before.length, expected: original, insert: '🫠' }]);
-    const [patch] = patches;
-    assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
-  }
 });
 
 async function warmFixture(context, bridge = {}) {
@@ -341,13 +310,16 @@ test('v2.7.7 Native reads a baseline with fullSnapshotStartedAt without modifyin
   assert.ok(Number.isFinite(Date.parse(JSON.parse(baseline).fullSnapshotStartedAt)));
   const base = '27e1a541b9acb119d6a891c65aa6f47ccc6c09af';
   const cwd = path.resolve(__dirname, '..');
-  if (spawnSync('git', ['cat-file', '-e', base], { cwd }).status !== 0) return context.skip('v2.7.7 history unavailable');
+  const gitOptions = { cwd, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } };
   const legacy = path.join(location.rootDir, 'v2.7.7');
   for (const file of ['native-host/src/mirrorWorkspace.js', 'native-host/src/nativeHostPlatform.js',
     'native-host/src/manifest.js', 'native-host/src/projectPathPlatform.js', 'extension/src/shared/staleGuard.js']) {
+    if (spawnSync('git', ['cat-file', '-e', `${base}:${file}`], gitOptions).status !== 0) {
+      return context.skip(`v2.7.7 history unavailable for ${file}`);
+    }
     const target = path.join(legacy, file);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, execFileSync('git', ['show', `${base}:${file}`], { cwd }));
+    fs.writeFileSync(target, execFileSync('git', ['show', `${base}:${file}`], gitOptions));
   }
   const oldStatus = require(path.join(legacy, 'native-host/src/mirrorWorkspace.js')).getMirrorStatus(location.projectId, location);
   assert.equal(oldStatus.exists, true);

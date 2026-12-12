@@ -2,11 +2,46 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { managedFixture, loadWithFs, pingInstalled, stageLocalUpdate } = require('../helpers/managedUpdateFixture');
 const updater = require('../../native-host/src/updateManager');
 const targetVersion = require('../../package.json').version;
 const sourceVersion = '0.0.1';
+
+test('the PowerShell installer passes its pinned ref to Managed and stops on a failed Git operation', async context => {
+  const shell = process.platform === 'win32' ? 'powershell.exe' : 'pwsh';
+  const shellArgs = ['-NoProfile', '-NonInteractive', '-Command'];
+  if (spawnSync(shell, [...shellArgs, 'exit 0']).error?.code === 'ENOENT') {
+    return context.skip('PowerShell unavailable; run the installer contract on Windows or a host with pwsh');
+  }
+  const { writeVersionPinnedPowerShellInstallScript } = await import('../../scripts/build-release.mjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'col-installer-'));
+  context.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const releaseRef = `v${targetVersion}-rc.7`, override = `v${targetVersion}-rc.8`;
+  const targetPath = path.join(home, 'install.ps1');
+  writeVersionPinnedPowerShellInstallScript({ sourcePath: path.resolve(__dirname, '../../install.ps1'), targetPath, releaseRef });
+  const source = path.join(home, 'source');
+  fs.mkdirSync(path.join(source, '.git'), { recursive: true });
+  for (const [failure, ref] of [['', ''], ['', override], ['clone', ''], ['fetch', ''], ['checkout', '']]) {
+    const result = spawnSync(shell, [...shellArgs, `
+      $env:PATH = $env:HOME
+      function git {
+        $global:LASTEXITCODE = if ($env:FAIL_GIT -and ($args -contains $env:FAIL_GIT)) { 23 } else { 0 }
+      }
+      function npm { $global:LASTEXITCODE = if ($env:FAIL_GIT) { 24 } else { 0 } }
+      function node { [Console]::Error.WriteLine($env:CODEX_OVERLEAF_RELEASE_REF); $global:LASTEXITCODE = 42 }
+      try { & $env:INSTALLER } catch { exit $global:LASTEXITCODE }
+    `], { cwd: home, encoding: 'utf8', env: {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, LOCALAPPDATA: home,
+      TEMP: home, TMP: home, INSTALLER: targetPath, FAIL_GIT: failure, CODEX_OVERLEAF_REF: ref,
+      CODEX_OVERLEAF_INSTALL_DIR: failure === 'clone' ? path.join(home, 'fresh') : source
+    } });
+    assert.equal(result.status, failure ? 23 : 42, result.stderr);
+    assert.equal(result.stderr.trim(), failure ? '' : ref || releaseRef);
+  }
+});
 
 // Synthetic version numbers exercise filesystem/process behavior. Compatibility
 // with an actual published predecessor is checked by verify:update-hop.

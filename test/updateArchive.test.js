@@ -46,9 +46,13 @@ test('release provenance rejects a dirty update policy before building artifacts
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const options = {
     cwd: path.resolve(__dirname, '..'), encoding: 'utf8',
-    env: { ...process.env, GIT_INDEX_FILE: path.join(root, 'index'), CODEX_OVERLEAF_ALLOW_DIRTY_RELEASE_INPUTS: '0',
+    env: { ...process.env, GIT_INDEX_FILE: path.join(root, 'index'), GIT_NO_LAZY_FETCH: '1',
+      npm_config_offline: 'true', CODEX_OVERLEAF_ALLOW_DIRTY_RELEASE_INPUTS: '0',
       CODEX_OVERLEAF_RELEASE_REF: '', CODEX_OVERLEAF_TEST_IMPORT: '0' }
   };
+  if (spawnSync('git', ['cat-file', '-e', 'HEAD:package.json'], options).status !== 0) {
+    return context.skip('Release provenance requires a local Git checkout with HEAD:package.json');
+  }
   const git = (...args) => execFileSync('git', args, options).trim();
   git('read-tree', 'HEAD');
   const otherBlob = git('rev-parse', 'HEAD:package.json');
@@ -58,26 +62,6 @@ test('release provenance rejects a dirty update policy before building artifacts
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Tracked release input files have uncommitted changes:[\s\S]*- scripts\/update-hop-manifest\.mjs/);
   assert.equal(fs.existsSync(output), false);
-});
-
-test('standalone content scripts referenced by extension loaders survive update trimming', async () => {
-  const { managedRuntimeAssets } = await import('../scripts/update-hop-manifest.mjs');
-  const assets = new Set(managedRuntimeAssets(require('../extension/runtime-manifest.json')));
-  const root = path.resolve(__dirname, '../extension');
-  const references = new Set();
-  for (const relativePath of fs.readdirSync(root, { recursive: true })) {
-    const name = relativePath.replaceAll('\\', '/');
-    if (!/^(?:(?:src|bootstrap)\/.*|[^/]+)\.(?:[cm]?js|html|json)$/.test(name)
-      || name.startsWith('src/content/generated/')) continue;
-    const source = fs.readFileSync(path.join(root, name), 'utf8');
-    for (const match of source.matchAll(/(?:['"`/])content\/([\w.-]+\.js)(?=['"`?#])/g)) {
-      const asset = `src/content/${match[1]}`;
-      references.add(asset);
-      assert.ok(assets.has(asset), `${name} references ${asset} outside the Managed runtime asset list`);
-      assert.ok(fs.statSync(path.join(root, asset)).isFile(), `${asset} is not a runtime file`);
-    }
-  }
-  assert.ok(references.size > 0, 'Expected standalone content loader references');
 });
 
 test('default update hops include the oldest supported base once unless explicitly overridden', async () => {

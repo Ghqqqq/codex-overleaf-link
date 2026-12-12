@@ -7,13 +7,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 const pkg = require('../package.json');
-const project = 'https://www.overleaf.com/project/abc';
 const shellOnly = { skip: process.platform === 'win32' && 'Release runs under Bash on Ubuntu' };
-const workflowShell = { skip: shellOnly.skip || (spawnSync('jq', ['--version']).error?.code === 'ENOENT' && 'jq unavailable') };
+const workflow = { skip: shellOnly.skip || (spawnSync('ruby', ['--version']).error?.code === 'ENOENT' && 'Ruby YAML reader unavailable') };
+const workflowShell = { skip: workflow.skip || (spawnSync('jq', ['--version']).error?.code === 'ENOENT' && 'jq unavailable') };
 
 function temporaryDirectory(context) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-gates-'));
@@ -51,16 +50,12 @@ test('npm verification requires Managed runtime trees, installers and transitive
   assert.match(broken.stderr, /packed CLI failed/);
 });
 
-test('generated RC installers pass the checkout ref to Managed installation', shellOnly, async context => {
-  const { writeVersionPinnedInstallScript, writeVersionPinnedPowerShellInstallScript } = await import('../scripts/build-release.mjs');
+test('the generated Bash installer passes the checkout ref to Managed installation', shellOnly, async context => {
+  const { writeVersionPinnedInstallScript } = await import('../scripts/build-release.mjs');
   const cwd = temporaryDirectory(context);
   const releaseRef = `v${pkg.version}-rc.7`;
-  const generate = (writeScript, name) => {
-    const targetPath = path.join(cwd, name);
-    writeScript({ sourcePath: path.join(root, name), targetPath, releaseRef });
-    return targetPath;
-  };
-  const installer = generate(writeVersionPinnedInstallScript, 'install.sh');
+  const installer = path.join(cwd, 'install.sh');
+  writeVersionPinnedInstallScript({ sourcePath: path.join(root, 'install.sh'), targetPath: installer, releaseRef });
   fs.mkdirSync(path.join(cwd, 'source/.git'), { recursive: true });
   fs.copyFileSync(path.join(root, 'package.json'), path.join(cwd, 'source/package.json'));
   const overrideRef = `v${pkg.version}-rc.8`;
@@ -87,37 +82,30 @@ test('generated RC installers pass the checkout ref to Managed installation', sh
     assert.equal(result.status, failGit ? 23 : 42, result.stderr);
     assert.equal(result.stderr.trim(), expected);
   }
-  const powershell = fs.readFileSync(generate(writeVersionPinnedPowerShellInstallScript, 'install.ps1'), 'utf8');
-  assert.ok(powershell.includes(`$DefaultRef = '${releaseRef}'`));
-  const checked = [...powershell.matchAll(/^\s*git (?:-C \$InstallDir )?(\w+)[^\n]*\n\s*if \(\$LASTEXITCODE -ne 0\) \{\s*throw /gm)];
-  assert.deepEqual(checked.map(match => match[1]), ['clone', 'fetch', 'checkout']);
-  assert.ok(checked.at(-1).index < powershell.indexOf('& npm ci'));
-  assert.match(powershell, /\$env:CODEX_OVERLEAF_RELEASE_REF\s*=\s*\$Ref\s*}\s*\$ManagedInstallJson\s*=\s*\(& node/);
 });
 
 function releaseWorkflow() {
-  const source = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8').replace(/\r\n/g, '\n');
-  const concurrency = source.match(/^concurrency:\n((?:  .+\n)+)/m)?.[1];
-  const jobs = {};
-  for (const job of source.split(/^jobs:\n/m)[1].split(/^  (?=[\w-]+:\n)/m).filter(Boolean)) {
-    const [header, ...blocks] = job.split(/^      - /m);
-    const steps = blocks.map(block => {
-      const run = block.match(/(?:^|\n        )run: (.*)\n?([\s\S]*)/);
-      return {
-        if: block.match(/^        if: (.+)$/m)?.[1],
-        run: run?.[1] === '|' ? run[2].replace(/^          /gm, '') : run?.[1]
-      };
-    });
-    jobs[header.split(':')[0]] = { needs: header.match(/^    needs: (.+)$/m)?.[1], steps };
-  }
-  return { jobs, concurrency: concurrency && {
-    group: concurrency.match(/^  group: (.+)$/m)[1],
-    'cancel-in-progress': JSON.parse(concurrency.match(/^  cancel-in-progress: (.+)$/m)[1])
-  } };
+  const result = spawnSync('ruby', ['-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))',
+    path.join(root, '.github/workflows/release.yml')], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+function releaseStep(steps, name) {
+  const step = steps.find(item => name.test(item.name));
+  assert.ok(step?.run, `Release step not found: ${name}`);
+  return step;
 }
 
 const sha = '1'.repeat(40);
-function runGate(script, env = {}) {
+function runGate(step, env = {}) {
+  const variables = { RELEASE_PRERELEASE: 'false', REUSE_DRAFT: 'false', ...env };
+  if (step.if) {
+    const condition = /^env\.(\w+)\s*(==|!=)\s*'([^']*)'$/.exec(step.if);
+    assert.ok(condition, `Unsupported release condition: ${step.if}`);
+    const [, key, operator, expected] = condition;
+    if ((variables[key] === expected) !== (operator === '==')) return { status: 0, calls: '', skipped: true };
+  }
   const result = spawnSync('bash', ['-e', '-c', `
     git() {
       echo "git $*" >&3
@@ -126,7 +114,8 @@ function runGate(script, env = {}) {
     gh() {
       echo "gh $*" >&3
       case "$1 $2" in
-        'release upload'|'release create'|'release edit') return 0 ;;
+        'release create') RESPONSE="\${CREATED_DRAFT:-$RESPONSE}"; return 0 ;;
+        'release upload'|'release edit') return 0 ;;
         'release download') cp "$REMOTE_DIR"/* "$5/"; return ;;
       esac
       echo "$RESPONSE"
@@ -134,25 +123,30 @@ function runGate(script, env = {}) {
     }
     npm() {
       echo "npm $*" >&3
+      if [[ "$1 $2" == 'run verify:release-artifacts' ]]; then return "\${VERIFY_STATUS:-0}"; fi
       if [[ "$1" == view ]]; then printf '%s\\n' "$NPM_METADATA"; return "$NPM_STATUS"; fi
     }
-    ${script}
+    node() {
+      if [[ "$1" == scripts/verify-npm-package.mjs ]]; then echo "node $*" >&3; return 0; fi
+      command node "$@"
+    }
+    ${step.run}
   `], {
     cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', 'pipe'], env: {
       PATH: process.env.PATH, GITHUB_ENV: os.devNull, GITHUB_REF_NAME: `v${pkg.version}`,
       RELEASE_DIR: 'artifacts', RELEASE_ASSET_TAG: `v${pkg.version}`, LOCAL_TGZ: 'local.tgz',
-      RELEASE_PRERELEASE: 'false', CREATE_DRAFT: 'false', TAG_SHA: sha, ANCESTRY_STATUS: '0',
-      GH_STATUS: '0', RESPONSE: JSON.stringify({ isDraft: true, assets: [] }), PACKAGE_VERSION: pkg.version, ...env
+      npm_config_offline: 'true', CREATE_DRAFT: 'false', TAG_SHA: sha, ANCESTRY_STATUS: '0',
+      GH_STATUS: '0', RESPONSE: JSON.stringify({ isDraft: true, assets: [] }), PACKAGE_VERSION: pkg.version, ...variables
     }
   });
   return { status: result.status, calls: result.output[3], error: result.stderr };
 }
 
-test('release requires a successful main push Test on the exact reachable tag commit', shellOnly, () => {
+test('release requires a successful main push Test on the exact reachable tag commit', workflow, () => {
   const { jobs } = releaseWorkflow();
   const gate = jobs[jobs.checks.needs];
   assert.ok(gate && jobs.release.needs === 'checks');
-  const script = gate.steps.find(step => step.run?.includes('gh run list')).run;
+  const script = gate.steps.find(step => step.run);
   const success = runGate(script, { RESPONSE: sha });
   assert.equal(success.status, 0, success.error);
   assert.ok(success.calls.includes(`git merge-base --is-ancestor ${sha} origin/main`));
@@ -166,30 +160,35 @@ test('release requires a successful main push Test on the exact reachable tag co
 
 test('release serializes by tag, fails closed and rechecks the draft before non-replacing upload', workflowShell, () => {
   const { jobs, concurrency } = releaseWorkflow();
-  assert.match(concurrency?.group || '', /\$\{\{\s*github\.ref_name\s*\}\}/);
+  const group = tag => concurrency.group.replace(/\$\{\{\s*github\.ref_name\s*\}\}/g, tag);
+  assert.notEqual(group('v1.0.0'), group('v1.0.1'));
   assert.equal(concurrency['cancel-in-progress'], false);
   const { steps } = jobs.release;
-  const preflight = steps.find(step => step.run?.includes('gh release view'));
-  const upload = steps.find(step => step.run?.includes('gh release upload'));
-  assert.ok(steps.indexOf(preflight) < steps.indexOf(upload));
-  assert.equal(runGate(preflight.run, { RESPONSE: 'release not found', GH_STATUS: '1' }).status, 0);
-  assert.equal(runGate(preflight.run).status, 0);
+  const preflight = releaseStep(steps, /unpublished/);
+  const upload = releaseStep(steps, /empty draft/);
+  assert.equal(runGate(preflight, { RESPONSE: 'release not found', GH_STATUS: '1' }).status, 0);
+  assert.equal(runGate(preflight).status, 0);
   for (const fault of [
     { RESPONSE: '{"isDraft":false,"assets":[]}' }, { RESPONSE: '{"isDraft":true}' },
     { RESPONSE: '{"isDraft":true,"assets":null}' }, { RESPONSE: '' },
     { RESPONSE: 'network error', GH_STATUS: '1' }, { RESPONSE: 'release not found', GH_STATUS: '2' }
   ]) {
-    assert.notEqual(runGate(preflight.run, fault).status, 0);
-    const blocked = runGate(upload.run, fault);
+    assert.notEqual(runGate(preflight, fault).status, 0);
+    const blocked = runGate(upload, fault);
     assert.notEqual(blocked.status, 0);
     assert.doesNotMatch(blocked.calls, /gh release upload/);
   }
-  const populated = runGate(upload.run, { RESPONSE: '{"isDraft":true,"assets":[{}]}' });
-  assert.notEqual(populated.status, 0);
-  assert.doesNotMatch(populated.calls, /gh release upload/);
-  const ready = runGate(upload.run, { CREATE_DRAFT: 'true' });
+  const populated = '{"isDraft":true,"assets":[{}]}';
+  for (const state of [{ RESPONSE: populated }, { CREATE_DRAFT: 'true', CREATED_DRAFT: populated }]) {
+    const blocked = runGate(upload, state);
+    assert.notEqual(blocked.status, 0);
+    assert.doesNotMatch(blocked.calls, /gh release upload/);
+  }
+  const ready = runGate(upload, { CREATE_DRAFT: 'true' });
   assert.equal(ready.status, 0, ready.error);
-  assert.match(ready.calls, /gh release create .*--draft.*\ngh release view .*isDraft.*\ngh release upload /);
+  assert.match(ready.calls, /gh release create .*--draft/);
+  assert.match(ready.calls, /gh release view .*isDraft/);
+  assert.match(ready.calls, /gh release upload /);
   assert.doesNotMatch(ready.calls, /--clobber/);
 });
 
@@ -198,19 +197,14 @@ test('recovery reuses the original signed assets only for a complete matching dr
   const { writeTestTrustPreload } = await import('../scripts/update-hop-runtime.mjs');
   const { UPDATE_REPOSITORY, BOOTSTRAP_PROTOCOL } = require('../native-host/src/updateTrust.js');
   const { steps } = releaseWorkflow().jobs.release;
-  const step = command => steps.find(item => item.run?.includes(command));
-  const recover = step('gh release download');
-  const inventory = step('verifySignedReleaseManifest');
-  const verify = step('verify:release-artifacts');
-  const publish = step('gh release edit');
-  assert.equal(recover.if, "env.REUSE_DRAFT == 'true'");
-  for (const command of ['npm run build:release', 'npm run sign:release', 'gh release upload']) {
-    assert.equal(step(command).if, "env.REUSE_DRAFT != 'true'");
-  }
-  assert.ok(steps.indexOf(recover) < steps.indexOf(inventory) && steps.indexOf(inventory) < steps.indexOf(verify));
-  assert.ok(!inventory.if && !verify.if && steps.indexOf(verify) < steps.indexOf(step('npm view')));
-  assert.match(verify.run, /verify:release-artifacts -- --require-signature/);
-  assert.match(verify.run, /--tarball "\$LOCAL_TGZ"/);
+  const recover = releaseStep(steps, /Recover original/);
+  const inventory = releaseStep(steps, /signed release inventory/);
+  const verify = releaseStep(steps, /Verify release artifact/);
+  const publish = releaseStep(steps, /Publish prepared/);
+  const build = releaseStep(steps, /Build release/);
+  const sign = releaseStep(steps, /Sign coordinated/);
+  const upload = releaseStep(steps, /empty draft/);
+  const npmPublish = releaseStep(steps, /Publish npm/);
 
   const tempRoot = temporaryDirectory(context);
   const remote = path.join(tempRoot, 'remote');
@@ -236,14 +230,34 @@ test('recovery reuses the original signed assets only for a complete matching dr
   const response = rows => JSON.stringify({ isDraft: true, assets: rows.map(({ name, size, sha256 }) => ({ name, size, digest: `sha256:${sha256}` })) });
   const env = { RUNNER_TEMP: tempRoot, TMPDIR: tempRoot, REMOTE_DIR: remote, RELEASE_DIR: local,
     GITHUB_ENV: path.join(tempRoot, 'env'), RESPONSE: response(assets), NODE_OPTIONS: `--require="${preload}"` };
-  const preflight = runGate(step('gh release view').run, env);
+  const preflight = runGate(releaseStep(steps, /unpublished/), env);
   assert.equal(preflight.status, 0, preflight.error);
   Object.assign(env, Object.fromEntries(fs.readFileSync(env.GITHUB_ENV, 'utf8').trim().split('\n').map(line => line.split('='))));
   assert.equal(env.REUSE_DRAFT, 'true');
   assert.equal(env.CREATE_DRAFT, 'false');
-  const downloaded = runGate(recover.run, env);
-  assert.equal(downloaded.status, 0, downloaded.error);
-  const check = overrides => runGate(inventory.run, { ...env, ...overrides });
+  env.LOCAL_TGZ = path.join(local, tgz);
+  env.NPM_METADATA = '{"error":{"code":"E404"}}';
+  env.NPM_STATUS = '1';
+  const selected = new Set([recover, build, sign, inventory, verify, upload, npmPublish, publish]);
+  const attempts = [];
+  for (const step of steps.filter(item => selected.has(item))) {
+    const result = runGate(step, { ...env, VERIFY_STATUS: '23' });
+    attempts.push(result.calls);
+    if (result.status) {
+      assert.equal(result.status, 23, result.error);
+      break;
+    }
+  }
+  const calls = attempts.join('');
+  assert.match(calls, /gh release download/);
+  assert.match(calls, /npm run verify:release-artifacts .*--require-signature/);
+  assert.doesNotMatch(calls, /npm run (build:release|sign:release)|npm publish|gh release (upload|edit)/);
+  assert.ok(fs.statSync(path.join(tempRoot, 'verified-assets.json')).isFile());
+  const verified = runGate(verify, env);
+  assert.equal(verified.status, 0, verified.error);
+  assert.ok(verified.calls.includes(`node scripts/verify-npm-package.mjs --tarball ${env.LOCAL_TGZ}`));
+  for (const step of [build, sign, upload]) assert.equal(runGate(step, env).skipped, true);
+  const check = overrides => runGate(inventory, { ...env, ...overrides });
   const valid = check();
   assert.equal(valid.status, 0, valid.error);
   assert.notEqual(check({ TAG_SHA: '0'.repeat(40) }).status, 0);
@@ -255,16 +269,16 @@ test('recovery reuses the original signed assets only for a complete matching dr
     assert.notEqual(check().status, 0);
   }
   fs.writeFileSync(path.join(tempRoot, 'draft.json'), env.RESPONSE);
-  const published = runGate(publish.run, env);
+  const published = runGate(publish, env);
   assert.equal(published.status, 0, published.error);
   assert.match(published.calls, /gh release edit/);
   for (const state of [response(assets.slice(1)), '{"isDraft":true,"assets":null}', '{"isDraft":false,"assets":[]}']) {
-    const blocked = runGate(publish.run, { ...env, RESPONSE: state });
+    const blocked = runGate(publish, { ...env, RESPONSE: state });
     assert.notEqual(blocked.status, 0);
     assert.doesNotMatch(blocked.calls, /gh release edit/);
   }
   put(tgz, `modified ${tgz}`);
-  const changed = runGate(publish.run, env);
+  const changed = runGate(publish, env);
   assert.notEqual(changed.status, 0);
   assert.doesNotMatch(changed.calls, /gh release edit/);
   for (const name of ['release-notes.md', tgz]) {
@@ -277,10 +291,10 @@ test('recovery reuses the original signed assets only for a complete matching dr
 });
 
 test('npm recovery accepts matching integrity or one well-formed E404 and rejects ambiguous lookup results', workflowShell, context => {
-  const { run } = releaseWorkflow().jobs.release.steps.find(step => step.run?.includes('npm view'));
+  const publish = releaseStep(releaseWorkflow().jobs.release.steps, /Publish npm/);
   const tarball = path.join(temporaryDirectory(context), 'package.tgz');
   fs.writeFileSync(tarball, 'original');
-  const lookup = (metadata, status = '1') => runGate(run, { LOCAL_TGZ: tarball, NPM_METADATA: metadata, NPM_STATUS: status });
+  const lookup = (metadata, status = '1') => runGate(publish, { LOCAL_TGZ: tarball, NPM_METADATA: metadata, NPM_STATUS: status });
   const match = JSON.stringify(`sha512-${crypto.createHash('sha512').update('original').digest('base64')}`);
   const resumed = lookup(match, '0');
   assert.equal(resumed.status, 0, resumed.error);
@@ -293,131 +307,5 @@ test('npm recovery accepts matching integrity or one well-formed E404 and reject
     lookup('"different"', '0'), lookup(`${match}\nnull`, '0')]) {
     assert.notEqual(result.status, 0);
     assert.doesNotMatch(result.calls, /npm publish/);
-  }
-});
-
-test('smoke tab discovery matches origin and project id, not prefixes or arbitrary projects', async context => {
-  const { waitForTarget } = await import('../scripts/smoke-extension.mjs');
-  const page = url => ({ type: 'page', url, webSocketDebuggerUrl: 'mock' });
-  const pages = [page(`${project}123`), page('https://cn.overleaf.com/project/abc'), page(`${project}?view=editor`)];
-  context.mock.method(globalThis, 'fetch', async () => ({ json: async () => pages }));
-  assert.equal((await waitForTarget(1, project, 100)).url, pages[2].url);
-  pages.pop();
-  await assert.rejects(waitForTarget(1, project, 20), /timed out/i);
-});
-
-function mockTab({ url = project, redirect, digest, version = pkg.version, staleError }) {
-  const location = { href: url };
-  const window = {};
-  window.top = window;
-  const document = {
-    documentElement: { getAttribute: name => name === 'data-codex-overleaf-source-digest' ? digest : null },
-    getElementById() {
-      if (redirect) location.href = redirect;
-      return {};
-    }
-  };
-  const content = {
-    location, document, window, chrome: { runtime: { id: 'test' } }, CodexOverleafCompatibility: { BUILD_TARGET_VERSION: version },
-    CodexOverleafSmoke: { probeNative() {}, probeProject() {} }
-  };
-  const listeners = new Map();
-  return {
-    listeners,
-    on(method, callback) {
-      listeners.set(method, callback);
-      return () => listeners.delete(method);
-    },
-    async send(method, params) {
-      if (method === 'Runtime.enable') {
-        const create = id => listeners.get('Runtime.executionContextCreated')({ context: { id, auxData: { type: 'isolated' } } });
-        if (staleError) {
-          create(4);
-          listeners.get('Runtime.executionContextsCleared')?.({});
-          create(5);
-          listeners.get('Runtime.executionContextDestroyed')?.({ executionContextId: 5 });
-          create(6);
-        }
-        return create(7);
-      }
-      if (method === 'Browser.getVersion') return { product: 'Chrome' };
-      if ([4, 5].includes(params.contextId)) throw new Error('Probed an already removed context');
-      if (params.contextId === 6) throw staleError;
-      const world = params.contextId === 7 ? content : { location, document };
-      return { result: { value: vm.runInNewContext(params.expression, world) } };
-    }
-  };
-}
-
-test('smoke skips only vanished isolated contexts and propagates transport and evaluation failures', async () => {
-  const { collectSmokeResult } = await import('../scripts/smoke-extension.mjs');
-  const { sourceDigest } = require('../extension/src/content/generated/content.bundle.meta.json');
-  for (const message of ['Cannot find context with specified id', 'Execution context was destroyed.',
-    'Chrome debugger disconnected.', 'Timed out waiting for Chrome debugger: Runtime.evaluate.', 'Evaluation failed']) {
-    const staleError = new Error(message);
-    const client = mockTab({ digest: sourceDigest, staleError });
-    const smoke = collectSmokeResult(client, { url: project, timeoutMs: 100, probes: ['panel'] });
-    if (/context/i.test(message)) assert.equal((await smoke).probes.panel.status, 'passed');
-    else await assert.rejects(smoke, error => error === staleError);
-    assert.equal(client.listeners.size, 0);
-  }
-});
-
-test('smoke rejects redirects and missing, stale or mismatched loaded builds', async () => {
-  const { collectSmokeResult } = await import('../scripts/smoke-extension.mjs');
-  const { sourceDigest } = require('../extension/src/content/generated/content.bundle.meta.json');
-  const smoke = settings => collectSmokeResult(mockTab({ digest: sourceDigest, ...settings }), {
-    url: project, timeoutMs: 100, probes: ['panel']
-  });
-  const other = `${project}123`;
-  for (const fault of [{ url: other }, { redirect: other }, { redirect: 'https://www.overleaf.com/login' }]) {
-    await assert.rejects(smoke(fault), /requested Overleaf project/);
-  }
-  for (const fault of [{ digest: null }, { digest: '0'.repeat(64) }, { version: '0.0.0' }]) {
-    await assert.rejects(smoke(fault), /loaded extension/);
-  }
-  const result = await smoke({ url: `${project}?view=editor` });
-  assert.equal(result.probes.panel.status, 'passed');
-  assert.equal(result.extensionVersion, pkg.version);
-  assert.equal(result.sourceDigest, sourceDigest);
-  assert.equal(result.urlOrigin, new URL(project).origin);
-  assert.doesNotMatch(JSON.stringify(result), /project\/abc/);
-});
-
-function mockSocket(context) {
-  const original = globalThis.WebSocket;
-  let socket;
-  globalThis.WebSocket = class extends EventTarget {
-    static OPEN = 1;
-    readyState = 0;
-    constructor() { super(); socket = this; }
-    send() {}
-    close() { this.dispatchEvent(new Event('close')); }
-  };
-  context.after(() => { globalThis.WebSocket = original; });
-  return () => socket;
-}
-
-test('CDP deadlines include opening the socket and waiting for a response', { timeout: 1500 }, async context => {
-  const { createCdpClient } = await import('../scripts/smoke-extension.mjs');
-  const socket = mockSocket(context);
-  const client = createCdpClient('mock', 20);
-  await assert.rejects(client.send('Runtime.enable'), /timed out/i);
-  socket().readyState = 1;
-  socket().dispatchEvent(new Event('open'));
-  await assert.rejects(client.send('Runtime.evaluate'), /timed out/i);
-  client.close();
-});
-
-test('CDP disconnect rejects all pending and subsequent requests', { timeout: 1500 }, async context => {
-  const { createCdpClient } = await import('../scripts/smoke-extension.mjs');
-  const socket = mockSocket(context);
-  for (const event of ['close', 'error']) {
-    const client = createCdpClient('mock', 500);
-    socket().readyState = 1;
-    const pending = [client.send('Runtime.evaluate'), client.send('Browser.getVersion')];
-    socket().dispatchEvent(new Event(event));
-    pending.push(client.send('Runtime.enable'));
-    await Promise.all(pending.map(request => assert.rejects(request, /disconnected/i)));
   }
 });

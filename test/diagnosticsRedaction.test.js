@@ -8,6 +8,8 @@ const vm = require('node:vm');
 const AuditRecords = require('../extension/src/shared/auditRecords');
 const PathRedaction = require('../extension/src/shared/pathRedaction');
 const DiagnosticsExport = require('../extension/src/content/diagnosticsExport');
+const Db = require('../extension/src/shared/storageDb');
+const State = require('../extension/src/shared/sessionState');
 
 class CaptureBlob {
   static last;
@@ -386,4 +388,55 @@ test('DiagnosticsExport resolves PathRedaction through the browser module regist
   assert.equal(serialized.includes('server'), false);
   assert.equal(bundle.nativeEnvironment.codex.errorCode, 'vscode://file[REDACTED_LOCAL_PATH] [REDACTED_LOCAL_PATH]');
   assert.equal(bundle.run.errorCode, 'https://example.com/a/b chapters/intro.tex 1/2');
+});
+
+test('diagnostics omit stale hydration and unowned recovered runs while preserving verified history', async () => {
+  const scope = { accountScopeId: 'account-one', projectId: 'project-one' };
+  const stored = Db.buildSessionRecord({ ...scope, id: 'current', runs: [
+    { id: 'active', runProjectId: scope.projectId, runAccountScopeId: scope.accountScopeId, startedAt: '2026-01-01T00:00:00Z' },
+    { id: 'recent', runProjectId: scope.projectId, startedAt: '2026-01-02T00:00:00Z' },
+    { id: 'unrelated', runProjectId: 'project-two' }
+  ] });
+  const recovered = Db.buildSessionRecord({ ...scope, id: 'previous', history: [{ task: 'private', result: 'previous answer' }] });
+  const state = State.normalizePanelState({ activeSessionId: stored.id, sessions: [stored, recovered] });
+  assert.equal(state.sessions[0].accountScopeId, undefined);
+  assert.equal(state.runs[0].runAccountScopeId, undefined);
+  const previous = state.sessions.find(session => session.id === recovered.id).runs[0];
+  assert.ok(previous.id.startsWith('recovered_'));
+  let active = state.runs.find(run => run.id === 'active');
+  let historyScope = { ...scope, accountScopeId: 'account-two' }, bundle, toast, duringRead;
+  const exporter = DiagnosticsExport.create({ AuditRecords, getHistoryScope: () => historyScope,
+    getState: () => state, getCurrentRunView: () => ({ recordId: active.id }), findRunRecord: () => active,
+    getAccountScopeId: () => scope.accountScopeId, getCurrentProjectId: () => scope.projectId,
+    getMirrorFreshness: async () => { duringRead?.(); return {}; }, sendBackgroundNative: async () => ({ ok: false }),
+    getExtensionCompatibilityMetadata: () => ({}), getModelDiscovery: () => ({}), getGovernanceRulesForCurrentProject: () => ({}),
+    document: { body: { append() {} }, createElement: () => ({ click() {}, remove() {} }) },
+    window: { setTimeout() {} }, Blob: class { constructor(parts) { bundle = JSON.parse(parts.join('')); } },
+    URL: { createObjectURL: () => 'blob:test' }, tr: key => key, showPluginToast: message => { toast = message; }
+  });
+  for (const hydration of [historyScope, null, { ...scope, projectId: 'other-project' }, scope]) {
+    historyScope = hydration;
+    if (hydration === scope) duringRead = () => { historyScope = null; };
+    await exporter.exportDiagnosticsBundle();
+    assert.deepEqual(bundle.recentRuns, []);
+    assert.deepEqual(bundle.run, {});
+    assert.equal(toast, 'diagnosticsExportWithoutHistory');
+  }
+  historyScope = scope;
+  duringRead = null;
+  await exporter.exportDiagnosticsBundle();
+  assert.deepEqual(bundle.recentRuns.map(run => run.id), ['recent', 'active']);
+  assert.equal(bundle.run.id, 'active');
+  assert.equal(toast, 'diagnosticsExportDone');
+  active.runAccountScopeId = 'account-two';
+  active.accountScopeId = scope.accountScopeId;
+  await exporter.exportDiagnosticsBundle();
+  assert.deepEqual(bundle.recentRuns.map(run => run.id), ['recent']);
+  assert.equal(bundle.run.id, 'recent');
+  active = previous;
+  Object.assign(state, State.normalizePanelState({ activeSessionId: recovered.id, sessions: [recovered] }));
+  await exporter.exportDiagnosticsBundle();
+  assert.deepEqual(bundle.recentRuns, []);
+  assert.deepEqual(bundle.run, {});
+  assert.equal(toast, 'diagnosticsExportWithoutHistory');
 });

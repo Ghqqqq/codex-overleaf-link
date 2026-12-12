@@ -8,7 +8,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const vm = require('node:vm');
-const { createNetwork, deferred } = require('./_helpers/sharedSessionServiceHarness');
+const { event } = require('./_helpers/sharedSessionServiceHarness');
 const { loadWithDependencies } = require('./helpers/managedUpdateFixture');
 const trust = require('../native-host/src/updateTrust');
 
@@ -17,14 +17,9 @@ const consentKey = 'codex-overleaf-update-consent-v1';
 const tabsKey = 'codex-overleaf-managed-update-tabs-v1';
 const currentVersion = '2.7.7', targetVersion = '2.8.0';
 
-function event() {
-  const listeners = [];
-  return { addListener(listener) { listeners.push(listener); },
-    emit(...args) { for (const listener of listeners) listener(...args); } };
-}
-
 function worker(data, requestNative) {
   const writes = [];
+  const imports = [];
   const chrome = {
     runtime: { id: 'extension', getManifest: () => ({ version: currentVersion, background: { service_worker: 'bootstrap/background.js' } }),
       getURL: file => 'chrome-extension://extension/' + file, onMessage: event(), onConnect: event(), reload() {},
@@ -57,14 +52,47 @@ function worker(data, requestNative) {
     importScripts: (...files) => files.forEach(file => load(file.replace(chrome.runtime.getURL('runtime/'), ''))),
     setTimeout: (callback, delay) => delay < 1000 ? setImmediate(callback) : setTimeout(callback, delay).unref() });
   function load(file) {
+    imports.push(file);
     const filename = path.resolve(__dirname, '../extension', file);
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
   }
   load('bootstrap/updateStatus.js');
   load('src/background.js');
   assert.ok(context.CodexOverleafUpdateCoordinator);
-  return { chrome, data, writes };
+  return { chrome, data, writes, imports, safety: context.CodexOverleafBackgroundUpdateSafety };
 }
+
+test('Managed update assets include the background imports and the standalone migration receiver', async () => {
+  const { managedRuntimeAssets } = await import('../scripts/update-hop-manifest.mjs');
+  const assets = new Set(managedRuntimeAssets(require('../extension/runtime-manifest.json')));
+  const { chrome, imports, safety } = worker({}, async () => ({ ok: false }));
+  const tab = { id: 1, url: 'https://www.overleaf.com/project/test' };
+  const documentId = 'document';
+  const isolated = vm.createContext({ chrome, location: { href: tab.url }, document: { addEventListener() {} }, addEventListener() {} });
+  chrome.scripting = { async executeScript({ files, world, args }) {
+    if (files && world === 'ISOLATED') {
+      for (const file of files) {
+        const relative = file.replace(/^runtime\//, '');
+        imports.push(relative);
+        const filename = path.resolve(__dirname, '../extension', relative);
+        vm.runInContext(fs.readFileSync(filename, 'utf8'), isolated, { filename });
+      }
+    }
+    const result = args ? isolated.CodexOverleafUpdateSafetyReceiver.install(args[0], {
+      UpdateIdle: isolated.CodexOverleafUpdateIdle, PageRpcContract: isolated.CodexOverleafPageRpcContract
+    }) : { url: tab.url };
+    return [{ frameId: 0, documentId, result }];
+  } };
+  chrome.tabs.sendMessage = async (_tabId, message) => ({ ...message, safetyOnly: true });
+  const transaction = { id: 'transaction', sourceVersion: currentVersion, targetVersion, state: 'staged' };
+  const migration = safety.create({ isExecutionLocked: () => true, request: async () => ({ ok: true, result: { transaction } }) });
+  const response = await migration.probe(tab, { transactionId: transaction.id, sourceVersion: currentVersion,
+    targetVersion, expectedState: transaction.state });
+  assert.equal(response.safetyOnly, true);
+  for (const file of imports.filter(file => file.startsWith('src/content/'))) {
+    assert.ok(assets.has(file), `Missing standalone Managed runtime asset: ${file}`);
+  }
+});
 
 async function coordinator(scenario, { interruptedHours, settled, withdrawn, journal, state = {}, simulate } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'col-update-consent-'));
@@ -250,45 +278,3 @@ test('a withdrawn candidate cannot be reauthorized after settlement', async scen
   assert.ok(calls.some(call => call.method === 'update.check'));
   assert.equal(calls.some(call => call.method === 'update.authorize'), false);
 });
-
-for (const failure of ['scan', 'release']) {
-  test(`a local disconnect after lease ${failure} failure drops the review lock but not durable evidence`, async scenario => {
-    const network = createNetwork();
-    scenario.after(() => network.close());
-    const { runtime, storage } = network.chromeApi;
-    const { bridge, scope } = network.client(2);
-    const review = { ...scope, runId: 'run' }, peer = bridge.decorate({});
-    const sender = { id: runtime.id, tab: { id: 1 }, url: 'https://www.overleaf.com/project/' + scope.projectId };
-    const granted = deferred(), disconnected = deferred(), drain = deferred();
-    let dispatch;
-    const port = { name: 'codex-overleaf/shared-session-lock-v1', sender, onMessage: event(), onDisconnect: event(),
-      postMessage(message) { granted.resolve(message.token); }, disconnect() { disconnected.resolve(); } };
-    runtime.onConnect.emit(port);
-    const method = failure === 'scan' ? 'get' : 'remove';
-    const original = storage.local[method];
-    storage.local[method] = async () => { throw new Error('storage unavailable'); };
-    port.onMessage.emit({ type: 'acquire', kind: 'review', scope: review });
-    if (failure === 'release') {
-      const token = await granted.promise;
-      const save = storage.local.set;
-      storage.local.set = async values => { await drain.promise; return save(values); };
-      dispatch = network.service.handle({ method: 'review-dispatched', scope, runId: review.runId, reviewToken: token }, sender);
-      port.onMessage.emit({ type: 'release-review', token });
-    }
-    await disconnected.promise;
-    storage.local[method] = original;
-    if (failure === 'release') {
-      await assert.rejects(peer.withSharedReviewLock(review, assert.fail), { code: 'review_busy' });
-      drain.resolve();
-      await assert.rejects(dispatch, { code: 'storage_lock_lost' });
-      const [lease] = Object.values(network.local);
-      assert.ok(lease.deadlineAt > Date.now());
-      await assert.rejects(peer.withSharedReviewLock(review, assert.fail), { code: 'review_busy' });
-      lease.deadlineAt = Date.now() - 1;
-    }
-    assert.equal(await peer.withSharedReviewLock(review, async () => 'acquired'), 'acquired');
-  });
-}
-
-// scripts/verify-update-boundary.mjs protects the fixed Bootstrap until a migration ships.
-test.todo('B12-5: startup and permission registration contention must not roll back a healthy runtime');

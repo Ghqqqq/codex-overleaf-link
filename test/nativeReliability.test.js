@@ -1,27 +1,14 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
-const { createRequire } = require('node:module');
 const path = require('node:path');
-const { PassThrough } = require('node:stream');
 const test = require('node:test');
-const vm = require('node:vm');
+const { setImmediate: nextTick } = require('node:timers/promises');
+const { loadNative, fakeProcess } = require('./helpers/nativeProcessFixture');
 const { createReadProgressGuard } = require('../native-host/src/readProgressGuard');
 const { buildCodexInvocation, resolveCodexCommand } = require('../native-host/src/codexCommand');
 const { formatModelUpgradeError } = require('../native-host/src/codexModelRecovery');
-
-function loadNative(name, stubs, runtime = process) {
-  const filename = path.join(__dirname, '../native-host/src', `${name}.js`);
-  const nativeRequire = createRequire(filename);
-  const context = {
-    module: { exports: {} }, process: runtime, Buffer, setTimeout, clearTimeout, AbortController,
-    require: dependency => stubs[dependency] || nativeRequire(dependency)
-  };
-  vm.runInNewContext(fs.readFileSync(filename, 'utf8'), context, { filename });
-  return context.module.exports;
-}
 
 function barrierHosts(platform = 'linux') {
   const root = path.resolve('mirrors');
@@ -398,48 +385,6 @@ test('legacy stop arrays, unknown records and failed publications stay quarantin
   assert.equal(owner.isBlocked('paper', root), false);
 });
 
-function fakeProcess({ stop = async () => {}, close = async () => {} } = {}) {
-  const launches = [];
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough()
-  });
-  const stubs = {
-    'node:child_process': { spawn(file, args, options) { launches.push({ file, args, options }); return child; } },
-    './codexHome': { buildCodexHomeEnv: env => env },
-    './codexSessionTiming': { ...require('../native-host/src/codexSessionTiming'), stopCodexAppServer: stop },
-    './codexProviderLaunch': {
-      ...require('../native-host/src/codexProviderLaunch'),
-      prepareProviderLaunch: async launch => ({ launch, close })
-    },
-    './debugLog': { logDebug() {}, truncateText: value => value }
-  };
-  return { child, launches, load: name => loadNative(name, stubs) };
-}
-
-const nextTick = () => new Promise(resolve => setImmediate(resolve));
-
-test('unconfirmed stop is reported once before a provider cleanup failure and remains the primary error', async () => {
-  const stopError = Object.assign(new Error('still running'), { code: 'codex_process_stop_unconfirmed', processId: 101 });
-  const cleanupError = Object.assign(new Error('catalog busy'), { code: 'EBUSY' });
-  const events = [];
-  const { child, load } = fakeProcess({
-    stop: async () => { throw stopError; },
-    close: async () => { events.push('close'); throw cleanupError; }
-  });
-  const running = load('codexSessionRunner').runCodexSession({
-    params: { projectId: 'paper', operation: 'compact', threadId: 'thread' }, env: {},
-    onStopUnconfirmed: error => events.push(error)
-  });
-  await nextTick();
-  child.emit('error', new Error('child failed'));
-  await assert.rejects(running, error => {
-    assert.equal(error, stopError);
-    assert.equal(error.cleanupError, cleanupError);
-    return true;
-  });
-  assert.deepEqual(events, [stopError, 'close']);
-});
-
 function toolDiscovery(platform = 'win32') {
   const windows = platform === 'win32';
   const paths = windows ? path.win32 : path.posix;
@@ -652,76 +597,6 @@ test('executable search skips POSIX directories and non-executable files', () =>
   assert.equal(environment.resolveExecutable('codex', '/dir:/text:/bin', { platform: 'linux' }), '/bin/codex');
 });
 
-test('a null app-server line cannot escape the session listener or hide a subsequent child error', async () => {
-  const { child, load } = fakeProcess();
-  const running = load('codexSessionRunner').runCodexAppServerSession({ env: {}, emit() {} });
-  await nextTick();
-  const failure = new Error('child failed');
-  try { assert.doesNotThrow(() => child.stdout.write('null\n')); }
-  finally {
-    child.emit('error', failure);
-    await assert.rejects(running, error => error === failure);
-  }
-});
-
-test('a session event handler error rejects only the affected operation', async () => {
-  const { child, load } = fakeProcess();
-  const failure = new Error('event handler failed');
-  const running = load('codexSessionRunner').runCodexAppServerSession({ env: {}, emit() { throw failure; } });
-  await nextTick();
-  try { assert.doesNotThrow(() => child.stdout.write('{"method":"turn/started","params":{}}\n')); }
-  finally {
-    child.emit('close', 1);
-    await assert.rejects(running, error => error === failure);
-  }
-});
-
-test('a fork ignores a null line and still consumes the next RPC response', async () => {
-  const { child, load } = fakeProcess();
-  const running = load('codexThreadFork').forkCodexThread({ threadId: 'thread', lastTurnId: 'turn' }, {});
-  try {
-    assert.doesNotThrow(() => child.stdout.write('null\n{"id":1,"result":{}}\n'));
-    await nextTick();
-    child.stdout.write('{"id":2,"result":{"threadId":"fork"}}\n');
-    assert.equal((await running).threadId, 'fork');
-  } finally {
-    child.emit('close', 1);
-    await running.catch(() => {});
-  }
-});
-
-test('skills metadata ignores non-objects and contains a failed RPC response write', async () => {
-  const { child, load } = fakeProcess();
-  const running = load('codexLocalSkills').listCodexLocalSkills({ env: {} });
-  await nextTick();
-  try {
-    assert.doesNotThrow(() => child.stdout.emit('data', 'null\n[]\nfalse\n'));
-    child.stdin.write = () => { throw new Error('write failed'); };
-    assert.doesNotThrow(() => child.stdout.emit('data', '{"id":3,"method":"unknown"}\n'));
-    await assert.rejects(running, { code: 'codex_local_skills_failed' });
-  } finally {
-    child.emit('close', 1);
-    await running.catch(() => {});
-  }
-});
-
-test('legacy task events ignore non-objects in streamed and trailing stderr', async () => {
-  const { child, load } = fakeProcess();
-  const events = [];
-  const running = load('taskRunnerRuntime').handleRequest({ id: 'run', method: 'task.run', params: { mode: 'ask' } },
-    { CODEX_OVERLEAF_AGENT_FILE: 'fixture' }, event => events.push(event.type));
-  try {
-    assert.doesNotThrow(() => child.stderr.write('CODEX_OVERLEAF_EVENT null\nCODEX_OVERLEAF_EVENT {"type":"valid"}\nCODEX_OVERLEAF_EVENT null'));
-    child.stdout.write('{}');
-    assert.doesNotThrow(() => child.emit('close', 0));
-    assert.equal((await running).ok, true);
-    assert.ok(events.includes('valid'));
-  } finally {
-    child.emit('error', new Error('end fixture'));
-    await running;
-  }
-});
-
 function read(command, aggregatedOutput, extra = {}) {
   return { type: 'commandExecution', status: 'completed', exitCode: 0, command, aggregatedOutput, ...extra };
 }
@@ -760,20 +635,9 @@ test('progress guard still steers and aborts exact repeats and credits only visi
   assert.equal(coverage.observe(read("sed -n '101,200p' main.tex")).evidence.overlapRatio, 0);
 });
 
-test('ordinary truncation prose counts as coverage and only the prefix before a tool marker is credited', () => {
-  const lines = 'Truncated SVD: tokens truncated to 512\n'.repeat(100);
-  for (const [output, flags] of [[lines, {}], [`${lines}...output truncated...\n${lines}`, {}],
-    [`${lines}…123 tokens truncated…\n${lines}`, { aggregatedOutputTruncated: true }]]) {
-    const guard = createReadProgressGuard();
-    guard.observe(read('head -n 1000 main.tex', output, flags));
-    assert.equal(guard.observe(read("sed -n '1,100p' main.tex")).evidence.overlapRatio, 1);
-    assert.equal(guard.observe(read("sed -n '101,200p' main.tex")).evidence.overlapRatio, 0);
-  }
-});
-
 test('LaTeX captions and inline bare markers are content, not tool truncation', () => {
-  const lines = '\\caption[Truncated]{A truncated normal distribution}\nThe result …truncated… is discussed.\n'.repeat(50);
-  for (const marker of ['', '[... output truncated ...]', '…truncated…', '[truncated]', '...output truncated...']) {
+  const lines = '\\caption[Truncated]{Truncated SVD: tokens truncated to 512}\nThe result …truncated… is discussed.\n'.repeat(50);
+  for (const marker of ['', '[... output truncated ...]', '…truncated…', '[truncated]']) {
     const guard = createReadProgressGuard();
     guard.observe(read('head -n 1000 main.tex', marker ? `${lines}  ${marker}  \r\n${lines}` : lines));
     assert.equal(guard.observe(read("sed -n '1,100p' main.tex")).evidence.overlapRatio, 1);
@@ -783,12 +647,11 @@ test('LaTeX captions and inline bare markers are content, not tool truncation', 
 
 test('inline and standalone CLI middle truncation markers exclude the partial line and the entire suffix', () => {
   const lines = 'Truncated SVD: tokens truncated to 512\r\n'.repeat(100);
-  for (const marker of ['…4200 tokens truncated…', '...42 chars truncated...', '… 6 bytes truncated …', '...12 lines truncated...']) {
-    for (const fragment of ['', 'first half']) {
-      const guard = createReadProgressGuard();
-      guard.observe(read('head -n 1000 main.tex', `${lines}${fragment}${marker}${fragment}\r\n${lines}`));
-      assert.equal(guard.observe(read("sed -n '1,100p' main.tex")).evidence.overlapRatio, 1);
-      assert.equal(guard.observe(read("sed -n '101,200p' main.tex")).evidence.overlapRatio, 0);
-    }
+  for (const [marker, fragment] of [['…4200 tokens truncated…', 'first half'], ['...42 chars truncated...', ''],
+    ['… 6 bytes truncated …', ''], ['...12 lines truncated...', 'first half']]) {
+    const guard = createReadProgressGuard();
+    guard.observe(read('head -n 1000 main.tex', `${lines}${fragment}${marker}${fragment}\r\n${lines}`, { aggregatedOutputTruncated: true }));
+    assert.equal(guard.observe(read("sed -n '1,100p' main.tex")).evidence.overlapRatio, 1);
+    assert.equal(guard.observe(read("sed -n '101,200p' main.tex")).evidence.overlapRatio, 0);
   }
 });

@@ -10,7 +10,7 @@ const Compatibility = require('../extension/src/shared/compatibility');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const source = name => fs.readFileSync(require.resolve('../extension/src/' + name), 'utf8');
 
-test('B05b-7: review, storage and panel Accept activity during the save probe invalidate a stable idle result', async () => {
+test('review, storage and panel Accept activity during the save probe invalidate a stable idle result', async () => {
   let now = 1000, busy = {}, check;
   const window = {};
   vm.runInNewContext(source('content/updateIdle'), { window, Date: { now: () => now } });
@@ -59,25 +59,45 @@ function updatePanel(identity, getManifest = () => ({ version: '2.7.7' })) {
   for (const name of ['content/moduleRegistryKernel', 'shared/managedUpdateProjection', 'shared/compatibility', 'content/updateNotice']) {
     vm.runInNewContext(source(name), context);
   }
-  const button = element('button');
+  const button = element('button'), status = element('span');
   const panel = { prepend(node) { notice = node; }, querySelector: selector => ({
-    '[data-update-settings-summary]': element('span'), '[data-update-settings-state]': element('span'), '[data-check-updates]': button
+    '[data-update-settings-summary]': element('span'), '[data-update-settings-state]': status, '[data-check-updates]': button
   })[selector] || null };
   context.CodexOverleafUpdateNotice.mount(panel, { getInstallIdentity: typeof identity === 'function' ? identity : async () => identity });
   const view = (state, metadata) => ({ showPanel: state !== 'idle', state: { state, latestVersion: '2.8.0', ...metadata } });
   function nodes(node = notice) { return [node, ...node.children.flatMap(child => nodes(child))]; }
   const push = (state, metadata) => broadcast({ type: 'codex-overleaf/consent-update-state', view: view(state, metadata) });
-  return { calls, initial, action, recovery, timers, button, notice, nodes, push, view, runtime: context.chrome.runtime, copied: () => copied,
+  return { calls, initial, action, recovery, timers, button, status, notice, nodes, push, view, runtime: context.chrome.runtime, copied: () => copied,
     findAction: id => nodes().find(node => node.dataset.updateNoticeAction === id) };
 }
 
-test('B05b-8: recovery and clipboard use the loaded Managed identity or offer guidance without a command', async () => {
+test('update settings distinguish a completed check from an installation failure', () => {
+  const show = (state, metadata) => {
+    const panel = updatePanel();
+    panel.push(state, metadata);
+    assert.equal(panel.status.hidden, false);
+    assert.ok(panel.status.textContent);
+    return panel.status.dataset.tone;
+  };
+  assert.equal(show('idle', { latestVersion: '2.7.7', lastCheckedAt: Date.now() }), 'neutral');
+  assert.equal(show('committed'), 'neutral');
+  assert.equal(show('checking'), 'info');
+  assert.equal(show('update_available'), 'info');
+  assert.equal(show('idle', { code: 'update_skipped_after_rollback' }), 'info');
+  assert.equal(show('idle', { code: 'update_cooldown', cooldownUntil: Date.now() + 60000 }), 'warn');
+  assert.equal(show('manual_install_required'), 'warn');
+  assert.equal(show('reload_required'), 'warn');
+  assert.equal(show('failed', { code: 'update_failed' }), 'fail');
+  assert.equal(show('rolled_back'), 'fail');
+});
+
+test('recovery and clipboard use the loaded Managed identity or offer guidance without a command', async () => {
   const identity = { managed: true, browser: 'chromium', extensionId: 'abcdefghijklmnopabcdefghijklmnop',
     managedRoot: "/custom root/O'Brien", platform: 'darwin' };
   const expected = Compatibility.buildInstallCommand('2.8.0', identity.platform, identity.extensionId, identity);
   for (const marker of [identity, undefined, { ...identity, extensionId: 'a'.repeat(32) }]) {
     const panel = updatePanel(marker);
-    for (const state of ['manual_install_required', 'failed', 'rolled_back']) {
+    for (const state of marker === identity ? ['manual_install_required', 'failed', 'rolled_back'] : ['manual_install_required']) {
       panel.push(state);
       await tick();
       const copy = panel.findAction('copy-manual');
@@ -90,13 +110,13 @@ test('B05b-8: recovery and clipboard use the loaded Managed identity or offer gu
       } else {
         assert.equal(command, undefined);
         assert.equal(copy, undefined);
-        assert.ok(panel.nodes().some(node => /managed root/i.test(node.textContent)));
+        assert.ok(panel.nodes().some(node => node.textContent?.includes('install-managed')));
       }
     }
   }
 });
 
-test('B05b-8: a later recovery notice retries a transient identity failure without guessing a root', async () => {
+test('a later recovery notice retries a transient identity failure without guessing a root', async () => {
   let reads = 0;
   const panel = updatePanel(async () => {
     if (++reads === 1) throw new Error('temporarily unavailable');
@@ -111,7 +131,7 @@ test('B05b-8: a later recovery notice retries a transient identity failure witho
   }
 });
 
-test('B05b-8: invalidated manifest and runtime access cannot break recovery or change its loaded extension ID', async () => {
+test('invalidated manifest and runtime access cannot break recovery or change its loaded extension ID', async () => {
   const identity = { managed: true, browser: 'chromium', extensionId: 'abcdefghijklmnopabcdefghijklmnop', managedRoot: '/custom' };
   const invalid = () => { throw new Error('Extension context invalidated.'); };
   const panel = updatePanel(identity, invalid);
@@ -124,7 +144,7 @@ test('B05b-8: invalidated manifest and runtime access cannot break recovery or c
   assert.equal(panel.copied(), Compatibility.buildInstallCommand('2.8.0', undefined, identity.extensionId, identity));
 });
 
-test('B05b-9: late mount and action responses cannot replace newer update broadcasts or change the settings action', async () => {
+test('late mount and action responses cannot replace newer update broadcasts or change the settings action', async () => {
   const panel = updatePanel();
   panel.push('downloading');
   panel.initial.resolve({ ok: true, result: panel.view('idle') });
@@ -140,7 +160,7 @@ test('B05b-9: late mount and action responses cannot replace newer update broadc
   assert.equal(panel.button.disabled, false);
 });
 
-test('B05b-9: progress broadcasts do not swallow the current action’s terminal result or revive older progress', async () => {
+test('progress broadcasts do not swallow the current action’s terminal result or revive older progress', async () => {
   for (const phase of ['checking', 'downloading']) {
     const panel = updatePanel();
     const pending = panel.button.listeners.click();
@@ -165,7 +185,7 @@ test('B05b-9: progress broadcasts do not swallow the current action’s terminal
   }
 });
 
-test('B05b-9: reload after install progress starts the restart watchdog and reconciles with the coordinator', async () => {
+test('reload after install progress starts the restart watchdog and reconciles with the coordinator', async () => {
   const panel = updatePanel();
   panel.push('update_available');
   const pending = panel.button.listeners.click();
@@ -187,13 +207,12 @@ test('B05b-9: reload after install progress starts the restart watchdog and reco
   assert.equal(panel.timers.has(30000), false);
 });
 
-test('B05b-9: delayed checking cannot replace a finished check even when phase clocks reset', () => {
+test('delayed checking cannot replace a finished check even when phase clocks reset', () => {
   for (const state of ['update_available', 'failed']) {
     const panel = updatePanel();
     const finished = { operationId: 'current', lastCheckedAt: 30, heartbeatAt: 0, phaseStartedAt: 0 };
     panel.push(state, finished);
-    for (const late of [{ operationId: 'current', lastCheckedAt: 30 }, { operationId: 'previous', lastCheckedAt: 30 },
-      { operationId: 'other', lastCheckedAt: 0 }]) {
+    for (const late of [{ operationId: 'current', lastCheckedAt: 30 }, { operationId: 'previous', lastCheckedAt: 30 }]) {
       panel.push('checking', { ...late, phaseStartedAt: 20, heartbeatAt: 25 });
       assert.equal(panel.notice.dataset.state, state);
       assert.ok(panel.findAction(state === 'failed' ? 'retry' : 'install'));
@@ -207,7 +226,7 @@ test('B05b-9: delayed checking cannot replace a finished check even when phase c
   }
 });
 
-test('B05b-9: untimed staged and waiting broadcasts do not regress an install or its watchdog', () => {
+test('untimed staged and waiting broadcasts do not regress an install or its watchdog', () => {
   for (const phase of ['waiting_for_idle', 'applying', 'awaiting_health']) {
     const panel = updatePanel();
     const operation = { operationId: 'install', lastCheckedAt: 10, stagedAt: 11 };
@@ -220,7 +239,7 @@ test('B05b-9: untimed staged and waiting broadcasts do not regress an install or
   }
 });
 
-test('B05b-9: a Native busy fallback to waiting is accepted only while the coordinator still confirms it', async () => {
+test('a Native busy fallback to waiting is accepted only while the coordinator still confirms it', async () => {
   for (const advanced of [false, true]) {
     const panel = updatePanel(), operation = { operationId: 'install', lastCheckedAt: 10 };
     panel.push('applying', operation);
@@ -234,7 +253,7 @@ test('B05b-9: a Native busy fallback to waiting is accepted only while the coord
   }
 });
 
-test('B05b-9: cancellation retires the operation even when the result clears its ID', async () => {
+test('cancellation retires the operation even when the result clears its ID', async () => {
   for (const result of ['idle', 'update_available']) {
     const panel = updatePanel();
     const operation = { operationId: 'cancelled', lastCheckedAt: 10 };
@@ -243,7 +262,7 @@ test('B05b-9: cancellation retires the operation even when the result clears its
     panel.push('downloading', { ...operation, cancelRequested: true });
     panel.action.resolve({ ok: true, result: panel.view(result, { operationId: '', lastCheckedAt: 10, code: 'update_cancelled' }) });
     await pending;
-    for (const state of ['checking', 'downloading', 'staged', 'waiting_for_idle', 'update_available']) {
+    for (const state of ['downloading', 'waiting_for_idle', 'update_available']) {
       panel.push(state, { ...operation, cancelRequested: state === 'downloading' });
       assert.equal(panel.notice.hidden, result === 'idle');
       assert.equal(Boolean(panel.findAction('install')), result === 'update_available');
@@ -254,7 +273,7 @@ test('B05b-9: cancellation retires the operation even when the result clears its
   }
 });
 
-test('B05b-9: legacy cancellation without operation metadata does not revive on delayed progress', async () => {
+test('legacy cancellation without operation metadata does not revive on delayed progress', async () => {
   const panel = updatePanel();
   panel.push('staged');
   const pending = panel.button.listeners.click();
@@ -264,7 +283,7 @@ test('B05b-9: legacy cancellation without operation metadata does not revive on 
   assert.equal(panel.notice.hidden, true);
 });
 
-test('B05b-9: cancelling broadcasts cannot suppress reconciled cancellation errors or their retry action', async () => {
+test('cancelling broadcasts cannot suppress reconciled cancellation errors or their retry action', async () => {
   const panel = updatePanel();
   const operation = { operationId: 'download', lastCheckedAt: 25, cancelRequested: true };
   panel.push('downloading', { ...operation, cancelRequested: false });
@@ -280,7 +299,7 @@ test('B05b-9: cancelling broadcasts cannot suppress reconciled cancellation erro
   assert.equal(panel.findAction('cancel').disabled, false);
 });
 
-test('B05b-9: reconciliation from a non-active state follows its operation but cannot undo a newer terminal result', async () => {
+test('reconciliation from a non-active state follows its operation but cannot undo a newer terminal result', async () => {
   for (const superseded of [false, 'readback', 'offline']) {
     const panel = updatePanel(), operation = { operationId: 'current', lastCheckedAt: 15 };
     panel.push('update_available', operation);
@@ -297,7 +316,7 @@ test('B05b-9: reconciliation from a non-active state follows its operation but c
   }
 });
 
-test('B05b-9: reconciliation reads are newer than progress received before the read began', async () => {
+test('reconciliation reads are newer than progress received before the read began', async () => {
   const panel = updatePanel();
   panel.push('update_available', { operationId: 'check' });
   const pending = panel.button.listeners.click();

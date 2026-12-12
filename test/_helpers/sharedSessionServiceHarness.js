@@ -170,4 +170,4 @@ function createNetwork() {
     close() { for (const pair of ports) pair.front.disconnect(); }
   };
 }
-module.exports = { deferred, createNetwork };
+module.exports = { deferred, createNetwork, event };

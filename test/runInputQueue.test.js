@@ -26,7 +26,7 @@ test('pausing and claiming near the byte limit retain every admitted request thr
     assert.equal(result.ok, true);
     queue = result.queue;
   }
-  assert.equal(Queue.estimateLegacyBytes(queue), 131061);
+  assert.equal(Queue.estimateLegacyBytes(queue), Queue.MAX_QUEUE_BYTES - 11);
   const ids = items => items.map(item => item.id);
   const overflow = Queue.enqueue(queue, { id: 'overflow', text: 'one more' });
   assert.equal(overflow.error?.code, 'queue_too_large');
