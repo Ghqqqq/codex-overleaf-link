@@ -65,11 +65,16 @@ if [ -z "$PACKAGE_VERSION" ]; then
   PACKAGE_VERSION="unknown"
 fi
 
+MANAGED_ARGS=("$@" --json)
 if [ -n "${CODEX_OVERLEAF_EXTENSION_ID:-}" ]; then
-  MANAGED_RESULT="$(node "$INSTALL_DIR/scripts/install-managed.mjs" --extension-id "$CODEX_OVERLEAF_EXTENSION_ID" "$@" --json)"
-else
-  MANAGED_RESULT="$(node "$INSTALL_DIR/scripts/install-managed.mjs" "$@" --json)"
+  MANAGED_ARGS=(--extension-id "$CODEX_OVERLEAF_EXTENSION_ID" "${MANAGED_ARGS[@]}")
 fi
+MANAGED_RESULT="$(
+  if [ "$REF" != main ] || [ -n "${CODEX_OVERLEAF_REF:-}" ]; then
+    export CODEX_OVERLEAF_RELEASE_REF="$REF"
+  fi
+  node "$INSTALL_DIR/scripts/install-managed.mjs" "${MANAGED_ARGS[@]}"
+)"
 
 EXTENSION_DIR="$(printf '%s\n' "$MANAGED_RESULT" | sed -n 's/.*"extensionRoot"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 if [ -z "$EXTENSION_DIR" ]; then

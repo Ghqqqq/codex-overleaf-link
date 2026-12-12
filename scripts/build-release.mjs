@@ -764,7 +764,7 @@ function appendNpmReleaseGuidance(releaseNotes, version) {
     '```\n';
 }
 
-function writeVersionPinnedInstallScript({ sourcePath, targetPath, releaseRef }) {
+export function writeVersionPinnedInstallScript({ sourcePath, targetPath, releaseRef }) {
   const source = fs.readFileSync(sourcePath, 'utf8');
   const patched = source.replace(
     'REF="${CODEX_OVERLEAF_REF:-main}"',
@@ -778,7 +778,7 @@ function writeVersionPinnedInstallScript({ sourcePath, targetPath, releaseRef })
   fs.chmodSync(targetPath, fs.statSync(sourcePath).mode & 0o777);
 }
 
-function writeVersionPinnedPowerShellInstallScript({ sourcePath, targetPath, releaseRef }) {
+export function writeVersionPinnedPowerShellInstallScript({ sourcePath, targetPath, releaseRef }) {
   const source = fs.readFileSync(sourcePath, 'utf8');
   const patched = source.replace(
     "$DefaultRef = 'main'",
