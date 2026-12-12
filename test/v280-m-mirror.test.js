@@ -1,0 +1,428 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const vm = require('node:vm');
+const Mirror = require('../native-host/src/mirrorWorkspace');
+const { computeTextPatches } = require('../native-host/src/textPatch');
+const { hashText } = require('../extension/src/shared/otText');
+const otController = require('../extension/src/content/otWarmMirrorController');
+const mirrorHealth = require('../extension/src/content/mirrorHealth');
+
+function workspace(context) {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'overleaf-mirror-'));
+  context.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  return { rootDir, projectId: '0123456789abcdef01234567' };
+}
+
+test('invalid UTF-8 in a mirror is unsupported, never a replacement write or deletion', async context => {
+  const location = workspace(context);
+  const project = { files: [{ path: 'main.tex', content: 'café' }, { path: 'bom.tex', content: '\uFEFForiginal' }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const target = path.join(workspacePath, 'main.tex');
+  fs.writeFileSync(target, Buffer.from('636166e9', 'hex'));
+  fs.writeFileSync(path.join(workspacePath, 'new.tex'), Buffer.from([0xff]));
+  fs.writeFileSync(path.join(workspacePath, 'bom.tex'), '\uFEFFvalid �');
+  const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed(location);
+  assert.deepEqual(changes.map(change => [change.path, change.content]), [['bom.tex', '\uFEFFvalid �']]);
+  assert.deepEqual(unsupportedChanges.map(change => [change.path, change.type, change.reason, change.detail]), [
+    ['main.tex', 'unsupported-local-file', 'unsupported_non_text_file', 'invalid_utf8'],
+    ['new.tex', 'unsupported-local-file', 'unsupported_non_text_file', 'invalid_utf8']
+  ]);
+  const confirmed = await Mirror.confirmWritebackFiles({ ...location, paths: ['main.tex'],
+    expectedFiles: [{ path: 'main.tex', sha256: hashText('caf�') }] });
+  assert.equal(confirmed.ok, false);
+  project.files[0].content = 'caf�';
+  await Mirror.syncOverleafToMirror({ ...location, project });
+  fs.writeFileSync(target, Buffer.from('636166e9', 'hex'));
+  assert.equal(Mirror.getMirrorStatus(location.projectId, location).exists, false);
+  await Mirror.syncOverleafToMirror({ ...location, project });
+  assert.deepEqual(fs.readFileSync(target), Buffer.from('caf�'));
+});
+
+test('Native patches preserve both code-point boundaries and UTF-16 offsets', () => {
+  for (const prefix of ['Equation:\n', '😀 Equation:\n', 'A long expression with \\']) {
+    for (const replacement of ['𝔹', '🔸']) {
+      const before = prefix + '𝔸', after = prefix + replacement;
+      const patches = computeTextPatches(before, after);
+      let applied = before;
+      for (const patch of patches.slice().reverse()) {
+        assert.equal(before.slice(patch.from, patch.to), patch.expected);
+        assert.ok(patch.expected.includes('𝔸') && patch.insert.includes(replacement));
+        applied = applied.slice(0, patch.from) + patch.insert + applied.slice(patch.to);
+      }
+      assert.equal(applied, after);
+      if (prefix.endsWith('\n')) assert.deepEqual(patches, [
+        { from: prefix.length, to: before.length, expected: '𝔸', insert: replacement }
+      ]);
+    }
+  }
+});
+
+test('Native patches do not trim a shared low surrogate from the suffix', () => {
+  const prefix = '𝔸 Equation:\n';
+  for (const original of ['🛠', '🛠️']) {
+    const before = prefix + original, after = prefix + '🫠';
+    const patches = computeTextPatches(before, after);
+    assert.deepEqual(patches, [{ from: prefix.length, to: before.length, expected: original, insert: '🫠' }]);
+    const [patch] = patches;
+    assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
+  }
+});
+
+async function warmFixture(context, bridge = {}) {
+  const location = workspace(context);
+  const { projectId } = location;
+  const files = [{ path: 'a.tex', content: '10%' }, { path: 'b.tex', content: 'Appendix' }];
+  const full = { id: projectId, files, capabilities: { fullProjectSnapshot: true, method: 'overleaf-zip' } };
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  const status = () => Mirror.getMirrorStatus(projectId, location);
+  const observedAt = Date.now() - 1000;
+  const previousSync = new Date(observedAt - 1000).toISOString();
+  const recent = { ...status(), lastFullSyncAt: previousSync, fullSnapshotStartedAt: previousSync };
+  let currentProject = projectId;
+  let state = { mode: 'ask', experimentalOtByProject: { [projectId]: true } };
+  const timers = new Set(), events = [], receipts = [], prefetches = [];
+  const window = {
+    setTimeout(callback, delay) {
+      const timer = { callback, delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout(timer) { timers.delete(timer); }
+  };
+  async function tick(delay) {
+    const timer = [...timers].find(item => item.delay === delay);
+    assert.ok(timer, `expected timer for ${delay} ms`);
+    timers.delete(timer);
+    timer.callback();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/otWarmMirror'), 'utf8'), {
+    window, Date: class extends Date { static now() { return observedAt; } }
+  });
+  const warm = window.CodexOverleafOtWarmMirror.create({
+    otWarmMirrorController: otController, mirrorHealth, getCurrentProjectId: () => currentProject,
+    getState: () => state, setState: next => { state = next; },
+    getPanel: () => null, getCurrentRunView: () => null, updateProbeStatusOtSuffix() {},
+    getMirrorFreshness: async () => recent, buildSnapshotFileOverlays: project => project.files,
+    normalizeSnapshotPath: value => value, syncCustomInstructionsEditorForProject() {},
+    sanitizeRunProjectSnapshot: project => project,
+    async callPageBridge(method, params) {
+      if (bridge[method]) return bridge[method](params);
+      if (method === 'drainOtEvents') return { events: events.splice(0) };
+      if (method === 'getProjectSnapshot' && params.zipOnly) {
+        prefetches.push(params);
+        return full;
+      }
+      if (method === 'getProjectSnapshot') return { id: projectId, files: [files[1]] };
+      return { ok: true, status: 'observing' };
+    },
+    async sendBackgroundNative({ method, params }) {
+      if (method === 'mirror.sync') return { ok: true, result: await Mirror.syncOverleafToMirror({ ...location, ...params }) };
+      assert.equal(method, 'mirror.patchFiles');
+      const result = await Mirror.patchMirrorFiles({ ...location, ...params });
+      receipts.push(result);
+      return { ok: true, result };
+    }
+  });
+  await warm.syncOtWarmMirrorController();
+  async function capture(file, base, nextContent) {
+    events.push({ path: file.path, baseHash: hashText(base), nextContent, nextHash: hashText(nextContent), observedAt });
+    await tick(receipts.length ? otController.OT_POLL_INTERVAL_MS : 0);
+    assert.equal(warm.getOtWarmMirrorState().patchQueue.length, 1);
+  }
+  return { location, warm, files, full, status, recent, receipts, capture, tick, prefetches,
+    navigate: next => { currentProject = next; },
+    flush: () => tick(otController.OT_PATCH_DEBOUNCE_MS) };
+}
+
+test('run-start pause cannot discard a captured edit and reuse the stale mirror', async context => {
+  const { warm, files, receipts, capture, recent } = await warmFixture(context);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  const admission = await warm.resolveWarmRunStart();
+  assert.equal(admission.useExistingMirror, false);
+  assert.equal(receipts.length, 0);
+  Object.assign(recent, { lastSyncSource: 'writeback-confirm', lastFullSyncAt: new Date().toISOString() });
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+async function pageFixture(context, commitOnStop = false) {
+  const listeners = new Map();
+  let content = '10%';
+  const observer = require('../extension/src/page/overleafRealtimeObserver').create({
+    document: { addEventListener: (type, listener) => listeners.set(type, listener), removeEventListener: type => listeners.delete(type) },
+    getActiveFilePath: () => 'a.tex', readActiveEditorText: () => content, now: () => Date.now() - (commitOnStop ? 0 : 5000)
+  });
+  const fixture = await warmFixture(context, {
+    startOtObserver: observer.start, getOtStatus: observer.getStatus,
+    stopOtObserver() {
+      if (commitOnStop) {
+        listeners.get('input')();
+        content = '30%';
+      }
+      return observer.stop();
+    },
+    drainOtEvents: () => ({ ok: true, events: observer.drainEvents() })
+  });
+  if (!commitOnStop) {
+    content = '30%';
+    listeners.get('input')();
+    assert.equal(observer.getStatus().queuedEventCount, 1);
+    assert.equal(fixture.warm.getOtWarmMirrorState().patchQueue.length, 0);
+  }
+  return { ...fixture, observer };
+}
+
+test('run-start drains edits still in the Page observer before stop clears them', async context => {
+  const { warm, observer } = await pageFixture(context);
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal(observer.getStatus().running, false);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+test('stop samples an editor commit after the final drain and capture-phase input', async context => {
+  const { warm, observer } = await pageFixture(context, true);
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal(observer.getStatus().running, false);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+for (const transition of ['disable', 'restart', 'leave and return', 'switch projects and return']) {
+  test(`an unpolled Page edit prevents stale reuse after OT ${transition}`, async context => {
+    const { warm, observer, full, navigate, recent } = await pageFixture(context);
+    if (transition === 'disable') warm.setExperimentalOtEnabledForProject(full.id, false);
+    if (transition === 'leave and return') {
+      navigate('');
+      warm.clearOtEventPolling({ clearPatchQueue: true });
+      warm.releaseOtWarmMirrorProject(full.id);
+      navigate(full.id);
+    }
+    if (transition === 'switch projects and return') {
+      const otherId = '1123456789abcdef01234567';
+      navigate(otherId);
+      warm.setExperimentalOtEnabledForProject(otherId, true);
+      warm.scheduleMirrorPrefetch({ delayMs: 1 });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(warm.requiresMirrorResync(otherId, recent), false);
+      navigate(full.id);
+    }
+    await warm.syncOtWarmMirrorController();
+    assert.equal(observer.getStatus().queuedEventCount, 0);
+    assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+  });
+}
+
+test('only a clean observer stop permits warm reuse after an empty drain', async context => {
+  const stopped = { status: 'off', lastEventAt: null, lastErrorCode: '' };
+  const { warm } = await warmFixture(context, { stopOtObserver: () => stopped });
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+  await warm.resumeOtWarmMirror();
+  stopped.lastEventAt = new Date().toISOString();
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+test('a failed final Page drain forces resync and still stops the observer', async context => {
+  let stopped = false;
+  const { warm } = await warmFixture(context, {
+    drainOtEvents() { throw new Error('bridge unavailable'); },
+    stopOtObserver() { stopped = true; return { ok: true }; }
+  });
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal(stopped, true);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+test('an in-flight status poll cannot lose edits at run-start', async context => {
+  let resolveStatus;
+  const pending = new Promise(resolve => { resolveStatus = resolve; });
+  let polling = false;
+  const { warm, tick } = await warmFixture(context, { getOtStatus() {
+    if (polling) return { status: 'observing' };
+    polling = true;
+    return pending;
+  } });
+  await tick(0);
+  assert.equal(polling, true);
+  await warm.pauseOtWarmMirror('run-start');
+  resolveStatus({ status: 'observing' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+test('observer overflow blocks ordinary mirror reuse even with an empty drain', async context => {
+  const { warm, tick } = await warmFixture(context, {
+    getOtStatus: () => ({ status: 'unavailable', lastErrorCode: 'ot_queue_limit' })
+  });
+  await tick(0);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+});
+
+test('a successful forced full prefetch clears the resync requirement', async context => {
+  const { warm, full, files, recent, tick, prefetches, capture } = await warmFixture(context);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  files[0].content = '30%';
+  warm.scheduleMirrorPrefetch({ delayMs: 1 });
+  await tick(1);
+  await warm.settleMirrorPrefetchBeforeRun();
+  assert.equal(prefetches[0].force, true);
+  assert.equal(prefetches[0].maxAgeMs, 0);
+  assert.equal(warm.requiresMirrorResync(full.id, recent), false);
+});
+
+test('edit then send before debounce: a full run sync restores observing and normal prefetch', async context => {
+  const { warm, location, full, files, recent, status, capture, tick, prefetches } = await warmFixture(context);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+  files[0].content = '30%';
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  Object.assign(recent, status());
+  await warm.resumeOtWarmMirror('run-settled');
+  assert.equal(warm.getCurrentOtStatus(), 'observing');
+  warm.scheduleMirrorPrefetch({ delayMs: 1 });
+  await tick(1);
+  assert.equal(prefetches[0].force, false);
+  assert.equal(prefetches[0].maxAgeMs, 30000);
+});
+
+test('a full refresh after settlement retires the latch without delaying observation', async context => {
+  const { warm, location, full, files, recent, status, capture } = await warmFixture(context);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  let complete;
+  const refresh = new Promise(resolve => { complete = resolve; });
+  await warm.resumeOtWarmMirror('run-settled', refresh);
+  assert.equal(warm.getCurrentOtStatus(), 'stale');
+  assert.equal(warm.canPollOtWarmMirror(full.id), true);
+  files[0].content = '30%';
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  Object.assign(recent, status());
+  complete('complete');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warm.getCurrentOtStatus(), 'observing');
+  assert.equal(warm.requiresMirrorResync(full.id), false);
+});
+
+test('only a newer complete snapshot counts, including after a later writeback confirmation', async context => {
+  const { warm, location, full, files, recent, status, capture } = await warmFixture(context);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  const newer = new Date().toISOString();
+  assert.equal(warm.requiresMirrorResync(full.id, { ...recent, lastFullSyncAt: newer, fullSnapshotStartedAt: undefined }), true);
+  assert.equal(warm.requiresMirrorResync(full.id, { ...recent, lastFullSyncAt: newer }), true);
+  files[0].content = '30%';
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  const started = status().fullSnapshotStartedAt;
+  assert.ok(Number.isFinite(Date.parse(started)));
+  const confirmation = await Mirror.confirmWritebackFiles({ ...location, paths: ['b.tex'],
+    expectedFiles: [{ path: 'b.tex', sha256: hashText(files[1].content) }] });
+  assert.equal(confirmation.ok, true);
+  Object.assign(recent, status());
+  assert.equal(recent.lastSyncSource, 'writeback-confirm');
+  assert.equal(recent.fullSnapshotStartedAt, started);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+});
+
+test('v2.7.7 Native reads a baseline with fullSnapshotStartedAt without modifying it', async context => {
+  const location = workspace(context);
+  const project = { files: [{ path: 'main.tex', content: '10%' }] };
+  const { baselinePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const baseline = fs.readFileSync(baselinePath, 'utf8');
+  assert.ok(Number.isFinite(Date.parse(JSON.parse(baseline).fullSnapshotStartedAt)));
+  const base = '27e1a541b9acb119d6a891c65aa6f47ccc6c09af';
+  const cwd = path.resolve(__dirname, '..');
+  if (spawnSync('git', ['cat-file', '-e', base], { cwd }).status !== 0) return context.skip('v2.7.7 history unavailable');
+  const legacy = path.join(location.rootDir, 'v2.7.7');
+  for (const file of ['native-host/src/mirrorWorkspace.js', 'native-host/src/nativeHostPlatform.js',
+    'native-host/src/manifest.js', 'native-host/src/projectPathPlatform.js', 'extension/src/shared/staleGuard.js']) {
+    const target = path.join(legacy, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, execFileSync('git', ['show', `${base}:${file}`], { cwd }));
+  }
+  const oldStatus = require(path.join(legacy, 'native-host/src/mirrorWorkspace.js')).getMirrorStatus(location.projectId, location);
+  assert.equal(oldStatus.exists, true);
+  assert.equal(oldStatus.fileCount, 1);
+  assert.equal(oldStatus.lastFullSyncAt, JSON.parse(baseline).lastFullSyncAt);
+  assert.equal(fs.readFileSync(baselinePath, 'utf8'), baseline);
+});
+
+test('the runtime snapshot fallback refuses an otherwise reusable mirror while resync is required', async context => {
+  const { warm, full, recent, files, capture } = await warmFixture(context);
+  const document = { addEventListener() {}, querySelector: () => null };
+  const window = { document, location: { pathname: '/project/' + full.id }, addEventListener() {} };
+  let inert;
+  inert = new Proxy(() => inert, { get: (_target, key) => key === 'then' ? undefined : inert });
+  window.CodexOverleafModuleRegistry = { resolve: () => inert };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/diagnosticsPanel'), 'utf8'), { window });
+  const modules = new Proxy({
+    DiagnosticsPanel: window.CodexOverleafDiagnosticsPanel,
+    ProjectFiles: require('../extension/src/shared/projectFiles'), MirrorHealth: mirrorHealth,
+    OtWarmMirror: { create: () => warm },
+    GlobalPreferencesController: { create: () => ({ initialize: () => new Promise(() => {}) }) },
+    WritebackOrchestrator: { create: () => ({ refreshMirrorReuseFence: async () => null }) },
+    NativeCompatibilityController: { create: () => ({ sendBackgroundNative: async () => ({ ok: true, result: recent }) }) }
+  }, { get: (target, key) => target[key] || inert });
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/contentRuntime'), 'utf8'), {
+    window, document, chrome: { runtime: { id: 'fixture', getManifest: () => ({}), onMessage: { addListener() {} } } },
+    crypto: require('node:crypto').webcrypto, navigator: {}, Blob, URL, TextEncoder, AbortController, setTimeout: () => 1
+  });
+  window.CodexOverleafContentRuntime.init({ modules });
+  const fallback = () => window.__codexOverleafLifecycle.resolveWarmMirrorReuse(full, { mode: 'auto', focusFiles: ['b.tex'] });
+  assert.equal((await fallback()).useExistingMirror, true);
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  assert.equal((await fallback()).useExistingMirror, false);
+});
+
+test('a missing OT baseline prevents Native reuse and writeback confirmation until full sync', async context => {
+  const { location, files, full, status } = await warmFixture(context);
+  const patch = { path: 'new.tex', baseHash: hashText(''), nextContent: 'new' };
+  const result = await Mirror.patchMirrorFiles({ ...location, files: [patch] });
+  assert.equal(result.skippedFiles[0].reason, 'missing_baseline');
+  const confirm = () => Mirror.confirmWritebackFiles({ ...location, paths: ['b.tex'],
+    expectedFiles: [{ path: 'b.tex', sha256: hashText(files[1].content) }] });
+  assert.equal(status().exists, false);
+  assert.equal(status().dirtyReason, 'missing_baseline');
+  assert.deepEqual(await confirm(), { ok: false, reason: 'dirty_mirror' });
+  files.push({ path: patch.path, content: patch.nextContent });
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  assert.equal(status().exists, true);
+  assert.equal((await confirm()).ok, true);
+});
+
+test('a skipped OT hash mismatch blocks ordinary and focused reuse through unrelated success until full sync', async context => {
+  const { location, warm, files, full, status, recent, receipts, capture, flush } = await warmFixture(context);
+  await capture(files[0], '20%', '30%');
+  await flush();
+  assert.equal(receipts[0].skippedFiles[0].reason, 'base_hash_mismatch');
+  const rejected = await warm.resolveWarmRunStart();
+  await capture(files[1], 'Appendix', 'Appendix B');
+  await flush();
+  assert.equal(receipts[1].appliedFiles[0].path, 'b.tex');
+  const statusAfterSuccess = warm.getCurrentOtStatus();
+  files[1].content = 'Appendix B';
+  recent.otFreshFiles = [{ path: 'b.tex', state: 'fresh', observedAt: new Date().toISOString() }];
+  await warm.pauseOtWarmMirror('run-start');
+  const ordinary = await warm.resolveWarmRunStart();
+  const focused = await warm.resolveWarmRunStart({ focusFiles: ['b.tex'] });
+  assert.deepEqual([rejected.useExistingMirror, ordinary.useExistingMirror, focused.useExistingMirror], [false, false, false]);
+  assert.equal(statusAfterSuccess, 'stale');
+  assert.equal(status().exists, false);
+  assert.equal(status().dirtyReason, 'base_hash_mismatch');
+  await Mirror.syncOverleafToMirror({ ...location, project: { files: [files[1]], capabilities: { fullProjectSnapshot: false } } });
+  assert.equal(status().exists, false);
+  files[0].content = '30%';
+  await Mirror.syncOverleafToMirror({ ...location, project: full });
+  Object.assign(recent, status());
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+});

@@ -3052,8 +3052,8 @@
       runCancellationController = null;
       syncComposerSendAvailability();
       activeTurnControl.release(settlement.requestId);
-      if (isExperimentalOtEnabled()) {
-        try { await resumeOtWarmMirror('run-settled'); }
+      if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
+        try { await resumeOtWarmMirror('run-settled', getPendingMirrorRefresh?.()); }
         catch (_error) { updateOtStatusDisplay('unavailable'); }
       }
       if (settlement.requestId) {
@@ -5287,6 +5287,7 @@
   // reach the helpers without having to bootstrap the entire runtime.
   root.__codexOverleafLifecycle = {
     isProjectEditorRoute,
+    resolveWarmMirrorReuse,
     deriveAccountScopeId,
     refreshAccountScopeId,
     settleRunAfterNavigation,
@@ -6013,7 +6014,7 @@
 
     const mirrorStatus = await getMirrorFreshness();
     const mirrorHealth = Modules.MirrorHealth.classifyMirrorHealth(mirrorStatus || {});
-    if (!mirrorStatus?.exists || !mirrorHealth.reusable) {
+    if (!mirrorStatus?.exists || !mirrorHealth.reusable || otWarmMirror.requiresMirrorResync(getCurrentProjectId(), mirrorStatus)) {
       return { useExistingMirror: false, reason: 'mirror_not_fresh', mirrorStatus };
     }
 

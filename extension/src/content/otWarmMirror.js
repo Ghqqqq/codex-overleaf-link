@@ -54,11 +54,14 @@
   let otSyncRequestId = 0;
   let otStartRetryCount = 0;
   let otWarmMirrorProjectId = '';
+  let pageObserverProjectId = '';
   let lastExperimentalOtProjectId = '';
+  const otResyncRequiredAt = new Map();
   let otWarmMirrorState = {
     projectId: '',
     pollTimer: null,
     flushTimer: null,
+    draining: false,
     flushing: false,
     patchQueue: [],
     lastStatus: 'off',
@@ -101,12 +104,19 @@
   // Reset the OT warm-mirror project binding when navigating away, so a stale
   // projectId can't trick the canPollOtWarmMirror check after navigation.
   function releaseOtWarmMirrorProject(prevProjectId) {
+    if (pageObserverProjectId === prevProjectId) discardPageObservation();
     if (otWarmMirrorProjectId === prevProjectId) {
+      otSyncRequestId++;
       otWarmMirrorProjectId = '';
     }
     if (otWarmMirrorState && otWarmMirrorState.projectId === prevProjectId) {
       otWarmMirrorState.projectId = '';
     }
+  }
+
+  function discardPageObservation() {
+    requireOtResync(pageObserverProjectId);
+    pageObserverProjectId = '';
   }
 
   function isExperimentalOtEnabled() {
@@ -278,6 +288,8 @@
     } else {
       clearOtEventPolling({ clearPatchQueue: true });
     }
+    discardPageObservation();
+    if (enabled) pageObserverProjectId = projectId;
     let response;
     try {
       response = enabled ? await callPageBridge('startOtObserver', { projectId }) : await callPageBridge('stopOtObserver', {});
@@ -329,6 +341,8 @@
       return;
     }
     clearOtEventPolling({ clearPatchQueue: true });
+    requireOtResync(projectId);
+    discardPageObservation();
     await callPageBridge('stopOtObserver', {});
     if (isExperimentalOtEnabled()) {
       await syncOtWarmMirrorController();
@@ -347,6 +361,7 @@
     // permanently. failureActive/suspended already prohibit cache reuse.
     updateExperimentalOtToggleControl(isExperimentalOtEnabledForProject(projectId));
     updateOtStatusDisplay('unavailable');
+    discardPageObservation();
     try { await callPageBridge('stopOtObserver', { projectId }); } catch (_error) { /* preserve the original failure */ }
     scheduleOtStartRetry(projectId, requestId);
   }
@@ -389,6 +404,35 @@
     otWarmMirrorState.lastStatus = currentOtStatus;
   }
 
+  function requireOtResync(projectId) {
+    if (!projectId) return;
+    const pendingPrefetch = mirrorPrefetchState.projectId === projectId && mirrorPrefetchState.inFlight;
+    const requireNewerSnapshot = () => otResyncRequiredAt.set(projectId, Date.now());
+    if (!pendingPrefetch) return requireNewerSnapshot();
+    otResyncRequiredAt.set(projectId, Infinity);
+    pendingPrefetch.then(requireNewerSnapshot, requireNewerSnapshot);
+  }
+
+  function hasPendingOtChanges() {
+    return otWarmMirrorState.patchQueue.length || otWarmMirrorState.flushing || otWarmMirrorState.draining;
+  }
+
+  function requiresMirrorResync(projectId, mirrorStatus) {
+    const requiredAt = otResyncRequiredAt.get(projectId);
+    if (Number.isFinite(requiredAt) && mirrorStatus?.exists === true && !mirrorStatus.dirty
+      && Date.parse(mirrorStatus.fullSnapshotStartedAt) > requiredAt && Date.parse(mirrorStatus.lastFullSyncAt) > requiredAt) {
+      clearOtResync(projectId);
+    }
+    return otResyncRequiredAt.has(projectId) || Boolean(otWarmMirrorState.projectId === projectId && hasPendingOtChanges());
+  }
+
+  function clearOtResync(projectId) {
+    otResyncRequiredAt.delete(projectId);
+    if (currentOtStatus === 'stale' && canPollOtWarmMirror(projectId) && !getCurrentRunView() && !otWarmMirrorState.failureActive) {
+      updateOtStatusDisplay('observing');
+    }
+  }
+
   function clearOtEventPolling(options = {}) {
     if (otWarmMirrorState.pollTimer) {
       window.clearTimeout(otWarmMirrorState.pollTimer);
@@ -399,6 +443,7 @@
       otWarmMirrorState.flushTimer = null;
     }
     if (options.clearPatchQueue !== false) {
+      if (hasPendingOtChanges()) requireOtResync(otWarmMirrorState.projectId);
       otWarmMirrorState.patchQueue = [];
     }
   }
@@ -447,6 +492,7 @@
       return { ok: false, skipped: true, reason: pause.reason || 'paused' };
     }
 
+    otWarmMirrorState.draining = true;
     try {
       const statusResponse = await callPageBridge('getOtStatus', { projectId });
       if (!canPollOtWarmMirror(projectId)) {
@@ -468,12 +514,12 @@
       if (!canPollOtWarmMirror(projectId)) {
         return { ok: false, skipped: true, reason: 'project_changed' };
       }
-      if (!isSuccessfulOtBridgeResponse(drainResponse)) {
+      const events = readOtBridgeEvents(drainResponse);
+      if (!events) {
         recordOtFailure(readOtBridgeErrorCode(drainResponse, 'drain_ot_events_failed'), 'observe');
         updateOtStatusDisplay('unavailable');
         return drainResponse;
       }
-      const events = readOtBridgeEvents(drainResponse);
       if (events.length) {
         queueOtPatchEvents(events, projectId);
       }
@@ -484,6 +530,7 @@
       updateOtStatusDisplay('unavailable');
       return { ok: false, error };
     } finally {
+      otWarmMirrorState.draining = false;
       if (canPollOtWarmMirror(projectId) && !getCurrentRunView()) {
         scheduleOtEventPolling(projectId);
       }
@@ -491,6 +538,7 @@
   }
 
   function readOtBridgeEvents(response) {
+    if (!isSuccessfulOtBridgeResponse(response) || ![response, response.events, response.result?.events].some(Array.isArray)) return null;
     return otWarmMirrorController.readOtBridgeEvents(response);
   }
   function readOtBridgeErrorCode(response, fallback) {
@@ -498,6 +546,7 @@
   }
   function recordOtFailure(code, phase) {
     code = otWarmMirrorController.normalizeFailureCode(code);
+    if (phase !== 'start') requireOtResync(otWarmMirrorState.projectId);
     otWarmMirrorState.lastErrorCode = code;
     otWarmMirrorState.failureActive = true;
     otWarmMirrorState.lastFailure = { code, phase, at: Date.now() };
@@ -514,6 +563,7 @@
       clearOtEventPolling({ clearPatchQueue: true });
       otWarmMirrorState.suspended = true;
       updateOtStatusDisplay('inconsistent');
+      discardPageObservation();
       void callPageBridge('stopOtObserver', { projectId }).catch(() => {});
       return;
     }
@@ -621,34 +671,63 @@
 
   async function pauseOtWarmMirror(reason = 'pause') {
     const projectId = getCurrentProjectId();
+    const requestId = otSyncRequestId;
     clearOtEventPolling({ clearPatchQueue: true });
     if (!isExperimentalOtEnabledForProject(projectId)) {
       return { ok: true, skipped: true, reason: 'disabled' };
     }
     ensureOtWarmMirrorStateProject(projectId);
+    otWarmMirrorState.suspended = true;
     otWarmMirrorState.lastErrorCode = reason;
     updateOtStatusDisplay('stale');
+    const pauseStartedAt = Date.now();
+    try {
+      const events = readOtBridgeEvents(await callPageBridge('drainOtEvents', { projectId }));
+      if (!events || events.length) requireOtResync(projectId);
+    } catch {
+      requireOtResync(projectId);
+    }
+    if (getCurrentProjectId() !== projectId || requestId !== otSyncRequestId) {
+      requireOtResync(projectId);
+      return { ok: false, skipped: true, reason: 'project_changed' };
+    }
     try {
       const response = await callPageBridge('stopOtObserver', { projectId, reason });
+      const stopped = response?.result || response;
+      if (stopped?.lastErrorCode || Date.parse(stopped?.lastEventAt) >= pauseStartedAt) requireOtResync(projectId);
       if (!isSuccessfulOtBridgeResponse(response)) {
+        requireOtResync(projectId);
         otWarmMirrorState.lastErrorCode = readOtBridgeErrorCode(response, 'pause_ot_observer_failed');
         updateOtStatusDisplay('unavailable');
+      } else if (requestId === otSyncRequestId && pageObserverProjectId === projectId) {
+        pageObserverProjectId = '';
       }
       return response;
     } catch (error) {
+      requireOtResync(projectId);
       otWarmMirrorState.lastErrorCode = error?.code || error?.message || 'pause_ot_observer_failed';
       updateOtStatusDisplay('unavailable');
       return { ok: false, error };
     }
   }
 
-  async function resumeOtWarmMirror(reason = 'resume') {
+  async function reconcileOtResync(projectId) {
+    if (getCurrentProjectId() !== projectId || !otResyncRequiredAt.has(projectId)) return;
+    const status = await getMirrorFreshness();
+    if (getCurrentProjectId() === projectId) requiresMirrorResync(projectId, status);
+  }
+
+  async function resumeOtWarmMirror(reason = 'resume', pendingMirrorRefresh = null) {
     const projectId = getCurrentProjectId();
-    if (!isExperimentalOtEnabledForProject(projectId)) {
-      return { ok: true, skipped: true, reason: 'disabled' };
+    if (reason === 'run-settled' && pendingMirrorRefresh && otResyncRequiredAt.has(projectId)) {
+      pendingMirrorRefresh.then(() => reconcileOtResync(projectId)).catch(() => {});
     }
     try {
-      return await syncOtWarmMirrorController({ reason });
+      const response = isExperimentalOtEnabledForProject(projectId)
+        ? await syncOtWarmMirrorController({ reason })
+        : { ok: true, skipped: true, reason: 'disabled' };
+      if (reason === 'run-settled') await reconcileOtResync(projectId).catch(() => {});
+      return response;
     } catch (error) {
       otWarmMirrorState.lastErrorCode = error?.code || error?.message || 'resume_ot_observer_failed';
       updateOtStatusDisplay('unavailable');
@@ -657,6 +736,7 @@
   }
 
   function updateOtStatusDisplay(status = currentOtStatus) {
+    if (status === 'observing' && otResyncRequiredAt.has(getCurrentProjectId())) status = 'stale';
     const normalized = otWarmMirrorState.failureActive && status === 'observing' ? 'inconsistent' : normalizeOtStatus(status);
     currentOtStatus = normalized;
     otWarmMirrorState.lastStatus = normalized;
@@ -745,10 +825,11 @@
 
     mirrorPrefetchState.projectId = projectId;
     mirrorPrefetchState.lastAttemptAt = now;
+    const force = otResyncRequiredAt.has(projectId);
     const inFlight = (async () => {
       const project = sanitizeRunProjectSnapshot(await callPageBridge('getProjectSnapshot', {
-        force: false,
-        maxAgeMs: 30000,
+        force,
+        maxAgeMs: force ? 0 : 30000,
         preferLightweight: false,
         allowZipFallback: true,
         allowEditorNavigation: false,
@@ -762,6 +843,9 @@
       }
       if (project?.capabilities?.fullProjectSnapshot !== true) {
         return { ok: false, skipped: true, reason: 'not_full_project' };
+      }
+      if (otResyncRequiredAt.get(projectId) === Infinity) {
+        return { ok: false, skipped: true, reason: 'ot_resync_required' };
       }
       const response = await sendBackgroundNative({
         method: 'mirror.sync',
@@ -779,6 +863,9 @@
       }
       if (getCurrentProjectId() !== projectId) {
         return { ok: false, skipped: true, reason: 'project_changed' };
+      }
+      if (force && project.capabilities.contentComplete !== false && Number.isFinite(otResyncRequiredAt.get(projectId))) {
+        clearOtResync(projectId);
       }
       mirrorPrefetchState.lastSuccessAt = Date.now();
       mirrorPrefetchState.lastError = null;
@@ -832,6 +919,7 @@
     const mode = taskContext.mode || getState()?.mode;
     const mirrorStatus = await getMirrorFreshness();
     if (getCurrentProjectId() !== projectId) return { useExistingMirror: false, reason: 'project_changed' };
+    if (requiresMirrorResync(projectId, mirrorStatus)) return { useExistingMirror: false, reason: 'ot_resync_required', mirrorStatus };
     const otWarmStart = otWarmMirrorController.canUseOtWarmStart({
       enabled: isExperimentalOtEnabled() && !otWarmMirrorState.failureActive,
       focusFiles, focusFilesAreLiteral: true,
@@ -859,6 +947,7 @@
       return { useExistingMirror: false, reason: 'overlay_probe_failed', mirrorStatus };
     }
     if (getCurrentProjectId() !== projectId) return { useExistingMirror: false, reason: 'project_changed' };
+    if (requiresMirrorResync(projectId, mirrorStatus)) return { useExistingMirror: false, reason: 'ot_resync_required', mirrorStatus };
     const fileOverlays = buildSnapshotFileOverlays(overlayProject, focusFiles).filter(file =>
       !otWarmStart.ok || focusFiles.some(path => normalizeSnapshotPath(path) === normalizeSnapshotPath(file.path)));
     if (!fileOverlays.length) return { useExistingMirror: false, reason: 'missing_current_overlay', mirrorStatus };
@@ -960,6 +1049,7 @@
       return;
     }
     clearOtEventPolling({ clearPatchQueue: true });
+    discardPageObservation();
     otWarmMirrorProjectId = projectId;
     otSyncRequestId++;
     callPageBridge('stopOtObserver', {}).then(response => {
@@ -998,6 +1088,7 @@
       normalizeOtStatus,
       scheduleMirrorPrefetch,
       settleMirrorPrefetchBeforeRun,
+      requiresMirrorResync,
       resolveWarmRunStart,
       prepareMirrorStaleRetry
     };

@@ -62,11 +62,18 @@ function computeNaturalGroupPatches(group) {
   return computeSentenceAlignedPatches(group);
 }
 
+function splitsSurrogatePair(text, offset) {
+  return offset > 0 && text.codePointAt(offset - 1) > 0xffff;
+}
+
 function computeSingleTextPatch(oldValue, newValue, offset = 0) {
   let prefixLength = 0;
   const sharedLength = Math.min(oldValue.length, newValue.length);
   while (prefixLength < sharedLength && oldValue[prefixLength] === newValue[prefixLength]) {
     prefixLength += 1;
+  }
+  if (splitsSurrogatePair(oldValue, prefixLength) || splitsSurrogatePair(newValue, prefixLength)) {
+    prefixLength -= 1;
   }
 
   let oldEnd = oldValue.length;
@@ -78,6 +85,10 @@ function computeSingleTextPatch(oldValue, newValue, offset = 0) {
   ) {
     oldEnd -= 1;
     newEnd -= 1;
+  }
+  if (splitsSurrogatePair(oldValue, oldEnd) || splitsSurrogatePair(newValue, newEnd)) {
+    oldEnd += 1;
+    newEnd += 1;
   }
 
   return {
@@ -752,7 +763,7 @@ function splitTextTokens(text) {
           index += 1;
         }
       } else if (index < text.length) {
-        index += 1;
+        index += text.codePointAt(index) > 0xffff ? 2 : 1;
       }
     } else if (CJK_TOKEN_CHAR.test(char)) {
       index += 1;
