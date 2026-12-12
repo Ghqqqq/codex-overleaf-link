@@ -5,10 +5,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { logDebug } = require('./debugLog');
+const { isAbsoluteExecutablePath } = require('./codexCommand');
 const {
   buildCodexRuntimeIdentity,
   discoverCodexCandidates,
+  executableExtensions,
   getCodexRuntimeIdentityFromEnv,
+  isExecutableFile,
+  resolveCodexPath,
   serializeCodexRuntimeIdentity
 } = require('./codexRuntimeIdentity');
 
@@ -73,16 +77,19 @@ const codexRuntimeRefreshCache = new Map();
 
 function getCodexRuntimeRefreshContext(baseEnv, options) {
   const runtimeOptions = { ...options, platform: getNativeRuntimePlatform({ ...options, env: baseEnv }) };
-  const previous = getCodexRuntimeIdentityFromEnv(baseEnv);
-  const selectedPath = previous.selected?.path || String(baseEnv.CODEX_OVERLEAF_CODEX_PATH || '');
-  const pinned = previous.selectedBy === 'explicit-path'
+  const previous = getCodexRuntimeIdentityFromEnv(baseEnv, runtimeOptions.platform);
+  const selectedPath = previous.pinnedPath || previous.selected?.path || String(baseEnv.CODEX_OVERLEAF_CODEX_PATH || '');
+  const pinned = Boolean(previous.pinnedPath) || previous.selectedBy === 'explicit-path'
     || (previous.selectedBy === 'legacy-path' && Boolean(selectedPath));
   const pathValue = mergePathSegments([
     ...getPathValues(baseEnv, runtimeOptions),
     ...getDefaultPathSegments(baseEnv, runtimeOptions)
   ], runtimeOptions);
   const candidates = discoverCodexCandidates(pathValue, { ...runtimeOptions, env: baseEnv });
-  const paths = [...new Set([selectedPath, ...candidates].filter(Boolean))];
+  const selectedFile = resolveCodexPath(selectedPath, baseEnv, runtimeOptions.platform, {
+    pathValue, delimiter: runtimeOptions.delimiter, fs
+  });
+  const paths = [...new Set([selectedFile, ...candidates].filter(Boolean))];
   const signatures = paths.map(candidate => {
     try {
       const resolved = fs.realpathSync(candidate);
@@ -290,19 +297,14 @@ function mergePathSegments(values, options = {}) {
 
 function resolveExecutable(name, pathValue, options = {}) {
   const delimiter = getPathDelimiter(options);
+  const platform = getNativeRuntimePlatform(options);
   const executableNames = getExecutableCandidates(name, options);
-  for (const directory of splitPathValue(pathValue, delimiter)) {
-    if (!directory) {
-      continue;
-    }
+  for (const segment of splitPathValue(pathValue, delimiter)) {
+    const directory = segment.trim();
+    if (!isAbsoluteExecutablePath(directory, platform)) continue;
     for (const executableName of executableNames) {
       const candidate = path.join(directory, executableName);
-      try {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return candidate;
-      } catch {
-        // Keep searching PATH.
-      }
+      if (isExecutableFile(candidate, platform, fs)) return candidate;
     }
   }
   return '';
@@ -396,6 +398,10 @@ function splitPathValue(value, delimiter) {
 }
 
 function getExecutableCandidates(name, options = {}) {
+  if (name.toLowerCase() === 'codex') {
+    return executableExtensions(options.env || process.env, getNativeRuntimePlatform(options))
+      .map(extension => `${name}${extension}`);
+  }
   const candidates = [name];
   if (getNativeRuntimePlatform(options) !== 'win32' || path.extname(name)) {
     return candidates;

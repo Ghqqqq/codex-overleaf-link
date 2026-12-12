@@ -30,7 +30,7 @@ const {
 const { createSubagentBroker } = require('./subagentBroker');
 const { createNativeSubagentObserver } = require('./subagentTelemetry');
 const { prepareBinaryAssetChanges } = require('./nativeAssetTransfer');
-const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexCommand');
+const { buildCodexInvocation, resolveCodexCommand } = require('./codexCommand');
 const { applyProviderEnvironment, buildProviderConfigArgs, prepareProviderLaunch } = require('./codexProviderLaunch');
 const { createReadProgressController, createRunEventScope } = require('./readProgressGuard');
 const {
@@ -52,7 +52,14 @@ const { isAntigravityThreadId, runAntigravitySession } = require('./antigravityR
 async function runCodexSession({ params = {}, env = process.env, emit = () => {}, rootDir, executeCodex, providerLaunch, signal, onControlReady, onStopUnconfirmed, onProcessStarted } = {}) {
   throwIfAborted(signal);
   const isAntigravity = params?.providerSelection?.providerId === 'antigravity';
-  const defaultExecutor = isAntigravity ? runAntigravitySession : runCodexAppServerSession;
+  const reportedStops = new WeakSet();
+  const reportStop = error => {
+    if (reportedStops.has(error)) return;
+    reportedStops.add(error);
+    onStopUnconfirmed?.(error);
+  };
+  const defaultExecutor = isAntigravity ? runAntigravitySession
+    : input => runCodexAppServerSession({ ...input, onStopUnconfirmed: reportStop });
   if (params.operation === 'compact') {
     if (isAntigravity || isAntigravityThreadId(params.threadId)) {
       throw Object.assign(new Error('Context compaction is not supported for Antigravity sessions.'), {
@@ -72,7 +79,7 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
         providerLaunch, env, emit, signal, onControlReady, onProcessStarted
       });
     } catch (error) {
-      if (error?.code === 'codex_process_stop_unconfirmed') onStopUnconfirmed?.(error);
+      if (error?.code === 'codex_process_stop_unconfirmed') reportStop(error);
       throw error;
     }
     throwIfAborted(signal);
@@ -82,7 +89,7 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
   }
   if (params.writingStyleBuild) {
     return WritingStyleRuntime.build({
-      params, env, signal, providerLaunch, onControlReady, onStopUnconfirmed,
+      params, env, signal, providerLaunch, onControlReady, onStopUnconfirmed: reportStop,
       execute: createRecoveringStyleRunner({
         execute: input => (executeCodex || defaultExecutor)({ ...input, onProcessStarted }),
         env, emit, locale: params.locale
@@ -179,7 +186,7 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     catch (error) {
       if (error?.code === 'codex_process_stop_unconfirmed') {
         unconfirmedStopError = error;
-        onStopUnconfirmed?.(error);
+        reportStop(error);
       }
       throw error;
     }
@@ -701,10 +708,26 @@ function supportsReasoningSummary(model) {
 
 async function runCodexAppServerSession(input) {
   const prepared = await prepareProviderLaunch(input.providerLaunch, { signal: input.signal });
+  let primaryError;
   try {
     return await runCodexAppServerProcess({ ...input, providerLaunch: prepared.launch });
+  } catch (error) {
+    primaryError = error;
+    if (error?.code === 'codex_process_stop_unconfirmed') {
+      try { input.onStopUnconfirmed?.(error); }
+      catch (failure) {
+        if (Object.isExtensible(error)) error.stopBarrierPersistenceError = failure?.message;
+      }
+    }
+    throw error;
   } finally {
-    await prepared.close();
+    try { await prepared.close(); }
+    catch (cleanupError) {
+      if (!primaryError) throw cleanupError;
+      if (Object.isExtensible(primaryError) && !Object.hasOwn(primaryError, 'cleanupError')) {
+        Object.defineProperty(primaryError, 'cleanupError', { value: cleanupError });
+      }
+    }
   }
 }
 
@@ -730,9 +753,9 @@ function runCodexAppServerProcess(input) {
       return;
     }
 
-    const child = spawn(codexCommand, buildCodexAppServerArgs(input), {
-      env: childEnv,
-      shell: shouldUseShellForCommand(codexCommand, childEnv),
+    const invocation = buildCodexInvocation(codexCommand, buildCodexAppServerArgs(input), childEnv);
+    const child = spawn(invocation.command, invocation.args, {
+      ...invocation.options,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe']
     });
@@ -959,6 +982,11 @@ function runCodexAppServerProcess(input) {
 
     function handleMessage(line) {
       if (settled) return;
+      try { dispatchMessage(line); }
+      catch (error) { fail(error); }
+    }
+
+    function dispatchMessage(line) {
       let message;
       try {
         message = JSON.parse(line);
@@ -970,6 +998,7 @@ function runCodexAppServerProcess(input) {
         return;
       }
 
+      if (!message || typeof message !== 'object' || Array.isArray(message)) return;
       if (Object.prototype.hasOwnProperty.call(message, 'id') &&
         (Object.prototype.hasOwnProperty.call(message, 'result') || message.error)) {
         const pendingRequest = pending.get(message.id);

@@ -7,6 +7,11 @@ const DEFAULT_OVERLAP_RATIO = 0.85;
 const DEFAULT_REDUNDANT_STREAK = 2;
 const DEFAULT_POST_STEER_REDUNDANT_STREAK = 2;
 const DEFAULT_MIN_RANGE_LINES = 20;
+const TRUNCATED_OUTPUT = new RegExp([
+  /(?:\.{3}|…|\[)[ \t]*\d+[ \t]+(?:tokens?|chars?|characters?|bytes?|lines?)[ \t]+truncated[ \t]*(?:\.{3}|…|\])/.source,
+  /^[ \t]*(?:\.{3}|…)[ \t]*(?:output[ \t]+)?truncated[ \t]*(?:\.{3}|…)[ \t]*$/.source,
+  /^[ \t]*\[[ \t]*(?:(?:\.{3}|…)[ \t]*)?(?:output[ \t]+)?truncated[ \t]*(?:(?:\.{3}|…)[ \t]*)?\][ \t]*$/.source
+].join('|'), 'im');
 
 function buildReadProgressRules() {
   return [
@@ -104,10 +109,11 @@ function createReadProgressGuard(options = {}) {
         if (rangeLines >= settings.minRangeLines && overlapRatio >= settings.overlapRatio) {
           redundant = true;
         }
-        coverageByFile.set(
-          inspection.fileKey,
-          mergeInterval(intervals, inspection.range.startLine, inspection.range.endLine)
-        );
+        const returnedLines = countReturnedLines(item, rangeLines);
+        if (returnedLines) {
+          const startLine = inspection.range.startLine;
+          coverageByFile.set(inspection.fileKey, mergeInterval(intervals, startLine, startLine + returnedLines - 1));
+        }
       }
 
       if (redundant) {
@@ -318,6 +324,18 @@ function normalizeCommandSignature(command, workspacePath) {
     value = value.split(path.resolve(workspacePath)).join('<workspace>');
   }
   return value;
+}
+
+function countReturnedLines(item, limit) {
+  let output = item.aggregatedOutput ?? item.output;
+  if (!output || typeof output !== 'string') return 0;
+  const marker = output.search(TRUNCATED_OUTPUT);
+  if (marker >= 0) output = output.slice(0, output.lastIndexOf('\n', marker) + 1);
+  else if (item.truncated === true || item.outputTruncated === true || item.aggregatedOutputTruncated === true) return 0;
+  if (!output) return 0;
+  let count = output.endsWith('\n') ? 0 : 1;
+  for (let index = output.indexOf('\n'); index >= 0 && count < limit; index = output.indexOf('\n', index + 1)) count++;
+  return count;
 }
 
 function countOverlapLines(intervals, startLine, endLine) {
