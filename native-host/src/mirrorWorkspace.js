@@ -8,6 +8,7 @@ const { assertProjectPathsForPlatform } = require('./projectPathPlatform');
 const { assessDocumentProvenance } = require('../../extension/src/shared/staleGuard');
 
 const BASELINE_FILE = 'baseline.json';
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const MAX_BINARY_FILE_BYTES = 10 * 1024 * 1024;
 const NATIVE_OUTPUT_LIMIT_BYTES = 1024 * 1024;
 const SAFE_INLINE_BINARY_CHANGE_BYTES = 512 * 1024;
@@ -77,6 +78,7 @@ function getDefaultMirrorRoot(options = {}) {
 }
 
 async function syncOverleafToMirror({ projectId, project, rootDir, evidenceProjectId }) {
+  const fullSnapshotStartedAt = new Date().toISOString();
   const mirror = getProjectMirror(projectId, { rootDir });
   const normalized = normalizeProjectFilesDetailed(project?.files || []);
   const files = normalized.files;
@@ -169,9 +171,12 @@ async function syncOverleafToMirror({ projectId, project, rootDir, evidenceProje
     ...previous,
     projectKey: mirror.projectKey,
     capturedAt: completeContents ? now : (previous.capturedAt || ''),
+    ...(completeContents ? { fullSnapshotStartedAt } : {}),
     lastFullSyncAt: completeContents ? now : previous.lastFullSyncAt,
     lastPartialSyncAt: completeContents ? previous.lastPartialSyncAt : now,
     lastSyncSource: fullProjectSnapshot ? (project?.capabilities?.method || 'snapshot') : previous.lastSyncSource,
+    otResyncRequired: !completeContents && previous.otResyncRequired === true,
+    lastOtErrorCode: completeContents ? '' : previous.lastOtErrorCode || '',
     lastFileCount: files.length,
     dirty: unreadPaths.size > 0 || (!completeContents && (previous.dirty === true || previousCoverageUnknown)),
     dirtyReason: unreadPaths.size ? 'snapshot_content_unavailable' : completeContents ? ''
@@ -223,7 +228,7 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
   const baseline = readBaseline(mirror.baselinePath);
   const baselineByPath = new Map((baseline.files || []).map(file => [file.path, file]));
   const unreadPaths = new Set((baseline.unreadFiles || []).map(file => file.path));
-  const currentPaths = listWorkspaceFiles(mirror.workspacePath);
+  const currentPaths = new Set(listWorkspaceFiles(mirror.workspacePath));
   const currentByPath = new Map();
   const unsupportedChanges = [];
 
@@ -307,8 +312,15 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
       });
       continue;
     }
-    const content = fs.readFileSync(target, 'utf8');
-    currentByPath.set(filePath, content);
+    const bytes = fs.readFileSync(target);
+    try {
+      currentByPath.set(filePath, UTF8_DECODER.decode(bytes));
+    } catch {
+      unsupportedChanges.push({
+        type: 'unsupported-local-file', path: filePath, reason: 'unsupported_non_text_file',
+        detail: 'invalid_utf8', size: stat.size, previousExists: Boolean(previous), previousKind: previous?.kind || ''
+      });
+    }
   }
 
   const changes = [];
@@ -342,14 +354,14 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
 
   for (const [filePath, previous] of baselineByPath) {
     if (unreadPaths.has(filePath)) {
-      if (!currentPaths.includes(filePath)) {
+      if (!currentPaths.has(filePath)) {
         unsupportedChanges.push({ type: 'unsupported-local-file', path: filePath,
           reason: 'snapshot_content_unavailable', previousExists: true, previousKind: previous.kind });
       }
       continue;
     }
     if (previous.kind === 'binary') {
-      if (!currentByPath.has(filePath) && !currentPaths.includes(filePath)) {
+      if (!currentPaths.has(filePath)) {
         unsupportedChanges.push({
           type: 'unsupported-local-file',
           path: filePath,
@@ -361,7 +373,7 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
       }
       continue;
     }
-    if (!currentByPath.has(filePath)) {
+    if (!currentPaths.has(filePath)) {
       changes.push({
         type: 'delete',
         path: filePath,
@@ -567,10 +579,7 @@ function workspaceFileMatchesBaseline(target, baselineFile = {}) {
   if (!fs.existsSync(target)) {
     return false;
   }
-  if (baselineFile.kind === 'binary') {
-    return hashBytes(fs.readFileSync(target)) === baselineFile.hash;
-  }
-  return hashText(fs.readFileSync(target, 'utf8')) === baselineFile.hash;
+  return hashBytes(fs.readFileSync(target)) === baselineFile.hash;
 }
 
 function mergePartialBaselineFiles(previousFiles, overlayFiles) {
@@ -747,6 +756,7 @@ function getMirrorStatus(projectId, options = {}) {
   const baseline = readBaseline(mirror.baselinePath);
   const unreadContents = (baseline.unreadFiles || []).length > 0;
   const coverageUnknown = hasUnverifiedPageBaseline(baseline);
+  const otResyncReason = baseline.otResyncRequired === true ? baseline.lastOtErrorCode || 'ot_resync_required' : '';
   if (!baseline.lastFullSyncAt) {
     return {
       exists: false,
@@ -758,14 +768,14 @@ function getMirrorStatus(projectId, options = {}) {
       lastPartialSyncAt: baseline.lastPartialSyncAt || '',
       lastSyncSource: baseline.lastSyncSource || '',
       lastFileCount: Number.isFinite(Number(baseline.lastFileCount)) ? Number(baseline.lastFileCount) : (baseline.files || []).length,
-      dirty: unreadContents || coverageUnknown || baseline.dirty === true,
+      dirty: unreadContents || coverageUnknown || baseline.dirty === true || Boolean(otResyncReason),
       dirtyReason: unreadContents ? 'snapshot_content_unavailable'
-        : coverageUnknown ? 'snapshot_inventory_unverified' : baseline.dirtyReason || '',
+        : coverageUnknown ? 'snapshot_inventory_unverified' : baseline.dirtyReason || otResyncReason,
       workspacePath: mirror.workspacePath,
       ...buildOtStatusFields(baseline, false)
     };
   }
-  if (unreadContents || coverageUnknown || baseline.dirty === true) {
+  if (unreadContents || coverageUnknown || baseline.dirty === true || otResyncReason) {
     return {
       exists: false,
       projectKey: mirror.projectKey,
@@ -778,7 +788,7 @@ function getMirrorStatus(projectId, options = {}) {
       lastFileCount: Number.isFinite(Number(baseline.lastFileCount)) ? Number(baseline.lastFileCount) : (baseline.files || []).length,
       dirty: true,
       dirtyReason: unreadContents ? 'snapshot_content_unavailable'
-        : coverageUnknown ? 'snapshot_inventory_unverified' : baseline.dirtyReason || 'dirty_mirror',
+        : coverageUnknown ? 'snapshot_inventory_unverified' : baseline.dirtyReason || otResyncReason || 'dirty_mirror',
       workspacePath: mirror.workspacePath,
       ...buildOtStatusFields(baseline, false)
     };
@@ -829,6 +839,7 @@ function getMirrorStatus(projectId, options = {}) {
     ageMs: Math.max(0, ageMs),
     baselineCapturedAt: lastFullSyncAt,
     lastFullSyncAt,
+    ...(baseline.fullSnapshotStartedAt ? { fullSnapshotStartedAt: baseline.fullSnapshotStartedAt } : {}),
     lastPartialSyncAt: baseline.lastPartialSyncAt || '',
     lastSyncSource: baseline.lastSyncSource || '',
     lastFileCount: Number.isFinite(Number(baseline.lastFileCount)) ? Number(baseline.lastFileCount) : (baseline.files || []).length,
@@ -983,7 +994,7 @@ async function confirmWritebackFiles({ projectId, paths, expectedFiles, rootDir 
   if (!baseline.lastFullSyncAt) {
     return { ok: false, reason: 'no_baseline' };
   }
-  if (baseline.dirty === true) {
+  if (baseline.dirty === true || baseline.otResyncRequired === true) {
     return { ok: false, reason: 'dirty_mirror' };
   }
   const filesByPath = new Map((baseline.files || []).map(file => [file.path, file]));
@@ -1026,7 +1037,7 @@ async function confirmWritebackFiles({ projectId, paths, expectedFiles, rootDir 
     }
     let content;
     try {
-      content = fs.readFileSync(target, 'utf8');
+      content = UTF8_DECODER.decode(fs.readFileSync(target));
     } catch (error) {
       return { ok: false, reason: 'workspace_read_failed', path: normalizedPath };
     }
@@ -1061,7 +1072,7 @@ async function patchMirrorFiles({ projectId, files, rootDir, source = 'ot' }) {
   const skippedFiles = [];
   const patchSource = typeof source === 'string' && source ? source : 'ot';
   let lastOtPatchAt = baseline.lastOtPatchAt || '';
-  let lastOtErrorCode = '';
+  let lastOtErrorCode = baseline.otResyncRequired === true ? baseline.lastOtErrorCode || '' : '';
   let patchBatchAt = '';
   const references = baselineTextReferences(baseline);
   for (const patch of Array.isArray(files) ? files : []) {
@@ -1179,6 +1190,7 @@ async function patchMirrorFiles({ projectId, files, rootDir, source = 'ot' }) {
       ...baseline,
       lastOtPatchAt,
       lastOtErrorCode,
+      otResyncRequired: baseline.otResyncRequired === true || skippedFiles.length > 0,
       files: mergePatchedBaselineFiles(baseline.files || [], patchedFilesByPath)
     });
   }
@@ -1305,14 +1317,7 @@ function verifyWorkspaceMatchesBaseline(workspacePath, baselineFiles = []) {
     if (!isSafeWorkspaceWriteTarget(workspacePath, target)) {
       return { ok: false, reason: 'unsafe_path', path: file.path };
     }
-    if (file.kind === 'binary') {
-      if (hashBytes(fs.readFileSync(target)) !== file.hash) {
-        return { ok: false, reason: 'workspace_mismatch', path: file.path };
-      }
-      continue;
-    }
-    const content = fs.readFileSync(target, 'utf8');
-    if (hashText(content) !== file.hash) {
+    if (hashBytes(fs.readFileSync(target)) !== file.hash) {
       return { ok: false, reason: 'workspace_mismatch', path: file.path };
     }
   }

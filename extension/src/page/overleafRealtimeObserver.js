@@ -81,6 +81,7 @@
     }
 
     function stop() {
+      if (running) handleEditorInput();
       detachDocumentListeners();
       clearQueuedEvents();
       lastContent = '';
@@ -145,6 +146,7 @@
     }
 
     function stopObservation(reason) {
+      running = false;
       stop();
       markUnavailable(reason);
     }
