@@ -85,8 +85,6 @@ if ($InstallParent) {
 $GitDir = Join-Path $InstallDir '.git'
 if (Test-Path $GitDir) {
   Write-Host "Updating Codex Overleaf Link in $InstallDir"
-  git -C $InstallDir fetch --depth 1 origin $Ref
-  git -C $InstallDir checkout --detach FETCH_HEAD | Out-Null
 } else {
   Write-Host "Installing Codex Overleaf Link into $InstallDir"
   if (Test-Path $InstallDir) {
@@ -94,8 +92,17 @@ if (Test-Path $GitDir) {
     Remove-Item -LiteralPath $InstallDir -Recurse -Force
   }
   git clone --depth 1 $RepoUrl $InstallDir
-  git -C $InstallDir fetch --depth 1 origin $Ref
-  git -C $InstallDir checkout --detach FETCH_HEAD | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    throw 'Git clone failed.'
+  }
+}
+git -C $InstallDir fetch --depth 1 origin $Ref
+if ($LASTEXITCODE -ne 0) {
+  throw "Git fetch failed for $Ref."
+}
+git -C $InstallDir checkout --detach FETCH_HEAD | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "Git checkout failed for $Ref."
 }
 
 Push-Location $InstallDir
@@ -128,9 +135,17 @@ if ($env:CODEX_OVERLEAF_EXTENSION_ID) {
   $ManagedInstallArgs += @('--extension-id', $env:CODEX_OVERLEAF_EXTENSION_ID)
 }
 $ManagedInstallArgs += '--json'
-$ManagedInstallJson = (& node @ManagedInstallArgs @args | Out-String)
-if ($LASTEXITCODE -ne 0) {
-  throw 'Managed installation failed.'
+$PreviousReleaseRef = $env:CODEX_OVERLEAF_RELEASE_REF
+try {
+  if ($DefaultRef -ne 'main' -or $env:CODEX_OVERLEAF_REF) {
+    $env:CODEX_OVERLEAF_RELEASE_REF = $Ref
+  }
+  $ManagedInstallJson = (& node @ManagedInstallArgs @args | Out-String)
+  if ($LASTEXITCODE -ne 0) {
+    throw 'Managed installation failed.'
+  }
+} finally {
+  $env:CODEX_OVERLEAF_RELEASE_REF = $PreviousReleaseRef
 }
 $ManagedInstall = $ManagedInstallJson | ConvertFrom-Json
 $ExtensionDir = $ManagedInstall.extensionRoot

@@ -18,6 +18,7 @@ const SMOKE_RESULT_FIELDS = Object.freeze([
   'urlOrigin',
   'projectIdHash',
   'extensionVersion',
+  'sourceDigest',
   'chromeVersion',
   'nativeCompatibility',
   'probes',
@@ -76,6 +77,12 @@ async function main(argv = process.argv.slice(2)) {
     return args.help ? 0 : 2;
   }
 
+  const timeoutMs = Number(args.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647 || !getProjectIdFromUrl(args.url)) {
+    console.error('Provide an Overleaf project URL and a positive timeout in milliseconds.');
+    return 2;
+  }
+
   const chromePath = args.chrome || await findChromeExecutable();
   if (!chromePath) {
     console.error('Chrome was not found. Pass --chrome /absolute/path/to/Chrome.');
@@ -88,7 +95,6 @@ async function main(argv = process.argv.slice(2)) {
   }
 
   const profileDir = args.profileDir || await fs.mkdtemp(path.join(os.tmpdir(), 'codex-overleaf-chrome-'));
-  const timeoutMs = Number(args.timeoutMs || DEFAULT_TIMEOUT_MS);
   let chrome = null;
 
   try {
@@ -113,7 +119,7 @@ async function main(argv = process.argv.slice(2)) {
 
     const port = await waitForDebugPort(profileDir, timeoutMs);
     const target = await waitForTarget(port, args.url, timeoutMs);
-    const client = await createCdpClient(target.webSocketDebuggerUrl);
+    const client = createCdpClient(target.webSocketDebuggerUrl, timeoutMs);
     try {
       const result = await collectSmokeResult(client, {
         url: args.url,
@@ -211,12 +217,13 @@ export async function runProbe(client, probe, context = {}) {
         client,
         "Boolean(document.getElementById('codex-overleaf-panel'))",
         value => value === true,
-        { timeoutMs, pollIntervalMs }
+        { timeoutMs, pollIntervalMs, contextId: context.contextId }
       );
       return probeResult('panel', 'passed', startedAt);
     }
     if (probe === 'native') {
       const value = await evaluateSmokeHelperRuntimeValue(client, nativeProbeExpression(), {
+        contextId: context.contextId,
         timeoutMs,
         pollIntervalMs
       });
@@ -224,13 +231,14 @@ export async function runProbe(client, probe, context = {}) {
     }
     if (probe === 'project') {
       const value = await evaluateSmokeHelperRuntimeValue(client, projectProbeExpression(), {
+        contextId: context.contextId,
         timeoutMs,
         pollIntervalMs
       });
       return normalizeProjectProbeResult(value, startedAt);
     }
     if (probe === 'diagnostics') {
-      const value = await evaluateRuntimeValue(client, diagnosticsProbeExpression());
+      const value = await evaluateRuntimeValue(client, diagnosticsProbeExpression(), context);
       return normalizeDiagnosticsProbeResult(value, startedAt);
     }
     return unsupportedProbeResult(probe, 'unsupported smoke probe', startedAt);
@@ -299,27 +307,59 @@ async function waitForDebugPort(profileDir, timeoutMs) {
   throw new Error('Timed out waiting for Chrome remote debugging port.');
 }
 
-async function waitForTarget(port, expectedUrl, timeoutMs) {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+function matchesProjectUrl(actualUrl, expectedUrl) {
+  const expectedProject = getProjectIdFromUrl(expectedUrl);
+  return Boolean(expectedProject && getUrlOrigin(actualUrl) === getUrlOrigin(expectedUrl)
+    && getProjectIdFromUrl(actualUrl) === expectedProject);
+}
+
+export async function waitForTarget(port, expectedUrl, timeoutMs) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal });
     const targets = await response.json();
-    const pageTarget = targets.find(target => target.type === 'page' && target.url?.startsWith(expectedUrl))
-      || targets.find(target => target.type === 'page' && /overleaf\.com\/project\//.test(target.url || ''));
-    if (pageTarget?.webSocketDebuggerUrl) {
+    const pageTarget = targets.find(target => target.type === 'page' && target.webSocketDebuggerUrl
+      && matchesProjectUrl(target.url, expectedUrl));
+    if (pageTarget) {
       return pageTarget;
     }
-    await delay(500);
+    await delay(Math.min(DEFAULT_POLL_INTERVAL_MS, deadline - Date.now()));
   }
   throw new Error('Timed out waiting for the Overleaf project tab.');
 }
 
-async function collectSmokeResult(client, options) {
+export async function collectSmokeResult(client, options) {
+  if (!matchesProjectUrl(await evaluateRuntimeValue(client, 'location.href'), options.url)) {
+    throw new Error('The tab is not on the requested Overleaf project.');
+  }
+  const contextId = await waitForSmokeHelperContextId(client, options);
+  if (!Number.isInteger(contextId)) throw new Error('The extension content context was not found.');
+  const manifest = JSON.parse(await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8'));
+  const metadata = JSON.parse(await fs.readFile(path.join(extensionDir, 'src/content/generated/content.bundle.meta.json'), 'utf8'));
+  async function verifyLoadedProject() {
+    const observed = await evaluateRuntimeValue(client, `({
+      url: location.href,
+      extensionVersion: globalThis.CodexOverleafCompatibility?.BUILD_TARGET_VERSION,
+      sourceDigest: document.documentElement.getAttribute('data-codex-overleaf-source-digest')
+    })`, { contextId });
+    if (!matchesProjectUrl(observed?.url, options.url)) {
+      throw new Error('The tab is not on the requested Overleaf project.');
+    }
+    if (!manifest.version || observed.extensionVersion !== manifest.version
+        || !/^[a-f0-9]{64}$/.test(metadata.sourceDigest) || observed.sourceDigest !== metadata.sourceDigest) {
+      throw new Error('The loaded extension version or content bundle digest does not match this build.');
+    }
+    return observed;
+  }
+
+  const observed = await verifyLoadedProject();
   const result = {
     timestamp: new Date().toISOString(),
-    urlOrigin: getUrlOrigin(options.url),
-    projectIdHash: hashProjectIdFromUrl(options.url),
-    extensionVersion: await readExtensionVersion(),
+    urlOrigin: getUrlOrigin(observed.url),
+    projectIdHash: hashProjectIdFromUrl(observed.url),
+    extensionVersion: observed.extensionVersion,
+    sourceDigest: observed.sourceDigest,
     chromeVersion: await readChromeVersion(client),
     nativeCompatibility: null,
     probes: {},
@@ -327,7 +367,8 @@ async function collectSmokeResult(client, options) {
     errors: []
   };
   for (const probe of options.probes) {
-    const probeResultValue = await runProbe(client, probe, { timeoutMs: options.timeoutMs });
+    const probeResultValue = await runProbe(client, probe, { timeoutMs: options.timeoutMs, contextId });
+    await verifyLoadedProject();
     result.probes[probe] = sanitizeProbeForResult(probeResultValue);
     if (probeResultValue.metrics) {
       result.metrics[probe] = sanitizeValue(probeResultValue.metrics);
@@ -346,12 +387,33 @@ async function collectSmokeResult(client, options) {
   return redactSmokeResult(result);
 }
 
-function createCdpClient(webSocketDebuggerUrl) {
+export function createCdpClient(webSocketDebuggerUrl, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const socket = new WebSocket(webSocketDebuggerUrl);
   let nextId = 0;
+  let disconnected = false;
   const pending = new Map();
   const eventListeners = new Map();
 
+  function finish(id, error, value) {
+    const request = pending.get(id);
+    if (!request) return;
+    pending.delete(id);
+    clearTimeout(request.timer);
+    if (error) request.reject(error);
+    else request.resolve(value);
+  }
+
+  function disconnect() {
+    disconnected = true;
+    for (const id of pending.keys()) finish(id, new Error('Chrome debugger disconnected.'));
+    eventListeners.clear();
+  }
+
+  socket.addEventListener('error', disconnect);
+  socket.addEventListener('close', disconnect);
+  socket.addEventListener('open', () => {
+    for (const request of pending.values()) request.transmit();
+  }, { once: true });
   socket.addEventListener('message', event => {
     const message = JSON.parse(event.data);
     if (!message.id || !pending.has(message.id)) {
@@ -362,22 +424,28 @@ function createCdpClient(webSocketDebuggerUrl) {
       }
       return;
     }
-    const { resolve, reject } = pending.get(message.id);
-    pending.delete(message.id);
     if (message.error) {
-      reject(new Error(message.error.message || JSON.stringify(message.error)));
+      finish(message.id, new Error(message.error.message || JSON.stringify(message.error)));
     } else {
-      resolve(message.result);
+      finish(message.id, null, message.result);
     }
   });
 
   return {
     async send(method, params = {}) {
-      await waitForSocketOpen(socket);
+      if (disconnected || socket.readyState > WebSocket.OPEN) throw new Error('Chrome debugger disconnected.');
       const id = ++nextId;
-      socket.send(JSON.stringify({ id, method, params }));
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        const timer = setTimeout(() => finish(id, new Error(`Timed out waiting for Chrome debugger: ${method}.`)), timeoutMs);
+        function transmit() {
+          try {
+            socket.send(JSON.stringify({ id, method, params }));
+          } catch (error) {
+            finish(id, error);
+          }
+        }
+        pending.set(id, { resolve, reject, timer, transmit });
+        if (socket.readyState === WebSocket.OPEN) transmit();
       });
     },
     on(method, listener) {
@@ -392,6 +460,7 @@ function createCdpClient(webSocketDebuggerUrl) {
       };
     },
     close() {
+      disconnect();
       socket.close();
     }
   };
@@ -402,7 +471,7 @@ async function waitForRuntimeValue(client, expression, predicate, options = {}) 
   const pollIntervalMs = Number(options.pollIntervalMs || DEFAULT_POLL_INTERVAL_MS);
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
-    const value = await evaluateRuntimeValue(client, expression);
+    const value = await evaluateRuntimeValue(client, expression, options);
     if (predicate(value)) {
       return value;
     }
@@ -430,7 +499,7 @@ async function evaluateRuntimeValue(client, expression, options = {}) {
 }
 
 async function evaluateSmokeHelperRuntimeValue(client, expression, options = {}) {
-  const contextId = await waitForSmokeHelperContextId(client, options);
+  const contextId = options.contextId ?? await waitForSmokeHelperContextId(client, options);
   return evaluateRuntimeValue(client, expression, Number.isInteger(contextId) ? { contextId } : {});
 }
 
@@ -440,12 +509,16 @@ async function waitForSmokeHelperContextId(client, options = {}) {
   }
 
   const contexts = new Map();
-  const removeListener = client.on('Runtime.executionContextCreated', event => {
+  const removeCreated = client.on('Runtime.executionContextCreated', event => {
     const context = event?.context;
-    if (Number.isInteger(context?.id)) {
+    if (Number.isInteger(context?.id) && context.auxData?.type === 'isolated') {
       contexts.set(context.id, context);
     }
   });
+  const removeDestroyed = client.on('Runtime.executionContextDestroyed', event => {
+    contexts.delete(event.executionContextId);
+  });
+  const removeCleared = client.on('Runtime.executionContextsCleared', () => contexts.clear());
 
   try {
     await client.send('Runtime.enable');
@@ -454,25 +527,21 @@ async function waitForSmokeHelperContextId(client, options = {}) {
     const startedAt = Date.now();
     while (Date.now() - startedAt < timeoutMs) {
       for (const context of contexts.values()) {
-        if (await contextHasSmokeHelper(client, context.id)) {
-          return context.id;
+        try {
+          const available = await evaluateRuntimeValue(client, smokeHelperAvailableExpression(), { contextId: context.id });
+          if (available === true && contexts.get(context.id) === context) return context.id;
+        } catch (error) {
+          if (!/^(?:Cannot find context with specified id|Execution context was destroyed)\b/i.test(error.message)) throw error;
+          if (contexts.get(context.id) === context) contexts.delete(context.id);
         }
       }
       await delay(pollIntervalMs);
     }
     return null;
-  } catch (_error) {
-    return null;
   } finally {
-    removeListener?.();
-  }
-}
-
-async function contextHasSmokeHelper(client, contextId) {
-  try {
-    return await evaluateRuntimeValue(client, smokeHelperAvailableExpression(), { contextId }) === true;
-  } catch (_error) {
-    return false;
+    removeCreated?.();
+    removeDestroyed?.();
+    removeCleared?.();
   }
 }
 
@@ -482,7 +551,7 @@ function smokeHelperAvailableExpression() {
       || globalThis.codexOverleafSmoke
       || globalThis.__codexOverleafSmoke;
     return Boolean(
-      smoke
+      window.top === window && globalThis.chrome?.runtime?.id && smoke
       && typeof smoke.probeNative === 'function'
       && typeof smoke.probeProject === 'function'
     );
@@ -649,15 +718,6 @@ function compactMetrics(metrics) {
     }
   }
   return compact;
-}
-
-async function readExtensionVersion() {
-  try {
-    const manifest = JSON.parse(await fs.readFile(path.join(extensionDir, 'manifest.json'), 'utf8'));
-    return manifest.version || '';
-  } catch (_error) {
-    return '';
-  }
 }
 
 async function readChromeVersion(client) {
@@ -970,8 +1030,10 @@ function hashProjectIdFromUrl(rawUrl) {
 function getProjectIdFromUrl(rawUrl) {
   try {
     const url = new URL(rawUrl);
-    const match = url.pathname.match(/\/project\/([^/?#]+)/);
-    return match ? decodeURIComponent(match[1]) : '';
+    if (url.protocol !== 'https:' || !/(^|\.)overleaf\.com$/.test(url.hostname)) return '';
+    const match = url.pathname.match(/^\/project\/([^/]+)\/?$/);
+    const projectId = match ? decodeURIComponent(match[1]) : '';
+    return /^[\w-]+$/.test(projectId) ? projectId : '';
   } catch (_error) {
     return '';
   }
@@ -994,16 +1056,6 @@ function readOptionValue(argv, index, option) {
 
 function isDirectRun() {
   return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-}
-
-function waitForSocketOpen(socket) {
-  if (socket.readyState === WebSocket.OPEN) {
-    return Promise.resolve();
-  }
-  return new Promise((resolve, reject) => {
-    socket.addEventListener('open', resolve, { once: true });
-    socket.addEventListener('error', reject, { once: true });
-  });
 }
 
 function delay(ms) {

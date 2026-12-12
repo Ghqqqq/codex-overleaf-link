@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,6 +15,7 @@ const FORBIDDEN_NPM_PACKAGE_PATH_PATTERNS = [
 const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = path.dirname(scriptPath);
 const repoRoot = path.resolve(scriptDir, '..');
+const INSTALLERS = ['scripts/install-managed.mjs', 'scripts/install-native-host.mjs'];
 
 export function normalizePackagePathList(paths) {
   const normalized = new Set();
@@ -73,6 +76,14 @@ export function readExpectedManifest(manifestPath) {
 function buildExpectedManifestFromPackageFiles() {
   const packageJson = readPackageMetadata();
   const expected = new Set(['package/package.json']);
+  collectManagedExtensionFiles(expected);
+  const bins = packageJson.bin;
+  if (!bins?.['codex-overleaf-link']) {
+    throw new Error('Missing codex-overleaf-link npm CLI entry point.');
+  }
+  for (const entry of [...Object.values(bins), ...INSTALLERS, 'scripts/codex-json-agent.mjs', 'native-host/src/index.js']) {
+    collectRuntimeImports(path.resolve(repoRoot, entry), expected);
+  }
 
   for (const implicitPath of ['README.md', 'LICENSE']) {
     if (fs.existsSync(path.join(repoRoot, implicitPath))) {
@@ -89,6 +100,40 @@ function buildExpectedManifestFromPackageFiles() {
   }
 
   return normalizePackagePathList([...expected]);
+}
+
+function collectManagedExtensionFiles(expected) {
+  const readManifest = entry => {
+    expected.add(`package/extension/${entry}`);
+    return JSON.parse(fs.readFileSync(path.join(repoRoot, 'extension', entry), 'utf8'));
+  };
+  const runtime = readManifest('runtime-manifest.json');
+  const bootstrap = readManifest('bootstrap/manifest.template.json');
+  for (const entry of [...runtime.js, ...runtime.css, bootstrap.background.service_worker,
+    bootstrap.action.default_popup, ...Object.values(bootstrap.icons), ...Object.values(bootstrap.action.default_icon)]) {
+    expected.add(`package/extension/${entry}`);
+  }
+  for (const directory of ['assets', 'bootstrap', 'src', 'styles', 'vendor']) {
+    collectPackageFileEntry(`extension/${directory}`, expected);
+  }
+}
+
+function collectRuntimeImports(file, expected) {
+  const relative = path.relative(repoRoot, file).replace(/\\/g, '/');
+  if (relative.startsWith('../') || path.isAbsolute(relative)) {
+    throw new Error(`Runtime import escapes npm package: ${relative}`);
+  }
+  const entry = `package/${relative}`;
+  if (expected.has(entry)) return;
+  expected.add(entry);
+  if (!/\.[cm]?js$/.test(file)) return;
+
+  const resolve = createRequire(file).resolve;
+  const source = fs.readFileSync(file, 'utf8');
+  const localImports = /\b(?:(?:require(?:\.resolve)?|import)\s*\(\s*|(?:import|from)\s*)['"](\.{1,2}\/[^'"\r\n]+)['"]/g;
+  for (const [, specifier] of source.matchAll(localImports)) {
+    collectRuntimeImports(resolve(specifier), expected);
+  }
 }
 
 function collectPackageFileEntry(entry, expected) {
@@ -143,13 +188,8 @@ export function verifyPackagePaths(actualPaths, expectedPaths = readExpectedMani
   };
 }
 
-function readPackageMetadata() {
-  return JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-}
-
-function getCurrentPackageTarballName() {
-  const packageJson = readPackageMetadata();
-  return `${packageJson.name}-${packageJson.version}.tgz`;
+function readPackageMetadata(directory = repoRoot) {
+  return JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'));
 }
 
 function runNpm(args) {
@@ -201,7 +241,7 @@ function readPackJsonFile(filePath) {
 }
 
 function runNpmPackDryRun() {
-  return parsePackJsonText(runNpm(['pack', '--dry-run', '--json']));
+  return parsePackJsonText(runNpm(['pack', '--offline', '--ignore-scripts', '--dry-run', '--json']));
 }
 
 function readNewlineFileList(filePath) {
@@ -227,28 +267,43 @@ export function verifyNpmPackDryRun() {
   return verifyPackuments(runNpmPackDryRun(), 'npm pack --dry-run --json verification');
 }
 
-export function packAndVerifyNpmPackage() {
-  const generatedTarballs = new Set([path.resolve(repoRoot, getCurrentPackageTarballName())]);
+function verifyTarball(tarballPath) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-package-'));
+  const options = { cwd: tempDir, encoding: 'utf8', timeout: 30000, windowsHide: true };
+  try {
+    const entries = execFileSync('tar', ['-tzf', tarballPath], options).split(/\r?\n/);
+    const result = verifyActualPaths(entries, 'npm tarball verification');
+    execFileSync('tar', ['-xzf', tarballPath], options);
+    const pkg = readPackageMetadata();
+    const cwd = path.join(tempDir, 'package');
+    const packed = readPackageMetadata(cwd);
+    const cli = packed.bin?.['codex-overleaf-link'];
+    if (packed.name !== pkg.name || packed.version !== pkg.version || cli !== pkg.bin['codex-overleaf-link']) {
+      throw new Error('Packed npm identity or CLI entry differs from package.json.');
+    }
+    const run = (entry, ...args) => execFileSync(process.execPath, [entry, ...args], { ...options, cwd });
+    const version = JSON.parse(run(cli, 'version', '--json'));
+    if (version.packageVersion !== pkg.version) throw new Error('Packed CLI version differs from package.json.');
+    for (const installer of INSTALLERS) run(installer, '--help');
+    const { buildManagedExtensionTree } = createRequire(path.join(cwd, 'package.json'))('./native-host/src/managedInstall.js');
+    buildManagedExtensionTree({ packageRoot: cwd, targetRoot: path.join(tempDir, 'managed-extension') });
+    return result;
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
+export function packAndVerifyNpmPackage() {
+  const destination = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-pack-'));
   try {
     const dryRunResult = verifyNpmPackDryRun();
-    const packuments = parsePackJsonText(runNpm(['pack', '--json']));
+    const packuments = parsePackJsonText(runNpm(['pack', '--offline', '--ignore-scripts', '--json', '--pack-destination', destination]));
 
-    if (packuments.length === 0) {
-      throw new Error('npm pack did not report a package artifact.');
+    if (packuments.length !== 1 || !packuments[0]?.filename) {
+      throw new Error('Expected exactly one npm package artifact.');
     }
-
-    for (const packument of packuments) {
-      if (typeof packument?.filename !== 'string' || packument.filename.length === 0) {
-        throw new Error('npm pack did not report a package filename.');
-      }
-
-      const tarballPath = path.resolve(repoRoot, packument.filename);
-      generatedTarballs.add(tarballPath);
-      if (!fs.existsSync(tarballPath)) {
-        throw new Error(`npm pack did not create expected tarball: ${packument.filename}`);
-      }
-    }
+    const tarballPath = path.join(destination, path.basename(packuments[0].filename));
+    verifyTarball(tarballPath);
 
     return {
       dryRun: dryRunResult,
@@ -260,12 +315,10 @@ export function packAndVerifyNpmPackage() {
         shasum: packument.shasum,
         integrity: packument.integrity
       })),
-      tarballs: [...generatedTarballs]
+      tarballs: [tarballPath]
     };
   } finally {
-    for (const tarballPath of generatedTarballs) {
-      fs.rmSync(tarballPath, { force: true });
-    }
+    fs.rmSync(destination, { recursive: true, force: true });
   }
 }
 
@@ -274,6 +327,7 @@ function printUsage() {
     'Usage:',
     '  node scripts/verify-npm-package.mjs',
     '  node scripts/verify-npm-package.mjs --pack',
+    '  node scripts/verify-npm-package.mjs --tarball <path>',
     '  node scripts/verify-npm-package.mjs --pack-json <path>',
     '  node scripts/verify-npm-package.mjs --file-list <path>'
   ].join('\n'));
@@ -290,7 +344,7 @@ function getMode(args) {
     return null;
   }
   const [mode, filePath] = args;
-  if (!['--pack-json', '--file-list'].includes(mode)) {
+  if (!['--pack-json', '--file-list', '--tarball'].includes(mode)) {
     return null;
   }
   return { mode, filePath };
@@ -318,6 +372,11 @@ async function main() {
   }
 
   try {
+    if (mode.mode === '--tarball') {
+      const result = verifyTarball(path.resolve(mode.filePath));
+      console.log(`Verified packed CLI, installers and ${result.actual.length} package files.`);
+      return;
+    }
     if (mode.mode === '--pack') {
       const result = packAndVerifyNpmPackage();
       console.log(`Verified npm pack dry-run manifest with ${result.dryRun.actual.length} files.`);

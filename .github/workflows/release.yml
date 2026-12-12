@@ -8,8 +8,37 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  eligibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Require the exact tagged commit to have passed Test on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$sha" origin/main
+          tested_sha="$(gh run list --commit "$sha" --workflow test.yml --branch main --event push \
+            --status success --limit 1 --json headSha --jq '.[0].headSha')"
+          if [[ "$tested_sha" != "$sha" ]]; then
+            echo "No successful Test push run on main for ${sha}."
+            exit 1
+          fi
+
   checks:
+    needs: eligibility
     uses: ./.github/workflows/test.yml
 
   release:
@@ -71,53 +100,123 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          release_json="$(gh release view "${GITHUB_REF_NAME}" --json isDraft 2>/dev/null || true)"
-          if [ -n "${release_json}" ] && [ "$(printf '%s' "${release_json}" | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).isDraft")" != "true" ]; then
-            echo "Published GitHub Release ${GITHUB_REF_NAME} already exists; release assets are immutable."
+          set -euo pipefail
+          reuse=false
+          if state="$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets 2>&1)"; then
+            count="$(jq -es 'if length == 1 and .[0].isDraft == true and (.[0].assets | type == "array")
+              then .[0].assets | length else error("Expected an unpublished draft with an asset list") end' <<< "$state")"
+            if (( count > 0 )); then
+              printf '%s\n' "$state" > "$RUNNER_TEMP/draft.json"
+              reuse=true
+            fi
+            echo 'CREATE_DRAFT=false' >> "$GITHUB_ENV"
+          elif [[ $? == 1 && "$state" == 'release not found' ]]; then
+            echo 'CREATE_DRAFT=true' >> "$GITHUB_ENV"
+          else
+            echo "Could not confirm release state: $state" >&2
             exit 1
           fi
+          echo "REUSE_DRAFT=$reuse" >> "$GITHUB_ENV"
+
+      - name: Recover original draft artifacts without rebuilding the release
+        if: env.REUSE_DRAFT == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$RELEASE_DIR")"
+          mkdir "$RELEASE_DIR"
+          gh release download "$GITHUB_REF_NAME" --dir "$RELEASE_DIR"
 
       - name: Build release artifacts
+        if: env.REUSE_DRAFT != 'true'
         env:
           CODEX_OVERLEAF_RELEASE_REF: ${{ github.ref_name }}
         run: npm run build:release
 
       - name: Sign coordinated update manifest
+        if: env.REUSE_DRAFT != 'true'
         env:
           CODEX_OVERLEAF_UPDATE_SIGNING_KEY_B64: ${{ secrets.CODEX_OVERLEAF_UPDATE_SIGNING_KEY_B64 }}
         run: npm run sign:release
+
+      - name: Bind signed release inventory to the tagged checkout and original bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          node - "$commit" <<'NODE'
+          const assert = require('node:assert/strict');
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { verifySignedReleaseManifest } = require('./native-host/src/updateTrust.js');
+          const { RELEASE_DIR, RELEASE_PRERELEASE, GITHUB_REF_NAME, PACKAGE_VERSION, REUSE_DRAFT, RUNNER_TEMP } = process.env;
+          const read = name => fs.readFileSync(path.join(RELEASE_DIR, name));
+          const manifest = verifySignedReleaseManifest(read('release-manifest.json'), read('release-manifest.sig'), {
+            tag: GITHUB_REF_NAME, channel: RELEASE_PRERELEASE === 'true' ? 'prerelease' : 'stable'
+          });
+          assert.equal(manifest.gitCommit, process.argv[2], 'Signed release commit differs from the tag checkout');
+          assert.equal(manifest.version, PACKAGE_VERSION);
+          const controls = ['release-manifest.json', 'release-manifest.sig', 'release-notes.md', 'SHA256SUMS'];
+          const inventory = fs.readdirSync(RELEASE_DIR)
+            .filter(name => REUSE_DRAFT === 'true' || name !== '.codex-overleaf-release-output')
+            .sort().map(name => {
+              const bytes = read(name);
+              return { name, size: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+            });
+          const byName = (left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0;
+          assert.deepEqual(inventory.filter(asset => !controls.includes(asset.name)), manifest.artifacts.sort(byName),
+            'Release payload differs from the signed inventory');
+          const checksums = inventory.filter(asset => asset.name !== 'SHA256SUMS').map(asset => `${asset.sha256}  ${asset.name}`);
+          assert.deepEqual(read('SHA256SUMS').toString('utf8').trimEnd().split(/\r?\n/).sort(), checksums.sort(),
+            'Release checksums differ from the asset bytes');
+          if (REUSE_DRAFT === 'true') {
+            const { assets } = JSON.parse(fs.readFileSync(path.join(RUNNER_TEMP, 'draft.json')));
+            assert.equal(assets.length, inventory.length);
+            assets.sort(byName).forEach(({ name, size, digest }, index) => {
+              const expected = inventory[index];
+              assert.equal(name, expected.name);
+              assert.equal(size, expected.size);
+              if (digest != null) assert.equal(digest, `sha256:${expected.sha256}`);
+            });
+          }
+          fs.writeFileSync(path.join(RUNNER_TEMP, 'verified-assets.json'), JSON.stringify(inventory));
+          NODE
+
+      - name: Verify release artifact contents
+        run: |
+          if [[ "$REUSE_DRAFT" == true ]]; then npm run build:content; fi
+          npm run verify:release-artifacts -- --require-signature
+          node scripts/verify-npm-package.mjs --tarball "$LOCAL_TGZ"
 
       - name: Rehearse previous-stable managed update hop
         if: env.RELEASE_PRERELEASE != 'true'
         run: npm run verify:update-hop
 
-      - name: Verify release artifact contents
-        run: npm run verify:release-artifacts -- --require-signature
-
-      - name: Prepare draft GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          prerelease: ${{ env.RELEASE_PRERELEASE == 'true' }}
-          name: ${{ github.ref_name }}
-          body_path: ${{ env.RELEASE_DIR }}/release-notes.md
-          files: |
-            ${{ env.RELEASE_DIR }}/codex-overleaf-link-extension-${{ env.RELEASE_ASSET_TAG }}.zip
-            ${{ env.RELEASE_DIR }}/codex-overleaf-native-host-${{ env.RELEASE_ASSET_TAG }}.tar.gz
-            ${{ env.RELEASE_DIR }}/codex-overleaf-update-${{ env.RELEASE_ASSET_TAG }}.tar.gz
-            ${{ env.RELEASE_DIR }}/codex-overleaf-link-${{ env.PACKAGE_VERSION }}.tgz
-            ${{ env.RELEASE_DIR }}/install.sh
-            ${{ env.RELEASE_DIR }}/install.ps1
-            ${{ env.RELEASE_DIR }}/uninstall-native-host.mjs
-            ${{ env.RELEASE_DIR }}/nativeHostPlatform.js
-            ${{ env.RELEASE_DIR }}/manifest.js
-            ${{ env.RELEASE_DIR }}/runtimeInstaller.js
-            ${{ env.RELEASE_DIR }}/release-manifest.json
-            ${{ env.RELEASE_DIR }}/release-manifest.sig
-            ${{ env.RELEASE_DIR }}/release-notes.md
-            ${{ env.RELEASE_DIR }}/SHA256SUMS
-          fail_on_unmatched_files: true
-          overwrite_files: true
+      - name: Prepare an empty draft and upload without replacing assets
+        if: env.REUSE_DRAFT != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$CREATE_DRAFT" == true ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease="$RELEASE_PRERELEASE" \
+              --title "$GITHUB_REF_NAME" --notes-file "$RELEASE_DIR/release-notes.md"
+          fi
+          gh release view "$GITHUB_REF_NAME" --json isDraft,assets | jq -es \
+            'length == 1 and .[0].isDraft == true and .[0].assets == []' >/dev/null
+          gh release upload "$GITHUB_REF_NAME" \
+            "$RELEASE_DIR/codex-overleaf-link-extension-${RELEASE_ASSET_TAG}.zip" \
+            "$RELEASE_DIR/codex-overleaf-native-host-${RELEASE_ASSET_TAG}.tar.gz" \
+            "$RELEASE_DIR/codex-overleaf-update-${RELEASE_ASSET_TAG}.tar.gz" \
+            "$LOCAL_TGZ" "$RELEASE_DIR/install.sh" "$RELEASE_DIR/install.ps1" \
+            "$RELEASE_DIR/uninstall-native-host.mjs" "$RELEASE_DIR/nativeHostPlatform.js" \
+            "$RELEASE_DIR/manifest.js" "$RELEASE_DIR/runtimeInstaller.js" \
+            "$RELEASE_DIR/release-manifest.json" "$RELEASE_DIR/release-manifest.sig" \
+            "$RELEASE_DIR/release-notes.md" "$RELEASE_DIR/SHA256SUMS"
 
       - name: Publish npm package
         if: env.RELEASE_PRERELEASE != 'true'
@@ -125,16 +224,20 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          published_integrity="$(npm view "codex-overleaf-link@${PACKAGE_VERSION}" dist.integrity 2>/dev/null || true)"
+          set -euo pipefail
           local_integrity="sha512-$(node -e "const fs=require('node:fs'),crypto=require('node:crypto');process.stdout.write(crypto.createHash('sha512').update(fs.readFileSync(process.argv[1])).digest('base64'))" "${LOCAL_TGZ}")"
-          if [ -n "${published_integrity}" ]; then
+          if metadata="$(npm view "codex-overleaf-link@${PACKAGE_VERSION}" dist.integrity --json)"; then
+            published_integrity="$(jq -ers 'select(length == 1) | .[0] | strings' <<< "$metadata")"
             if [ "${published_integrity}" != "${local_integrity}" ]; then
               echo "Published npm package exists with different integrity; use a new version."
               exit 1
             fi
             echo "Matching npm package is already published; continuing the interrupted release."
-          else
+          elif jq -es 'length == 1 and (.[0] | type == "object" and .error.code == "E404")' <<< "$metadata" >/dev/null; then
             npm publish "${LOCAL_TGZ}" --access public --provenance
+          else
+            echo 'Could not confirm whether this npm version exists.' >&2
+            exit 1
           fi
 
       - name: Verify npm package is published
@@ -148,4 +251,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "${GITHUB_REF_NAME}" --draft=false --prerelease="${RELEASE_PRERELEASE}"
+        run: |
+          set -euo pipefail
+          check_dir="$(mktemp -d)"
+          gh release download "$GITHUB_REF_NAME" --dir "$check_dir"
+          diff -qr -x .codex-overleaf-release-output "$RELEASE_DIR" "$check_dir"
+          gh release view "$GITHUB_REF_NAME" --json isDraft,assets | jq -es --slurpfile verified "$RUNNER_TEMP/verified-assets.json" '
+            length == 1 and .[0].isDraft == true and (.[0].assets | type == "array") and
+            (.[0].assets | map({name, size}) | sort_by(.name)) == ($verified[0] | map({name, size}))' >/dev/null
+          gh release edit "${GITHUB_REF_NAME}" --draft=false --prerelease="${RELEASE_PRERELEASE}"
