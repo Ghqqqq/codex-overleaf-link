@@ -328,16 +328,32 @@
       });
     }
     async function erase(value, id, all, message, sender) {
+      if ((all || message.expectedAccountScopeId !== undefined) && message.expectedAccountScopeId !== value.accountScopeId)
+        throw failure('account_scope_unavailable', 'A stable matching Overleaf account is required for shared history.');
+      if (message.expectedProjectId !== undefined && message.expectedProjectId !== value.projectId)
+        throw failure('shared_store_scope_invalid', 'The shared session identity is invalid.');
+      const preflight = message.method === 'preflight-clear-account';
       const db = await openDb();
-      ensureLock(message, value, sender);
-      const tx = db.transaction(['sessions', 'tombstones', 'migrations'], 'readwrite');
-      const done = finished(tx), sessions = tx.objectStore('sessions'), tombstones = tx.objectStore('tombstones');
+      if (!preflight) ensureLock(message, value, sender);
+      const tx = preflight ? db.transaction('sessions', 'readonly')
+        : db.transaction(['sessions', 'tombstones', 'migrations'], 'readwrite');
+      const done = finished(tx), sessions = tx.objectStore('sessions');
+      const busy = record => record.pendingInputs?.some(item => item?.status === 'claimed')
+        || record.runs?.some(run => run?.status === 'running' || run?.undoStatus === 'running' || run?.retryingWriteback
+          || (Number.isFinite(message.confirmedAt) && Date.parse(run?.startedAt) >= message.confirmedAt));
+      let rejected;
       if (id) {
         const request = sessions.get([value.accountScopeId, id]);
         request.onsuccess = () => {
           const existing = request.result;
-          if (existing && value.projectId && existing.projectId !== value.projectId) { tx.abort(); return; }
-          tombstones.put({ accountScopeId: value.accountScopeId, id, deletedAt: Date.now() });
+          if ((existing && (value.projectId || message.expectedProjectId !== undefined) && existing.projectId !== value.projectId)
+            || (message.expectedRevision !== undefined && existing?.revision !== message.expectedRevision)) {
+            rejected = conflict(); tx.abort(); return;
+          }
+          if (message.expectedRevision !== undefined && busy(existing.record)) {
+            rejected = failure('history_clear_busy', 'A run is in progress.'); tx.abort(); return;
+          }
+          tx.objectStore('tombstones').put({ accountScopeId: value.accountScopeId, id, deletedAt: Date.now() });
           sessions.delete([value.accountScopeId, id]);
         };
       } else {
@@ -346,14 +362,20 @@
           const item = cursor.result;
           if (!item) return;
           if (all || item.value.projectId === value.projectId) {
-            tombstones.put({ accountScopeId: value.accountScopeId, id: item.value.id, deletedAt: Date.now() });
-            item.delete();
+            if (all && busy(item.value.record)) {
+              rejected = failure('history_clear_busy', 'A run is in progress or started during confirmation.');
+              tx.abort(); return;
+            }
+            if (!preflight) {
+              tx.objectStore('tombstones').put({ accountScopeId: value.accountScopeId, id: item.value.id, deletedAt: Date.now() });
+              item.delete();
+            }
           }
           item.continue();
         };
-        if (all) tx.objectStore('migrations').put({ accountScopeId: value.accountScopeId, origin: '*', clearedAt: Date.now() });
+        if (all && !preflight) tx.objectStore('migrations').put({ accountScopeId: value.accountScopeId, origin: '*', clearedAt: Date.now() });
       }
-      await done;
+      await done.catch(error => { throw rejected || error; });
     }
     const reviewLeaseKey = (key, token) => REVIEW_LEASE_PREFIX + key + ':' + token;
     async function activeReviewLease(key) {
@@ -411,6 +433,10 @@
         const result = await writeMany(message, value, method === 'import', origin, sender);
         if (result.length) await notify(value, message.clientId);
         return result;
+      }
+      if (method === 'preflight-clear-account') {
+        await erase(value, '', true, message, sender);
+        return true;
       }
       if (method === 'delete' || method === 'clear-project' || method === 'clear-account') {
         if (method === 'clear-project') part(value.projectId);

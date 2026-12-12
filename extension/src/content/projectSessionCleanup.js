@@ -45,7 +45,7 @@
         return records.filter(record => record && record.accountScopeId === scope);
       };
       try {
-        let records = await readRecords();
+        const records = await readRecords();
         if (!records.length) {
           await renderRecentProjectsVariant();
           return;
@@ -54,6 +54,9 @@
           showPluginToast(tr('recentProjects_clearProject_running'), { status: 'warning', sticky: true });
           return;
         }
+        const approvedRecords = new Map(records.map(record => [record.id, {
+          revision: record.sharedRevision, updatedAt: record.updatedAt, threadId: record.codexThreadId || ''
+        }]));
         const approved = await showPluginConfirm({
           title: tr('recentProjects_clearProject_title', { project: projectName }),
           message: tr('recentProjects_clearProject_message', { count: String(records.length), project: projectName }),
@@ -66,23 +69,37 @@
         }
         // Re-read after the destructive dialog: another tab can have started a
         // run or added a conversation while the original count was displayed.
-        const approvedIds = new Set(records.map(record => record.id));
         const latest = await readRecords();
         if (latest.some(record => isFreshRunningRecord(StorageDb, record))) {
           showPluginToast(tr('recentProjects_clearProject_running'), { status: 'warning', sticky: true });
           return;
         }
-        records = latest.filter(record => approvedIds.has(record.id));
-        if (!records.length) { await renderRecentProjectsVariant(); return; }
+        const deleted = [];
+        for (const record of latest) {
+          const original = approvedRecords.get(record.id);
+          if (!original || !Number.isSafeInteger(original.revision) || original.revision !== record.sharedRevision
+            || original.updatedAt !== record.updatedAt || original.threadId !== (record.codexThreadId || '')) continue;
+          try {
+            assertCurrent();
+            await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope, projectId,
+              expectedRevision: original.revision, assertCurrent });
+            assertCurrent();
+            deleted.push({ id: record.id, threadId: original.threadId });
+          } catch (error) {
+            if (scopeChanged(error)) throw error;
+            assertCurrent();
+          }
+        }
+        const removed = deleted.length;
         const Migration = deps.StorageMigration;
-        if (Migration?.addSessionTombstones) {
+        if (removed && Migration?.addSessionTombstones) {
           assertCurrent();
-          await Migration.addSessionTombstones(projectId, records.map(record => record.id));
+          await Migration.addSessionTombstones(projectId, deleted.map(record => record.id));
           assertCurrent();
         }
         try {
           assertCurrent();
-          await mutateProjectPanelState(projectId, state => records.reduce(
+          if (removed) await mutateProjectPanelState(projectId, state => deleted.reduce(
             (nextState, record) => SessionState.deleteSession(nextState, record.id),
             state
           ), { assertCurrent });
@@ -92,24 +109,14 @@
           assertCurrent(); // Other legacy-blob failures do not replace shared deletion.
         }
 
-        let removed = 0;
         let historyFailures = 0;
-        for (const record of records) {
-          try {
-            assertCurrent();
-            await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope, projectId });
-            assertCurrent();
-            removed++;
-          } catch (error) {
-            if (scopeChanged(error)) throw error;
-            assertCurrent(); // The remaining record can be retried in the same scope.
-          }
+        for (const record of deleted) {
           try {
             assertCurrent();
             const response = await sendBackgroundNative({
               method: 'codex.history.clearPlugin',
-              params: { sessionId: record.id, threadId: record.codexThreadId || '' }
-            });
+              params: { sessionId: record.id, threadId: record.threadId }
+            }, { assertCurrent });
             assertCurrent();
             if (!response || !response.ok) {
               historyFailures++;

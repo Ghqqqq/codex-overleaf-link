@@ -139,17 +139,18 @@
     const projectId = getCurrentProjectId();
     const accountScopeId = deps.getAccountScopeId?.() || '';
     if (!accountScopeId) throw new Error('Account identity is unavailable; reopen the project before exporting diagnostics.');
-    const currentRunView = getCurrentRunView();
-    const activeRecord = currentRunView && findRunRecord(currentRunView.recordId, currentRunView.sessionId);
-    const panelState = getState();
-    const sessionScope = panelState.sessions?.find(session => session.id === panelState.activeSessionId)?.accountScopeId;
-    // Older normalized runs lack owner fields; they still rely on the view's
-    // hydration boundary. Explicit ownership, when present, must agree.
-    const matchesAccount = (record, ...owners) => [record?.runAccountScopeId, record?.accountScopeId, ...owners]
-      .filter(Boolean).every(owner => owner === accountScopeId);
-    const recentRuns = (panelState.runs || []).filter(run => run && (!run.runProjectId || run.runProjectId === projectId)
-      && matchesAccount(run, sessionScope, panelState.accountScopeId))
-      .slice().reverse().sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0)).slice(0, 8);
+    const hasHistoryScope = typeof deps.getHistoryScope === 'function';
+    const historyMatches = () => {
+      const panelState = getState();
+      const session = panelState.sessions?.find(item => item.id === panelState.activeSessionId);
+      const hydrated = deps.getHistoryScope?.();
+      return Boolean(projectId && (!panelState.accountScopeId || panelState.accountScopeId === accountScopeId)
+        && (!session?.accountScopeId || session.accountScopeId === accountScopeId)
+        && (!session?.projectId || session.projectId === projectId)
+        && (hasHistoryScope ? hydrated?.projectId === projectId && hydrated.accountScopeId === accountScopeId
+          : session?.accountScopeId === accountScopeId));
+    };
+    const historyReady = historyMatches();
     const [auditLogs, mirror, nativeDiagnostics] = await Promise.all([
       getRecentAuditLogsForCurrentProject({ projectId, accountScopeId }),
       getMirrorFreshness().catch(error => ({ status: 'unavailable', errorCode: formatDiagnosticErrorCode(error) })),
@@ -157,6 +158,19 @@
     ]);
     if (getCurrentProjectId() !== projectId) throw new Error('Project changed during diagnostics export; export again.');
     if (deps.getAccountScopeId?.() !== accountScopeId) throw new Error('Account changed during diagnostics export; export again.');
+    const includeHistory = historyReady && historyMatches();
+    const owned = record => record?.runProjectId === projectId && (!record.projectId || record.projectId === projectId)
+      && (hasHistoryScope || record.runAccountScopeId || record.accountScopeId)
+      && (!record.runAccountScopeId || record.runAccountScopeId === accountScopeId)
+      && (!record.accountScopeId || record.accountScopeId === accountScopeId);
+    const currentRunView = includeHistory && getCurrentRunView();
+    const activeRecord = currentRunView && (!currentRunView.runAccountScopeId || currentRunView.runAccountScopeId === accountScopeId)
+      && (!currentRunView.runProjectId || currentRunView.runProjectId === projectId)
+      && findRunRecord(currentRunView.recordId, currentRunView.sessionId);
+    const runs = includeHistory ? getState().runs || [] : [];
+    const recentRuns = runs.filter(owned).reverse()
+      .sort((left, right) => (Date.parse(right.startedAt) || 0) - (Date.parse(left.startedAt) || 0)).slice(0, 8);
+    const active = owned(activeRecord) ? activeRecord : recentRuns[0];
     const bundle = redactDiagnosticStrings(AuditRecords.buildDiagnosticBundle({
       excludeContent: true,
       compatibility: {
@@ -167,10 +181,9 @@
       nativeEnvironment: nativeDiagnostics.nativeEnvironment,
       mirror: mirror ?? { status: 'unavailable' },
       auditLogs,
-      run: activeRecord?.runProjectId === projectId && matchesAccount(activeRecord, currentRunView?.runAccountScopeId)
-        ? activeRecord : recentRuns[0] || {},
+      run: active || {},
       recentRuns,
-      governance: getGovernanceRulesForCurrentProject(),
+      governance: includeHistory ? getGovernanceRulesForCurrentProject() : {},
       projectId
     }));
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -182,7 +195,9 @@
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showPluginToast(tr('diagnosticsExportDone'), { status: 'completed' });
+    const omitted = !includeHistory || (!active && runs.length > 0);
+    showPluginToast(tr(omitted ? 'diagnosticsExportWithoutHistory' : 'diagnosticsExportDone'),
+      { status: omitted ? 'warning' : 'completed' });
   }
 
   function redactDiagnosticString(value) {

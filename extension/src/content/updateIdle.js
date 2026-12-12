@@ -8,7 +8,8 @@
     let saveIdentity;
     const documentRef = options.document || root.document;
     const noteActivity = event => {
-      if (!options.includePanelActivity && event?.target?.closest?.('#codex-overleaf-panel')) return;
+      if (!options.includePanelActivity && event?.target?.closest?.('#codex-overleaf-panel')
+        && !event.target.closest('[data-run-accept], [data-run-accept-confirm], [data-run-undo], [data-undo-file-select]')) return;
       lastUserActivityAt = Date.now();
       stableSavedSince = 0;
     };
@@ -34,21 +35,22 @@
     }
 
     async function buildIdleProbe() {
-      const busy = options.getBusyState?.() || {};
-      const blockers = Object.entries(busy).filter(([_key, value]) => Boolean(value)).map(([key]) => key);
+      const sample = () => Object.entries(options.getBusyState?.() || {}).filter(([_key, value]) => Boolean(value)).map(([key]) => key);
+      const blockers = sample();
       let saveResult;
       try {
         saveResult = await options.checkSaved?.();
       } catch (_error) {
         saveResult = { ok: false, state: 'unavailable' };
       }
+      blockers.push(...sample());
       const saved = saveResult?.ok === true && ['verified_saved', 'verified_quiet'].includes(saveResult?.state);
       if (saveResult?.identity !== saveIdentity) { stableSavedSince = 0; saveIdentity = saveResult?.identity; }
-      if (saved) {
+      if (saved && !blockers.length) {
         stableSavedSince = stableSavedSince || Date.now();
       } else {
         stableSavedSince = 0;
-        blockers.push('save_state_unverified');
+        if (!saved) blockers.push('save_state_unverified');
       }
       const now = Date.now();
       if (now - lastUserActivityAt < 30000) blockers.push('recent_user_activity');

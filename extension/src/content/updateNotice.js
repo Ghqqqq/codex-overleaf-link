@@ -1,10 +1,10 @@
 (function initCodexOverleafUpdateNotice(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('../shared/managedUpdateProjection'));
+    module.exports = factory(require('../shared/managedUpdateProjection'), require('../shared/compatibility'));
   } else {
-    root.CodexOverleafModuleRegistry.define('UpdateNotice', ['ManagedUpdateProjection'], factory);
+    root.CodexOverleafModuleRegistry.define('UpdateNotice', ['ManagedUpdateProjection', 'Compatibility'], factory);
   }
-})(typeof window !== 'undefined' ? window : globalThis, function updateNoticeFactory(UpdateProjection) {
+})(typeof window !== 'undefined' ? window : globalThis, function updateNoticeFactory(UpdateProjection, Compatibility) {
   'use strict';
 
   let notice = null;
@@ -13,13 +13,21 @@
   let actionInFlight = false;
   let cancellationInFlight = false;
   let actionSequence = 0;
+  let viewEpoch = 0;
+  let receivedAt = 0;
+  let cancellationSettled = false;
+  const retiredOperations = new Set();
+  let manifestVersion = '';
+  let extensionId = '';
+  let installIdentity = null;
+  let readInstallIdentity;
   let listenerInstalled = false;
   let getLocale = () => '';
   let settingsRoot = null;
   let settingsActionInFlight = false;
   let restartWatchdog = null;
   let manualCommandCopied = false;
-  const ACTIVE_UPDATE_STATES = new Set(UpdateProjection.activePhases('panel'));
+  const ACTIVE_UPDATE_STATES = new Set([...UpdateProjection.activePhases('update_page'), 'rolling_back']);
   const RESTART_WATCHDOG_MS = 30 * 1000;
 
   function mount(panelLike, options = {}) {
@@ -34,6 +42,15 @@
       return;
     }
     mountedPanel = panel;
+    const epoch = ++viewEpoch;
+    actionSequence++;
+    actionInFlight = settingsActionInFlight = cancellationInFlight = false;
+    clearTimeout(restartWatchdog);
+    restartWatchdog = null;
+    try { extensionId = chrome.runtime.id || ''; } catch (_) { extensionId = ''; }
+    try { manifestVersion = chrome.runtime.getManifest?.()?.version || ''; } catch (_) { manifestVersion = ''; }
+    installIdentity = null;
+    readInstallIdentity = options.getInstallIdentity;
     bindSettingsControls(panel);
     notice?.remove();
     notice = document.createElement('section');
@@ -56,13 +73,22 @@
       listenerInstalled = true;
       chrome.runtime.onMessage.addListener(message => {
         if (message?.type !== 'codex-overleaf/consent-update-state') return;
-        currentView = message.view;
+        if (olderSnapshot(message.view)) {
+          const next = message.view?.state;
+          if (currentView?.state?.state === 'applying' && next?.state === 'waiting_for_idle'
+            && next.blocker === 'busy' && next.operationId === currentView.state.operationId) {
+            verifyIdleFallback(next.operationId);
+          }
+          return;
+        }
+        adoptView(message.view);
         render();
       });
     }
     request('codex-overleaf/consent-update-get-state')
       .then(view => {
-        currentView = view;
+        if (epoch !== viewEpoch) return;
+        adoptView(view);
         render();
       })
       .catch(() => {});
@@ -77,8 +103,10 @@
       return;
     }
     if (action === 'copy-manual') {
+      const command = manualUpdateCommand(currentView?.state);
+      if (!command) return;
       try {
-        await navigator.clipboard.writeText(manualUpdateCommand(currentView?.state));
+        await navigator.clipboard.writeText(command);
         manualCommandCopied = true;
         render();
         setTimeout(() => { manualCommandCopied = false; render(); }, 1800);
@@ -99,10 +127,76 @@
       '恢复到上一版本？扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。会话、设置和模型服务的密钥都会保留。');
   }
 
+  function adoptView(view, action) {
+    const previous = currentView?.state?.operationId;
+    if (previous && previous !== view?.state?.operationId) retiredOperations.add(previous);
+    const next = view?.state;
+    cancellationSettled = next?.code === 'update_cancelled' || (!next?.cancelRequested
+      && (action === 'cancel' || currentView?.state?.cancelRequested) && ['idle', 'update_available'].includes(next?.state));
+    viewEpoch++;
+    receivedAt = Date.now();
+    currentView = view;
+  }
+
+  async function verifyIdleFallback(operationId) {
+    const epoch = viewEpoch;
+    const view = await request('codex-overleaf/consent-update-get-state').catch(() => null);
+    if (epoch !== viewEpoch || view?.state?.operationId !== operationId || view?.state?.state !== 'waiting_for_idle') return;
+    adoptView(view);
+    render();
+  }
+
+  function olderSnapshot(view, action) {
+    const current = currentView?.state, next = view?.state;
+    if (!next || retiredOperations.has(next.operationId)) return true;
+    if (!current) return false;
+    if (next.lastCheckedAt < current.lastCheckedAt) return true;
+    const changed = (next.operationId || '') !== (current.operationId || '');
+    const fresh = next.lastCheckedAt > (current.lastCheckedAt || 0) || (changed && (next.phaseStartedAt > receivedAt
+      || next.stagedAt > receivedAt || view.consent?.authorizedAt > receivedAt));
+    const active = ACTIVE_UPDATE_STATES.has(next.state);
+    if (!action && !fresh && cancellationSettled) return true;
+    if (!action && !fresh && changed && (current.operationId || !actionInFlight) && (active || next.cancelRequested)) return true;
+    if (changed) return false;
+    if (current.cancelRequested && next.cancelRequested && next.code === 'update_cancel_unconfirmed') return false;
+    if (current.cancelRequested && !next.code && (active || next.cancelRequested)
+      && (!next.cancelRequested || current.code === 'update_cancel_unconfirmed')) return true;
+    if (!action && next.state === 'checking' && ['update_available', 'failed'].includes(current.state)) return true;
+    if (active && !current.recoveryPending) {
+      if (current.operationId && !ACTIVE_UPDATE_STATES.has(current.state)
+        && (current.state !== 'update_available' || next.state === 'checking')) return true;
+      if (ACTIVE_UPDATE_STATES.has(current.state) && next.state !== 'rolling_back'
+        && !(action === 'install' && current.state === 'applying' && next.state === 'waiting_for_idle' && next.blocker === 'busy')
+        && UpdateProjection.progressFor(next) < UpdateProjection.progressFor(current)) return true;
+    }
+    if (current.operationId && current.state !== 'checking' && ACTIVE_UPDATE_STATES.has(current.state)
+      && next.state === 'update_available' && !next.cancelRequested && !next.code) return true;
+    const currentAt = current.heartbeatAt || current.phaseStartedAt;
+    const nextAt = next.heartbeatAt || next.phaseStartedAt;
+    return currentAt > 0 && nextAt > 0 && nextAt < currentAt;
+  }
+
+  function acceptsActionResult(action, epoch, initial, view) {
+    if (olderSnapshot(view, action)) return false;
+    if (epoch === viewEpoch) return true;
+    const current = currentView?.state, next = view?.state;
+    if (current.operationId && current.operationId === next.operationId) return true;
+    if (initial?.state === current.state && initial.operationId === current.operationId) return true;
+    if (current.operationId && next.operationId) return false;
+    if (action === 'check' || action === 'retry') return current.state === 'checking' && !current.cancelRequested;
+    return current.cancelRequested || ACTIVE_UPDATE_STATES.has(current.state);
+  }
+
   async function runUpdateAction(action) {
     const cancelling = action === 'cancel' || action === 'later';
     if (cancellationInFlight || ((actionInFlight || settingsActionInFlight) && !cancelling)) return;
     const sequence = ++actionSequence;
+    const epoch = ++viewEpoch;
+    const initial = currentView?.state;
+    const applyResult = (view, requestEpoch = epoch) => {
+      if (sequence !== actionSequence || !acceptsActionResult(action, requestEpoch, initial, view)) return;
+      adoptView(view, action);
+    };
     actionInFlight = true;
     settingsActionInFlight = true;
     cancellationInFlight = cancelling;
@@ -119,13 +213,14 @@
         reload: 'codex-overleaf/consent-update-reload',
         'restore-previous': 'codex-overleaf/consent-update-rollback'
       }[action]);
-      if (sequence === actionSequence) currentView = view;
+      applyResult(view);
     } catch (error) {
       if (sequence === actionSequence) {
+        const reconcileEpoch = viewEpoch;
         const view = await reconcileAfterActionError(error, {
           action, fallbackMessage: tx('Update action failed.', '更新操作失败。')
         });
-        if (sequence === actionSequence) currentView = view;
+        applyResult(view, reconcileEpoch);
       }
     } finally {
       if (sequence === actionSequence) {
@@ -153,16 +248,20 @@
     if (options.action === 'install' && isRuntimeRestartError(error)) {
       return buildRestartingView();
     }
+    const fallback = currentView;
     try {
       const authoritativeView = await request('codex-overleaf/consent-update-get-state');
+      if (authoritativeView?.state?.cancelRequested && !authoritativeView.state.code && error.code === 'update_cancel_unconfirmed') {
+        return { ...authoritativeView, state: { ...authoritativeView.state, code: error.code } };
+      }
       if (authoritativeView?.state) return authoritativeView;
     } catch (_stateError) {
       // The local fallback below is used only when the global coordinator is unavailable too.
     }
     return {
-      ...(currentView || {}),
+      ...(fallback || {}),
       state: {
-        ...(currentView?.state || {}),
+        ...(fallback?.state || {}),
         state: 'failed',
         code: error?.code || 'update_failed',
         message: error?.message || options.fallbackMessage || tx('Update failed.', '更新失败。')
@@ -179,7 +278,6 @@
   }
 
   function buildRestartingView() {
-    scheduleRestartWatchdog();
     return {
       ...(currentView || {}),
       state: {
@@ -196,11 +294,14 @@
   function scheduleRestartWatchdog() {
     clearTimeout(restartWatchdog);
     restartWatchdog = setTimeout(async () => {
+      restartWatchdog = null;
+      if (currentView?.state?.state !== 'awaiting_health') return;
+      const epoch = viewEpoch;
       try {
         const view = await request('codex-overleaf/consent-update-get-state');
+        if (epoch !== viewEpoch) return;
         if (view?.state) {
-          currentView = view;
-          if (ACTIVE_UPDATE_STATES.has(view.state.state)) scheduleRestartWatchdog();
+          adoptView(view);
         } else {
           currentView = buildFailedView('update_recovery_timeout', tx(
             'The update did not finish restarting. Retry or use the manual recovery command.',
@@ -208,6 +309,7 @@
           ));
         }
       } catch (_error) {
+        if (epoch !== viewEpoch) return;
         currentView = buildFailedView('update_recovery_timeout', tx(
           'The update did not finish restarting. Retry or use the manual recovery command.',
           '更新重启未能完成。请重试或使用手动恢复命令。'
@@ -264,6 +366,10 @@
     if (!currentView) return;
     renderSettings();
     if (!notice) return;
+    if (currentView.state?.state !== 'awaiting_health') {
+      clearTimeout(restartWatchdog);
+      restartWatchdog = null;
+    } else if (!restartWatchdog) scheduleRestartWatchdog();
     notice.setAttribute('aria-label', tx('Stable update', '稳定版更新'));
     if (!currentView.showPanel) {
       notice.hidden = true;
@@ -273,10 +379,19 @@
 
     const focusedAction = document.activeElement?.dataset?.updateNoticeAction || '';
     const state = currentView.state || {};
-    if (state.state !== 'awaiting_health') {
-      clearTimeout(restartWatchdog);
-      restartWatchdog = null;
+    const recoveryOffered = ['manual_install_required', 'failed', 'rolled_back'].includes(state.state)
+      && !state.cancelRequested && !state.recoveryPending;
+    if (recoveryOffered && readInstallIdentity) {
+      const read = readInstallIdentity, target = notice;
+      readInstallIdentity = null;
+      Promise.resolve().then(read).catch(() => null).then(identity => {
+        if (target !== notice) return;
+        installIdentity = identity;
+        if (manualUpdateCommand(state)) render();
+        else readInstallIdentity = read;
+      });
     }
+    const manualCommand = recoveryOffered && manualUpdateCommand(state);
     const progress = currentView.progress || {};
     const copy = getCopy(state);
     notice.hidden = false;
@@ -294,7 +409,13 @@
     detail.textContent = copy.detail;
     body.append(eyebrow, title, detail);
 
-    if (state.state === 'manual_install_required') {
+    if (recoveryOffered && !manualCommand) {
+      const guidance = document.createElement('span');
+      guidance.className = 'codex-update-notice-recovery';
+      guidance.textContent = tx('Repair Managed using the original managed root, browser and extension ID with install-managed.',
+        '请使用原管理根目录、浏览器及扩展 ID，通过 install-managed 修复托管安装。');
+      body.append(guidance);
+    } else if (state.state === 'manual_install_required' && manualCommand) {
       const steps = document.createElement('ol');
       steps.className = 'codex-update-notice-steps';
       for (const text of [
@@ -303,7 +424,7 @@
       ]) steps.append(Object.assign(document.createElement('li'), { textContent: text }));
       const command = document.createElement('code');
       command.className = 'codex-update-notice-command';
-      command.textContent = manualUpdateCommand(state);
+      command.textContent = manualCommand;
       steps.firstElementChild.append(command);
       const keep = document.createElement('span');
       keep.className = 'codex-update-notice-recovery';
@@ -311,13 +432,13 @@
       body.append(steps, keep);
     }
 
-    if (state.state === 'failed' && !state.cancelRequested && !state.recoveryPending) {
+    if (state.state === 'failed' && manualCommand) {
       const recovery = document.createElement('span');
       recovery.className = 'codex-update-notice-recovery';
       recovery.textContent = tx('Manual recovery:', '手动恢复：');
       const command = document.createElement('code');
       command.className = 'codex-update-notice-command';
-      command.textContent = manualUpdateCommand(state);
+      command.textContent = manualCommand;
       body.append(recovery, command);
     }
 
@@ -338,6 +459,7 @@
     const actions = document.createElement('div');
     actions.className = 'codex-update-notice-actions';
     for (const action of visibleActions(state.state)) {
+      if (action.id === 'copy-manual' && !manualCommand) continue;
       const button = document.createElement('button');
       button.type = 'button';
       button.dataset.updateNoticeAction = action.id;
@@ -363,9 +485,6 @@
 
     const state = currentView?.state || {};
     const stateName = state.state || 'idle';
-    const manifestVersion = typeof chrome.runtime.getManifest === 'function'
-      ? chrome.runtime.getManifest().version
-      : '';
     const currentVersion = state.currentVersion || manifestVersion || '';
     const latestVersion = state.latestVersion || '';
     let summaryText = tx(
@@ -573,10 +692,8 @@
   }
 
   function manualUpdateCommand(state = {}) {
-    const version = /^\d+\.\d+\.\d+$/.test(String(state.latestVersion || ''))
-      ? state.latestVersion
-      : 'latest';
-    return `npm exec --yes codex-overleaf-link@${version} -- install-managed`;
+    if (installIdentity?.managed !== true || !/^\d+\.\d+\.\d+$/.test(state.latestVersion || '')) return '';
+    return Compatibility.buildInstallCommand(state.latestVersion, installIdentity.platform, extensionId, installIdentity);
   }
 
   function formatUpdateMessage(state = {}) {

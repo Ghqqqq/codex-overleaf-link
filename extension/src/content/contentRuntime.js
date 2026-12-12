@@ -394,6 +394,8 @@
     ChangeHistoryView: Modules.ChangeHistoryView,
     ChatQuotes: Modules.ChatQuotes,
     getAccountScopeId: () => cachedAccountScopeId || '',
+    getRouteGeneration: () => spaRouteGeneration,
+    getRunSubmissionPending: () => runSubmissionPending || state?.sessions?.some(session => session.pendingInputs?.some(item => item.status === 'claimed')),
     sanitizeText: sanitizeAssistantVisibleText,
     tx,
     showPluginToast: (...args) => showPluginToast(...args),
@@ -409,7 +411,7 @@
     normalizePanelState,
     openCustomInstructionsSettings: () => openCustomInstructionsSettings(),
     onHistoryRowJump: record => jumpToHistoryRun(record),
-    resetProjectNameCache: () => recentProjects.resetProjectNameCache(),
+    resetProjectNameCache: scope => recentProjects.resetProjectNameCache(scope),
     clearHistoryComposer: () => {
       pendingRetryReplacement = null;
       clearTaskComposer();
@@ -1131,10 +1133,10 @@
   const updateIdleClient = Modules.UpdateIdle?.create({
     document,
     getBusyState: () => ({
-      run: Boolean(currentRunView),
+      run: Boolean(currentRunView) || runSubmissionPending || Boolean(state?.sessions?.some(session => session.pendingInputs?.some(item => item.status === 'claimed'))),
       cancelling: runCancellationRequested,
       storage: saveStateInFlight || Boolean(saveStateTimer) || Boolean(pendingDraftSave),
-      reviewAction: trackedChangeInFlight.size > 0,
+      reviewAction: trackedChangeInFlight.size > 0 || runReviewController?.hasActiveReview?.(),
       dialog: Boolean(pluginConfirmController?.isOpen())
     }),
     checkSaved: () => callPageBridge('waitForSaveState', { deadlineMs: 1500, pollIntervalMs: 100, requirePositiveSignal: true, allowQuietEditorFallback: true, quietFallbackMs: 1000 }),
@@ -1151,6 +1153,7 @@
     root, window, document, Blob, URL, TextEncoder, AuditRecords, StorageDb: Modules.StorageDb,
     CodexOverleafCompatibility, getState: () => state, getCurrentRunView: () => currentRunView,
     getAccountScopeId: () => cachedAccountScopeId || '',
+    getHistoryScope: () => chatQuoteHistoryScope,
     getCurrentProjectId, findRunRecord, getMirrorFreshness, getExtensionCompatibilityMetadata,
     getModelDiscovery, getGovernanceRulesForCurrentProject, sendBackgroundNative,
     fallbackNativeCompatibility, isNativeCompatibilityCompatible, getNativeCompatibilityClassification,
@@ -1241,6 +1244,11 @@
     }, 900);
     ensurePanelOpen();
     Modules.UpdateNotice?.mount?.(panel?.panelEl || panel, {
+      getInstallIdentity: async () => {
+        const cached = nativeCompatibilityController.getLastCompatibility();
+        if (cached?.installIdentity && cached.installCommand) return cached.installIdentity;
+        return (await nativeCompatibilityController.ensureForMethod('bridge.ping')).compatibility?.installIdentity;
+      },
       getLocale: () => state?.locale || 'en'
     });
     // v1.8.1: on a non-editor route the panel must NEVER first paint the
@@ -2011,7 +2019,13 @@
 
   function resetContextProject() { return contextTrayController.resetContextProject(); }
 
+  function isClearingHistory() { return panelMaintenance.isClearingHistory() === true; }
+
   async function runTask(options = {}) {
+    if (isClearingHistory()) {
+      if (options.queuedInput) throw new Error('Queued input cannot start in the current session.');
+      return;
+    }
     // Capture the click before any preparation can yield to another draft/session.
     readPanelInputs();
     const queuedInput = options.queuedInput || null;
@@ -3352,7 +3366,7 @@
   }
 
   function safeRunTask(options = {}) {
-    if (sessionManager.isTransitioning()) return;
+    if (isClearingHistory() || sessionManager.isTransitioning()) return;
     if (updateIdleClient?.isApplying()) {
       showPluginToast(tx('An update is being applied. Codex will be available again after reload.', '正在应用更新，重新加载后即可继续使用 Codex。'), { status: 'info' });
       return;
@@ -3419,9 +3433,12 @@
         await Modules.SessionPersistence.flushPendingQueueSave(pendingSaveStateOptions, saveStateInFlightPromise, flushQueuedSaveState);
         await providerSettingsCoordinator.ensureLoaded();
       },
-      resolveExecutionSnapshot: snapshot => RunExecutionSnapshot.resolveForExecution(snapshot, {
-        catalog: providerSettingsCoordinator.getCatalog()
-      }),
+      resolveExecutionSnapshot: snapshot => {
+        if (isClearingHistory()) {
+          throw Object.assign(new Error('Queued input cannot start in the current session.'), { code: 'queue_session_not_active' });
+        }
+        return RunExecutionSnapshot.resolveForExecution(snapshot, { catalog: providerSettingsCoordinator.getCatalog() });
+      },
       clearTask: () => {
         panel.querySelector('[data-task]').value = '';
         composerDraftEditedHere = false;
@@ -3494,7 +3511,7 @@
   }
 
   function canStartQueuedSession(sessionId) {
-    if (state?.activeSessionId !== sessionId || !isProjectEditorRoute(window.location)) return false;
+    if (isClearingHistory() || state?.activeSessionId !== sessionId || !isProjectEditorRoute(window.location)) return false;
     if (sessionManager.isTransitioning()) {
       deferredSessionStart = { sessionId, scope: getComposerDraftScope() };
       return 'session_transition';
@@ -6202,8 +6219,8 @@
     return nativeCompatibilityController.sendNative(payload);
   }
 
-  function sendBackgroundNative(payload) {
-    return nativeCompatibilityController.sendBackgroundNative(payload);
+  function sendBackgroundNative(payload, context) {
+    return nativeCompatibilityController.sendBackgroundNative(payload, context);
   }
 
   async function refreshNativeCompatibilityBadge() {
@@ -8076,7 +8093,7 @@
   }
 
   async function retryRunWriteback(runId) {
-    if (currentRunView || trackedChangeInFlight.size) return;
+    if (isClearingHistory() || currentRunView || trackedChangeInFlight.size) return;
     const session = getActiveSession(state);
     const record = (session?.runs || []).find(run => run.id === runId);
     const intent = Modules.WritebackIntent.normalize(record?.retryWriteback);

@@ -308,9 +308,16 @@
         return saved;
       });
     }
-    async function erase(method, projectId = '', id, accountScopeId) {
-      const value = capture(projectId, accountScopeId);
-      return withWrite(value, () => request(method, value, { id }));
+    async function erase(method, projectId = '', id, expectedScope) {
+      if (method === 'clear-account' && !expectedScope?.accountScopeId)
+        throw failure('account_scope_unavailable', 'A stable matching Overleaf account is required for shared history.');
+      const value = capture(projectId, expectedScope?.accountScopeId);
+      return withWrite(value, () => {
+        expectedScope?.assertCurrent?.();
+        return request(method, value, { id, expectedAccountScopeId: expectedScope?.accountScopeId,
+          expectedProjectId: method === 'delete' ? expectedScope?.projectId : undefined,
+          expectedRevision: expectedScope?.expectedRevision, confirmedAt: expectedScope?.confirmedAt });
+      });
     }
     function decorate(api) {
       legacy = api;
@@ -342,7 +349,7 @@
       route('putRecords', (store, records, options) =>
         store === 'sessions' ? put(records, options) : api.putRecords(store, records));
       route('deleteRecord', (store, id, expectedScope) =>
-        store === 'sessions' ? erase('delete', expectedScope?.projectId || '', id, expectedScope?.accountScopeId)
+        store === 'sessions' ? erase('delete', expectedScope?.projectId || '', id, expectedScope)
           : api.deleteRecord(store, id));
       route('deleteByIndex', async (store, index, value) => {
         if (store !== 'sessions') return api.deleteByIndex(store, index, value);
@@ -350,19 +357,47 @@
         for (const record of (await list()).filter(record => record[index] === value))
           await erase('delete', record.projectId, record.id);
       });
-      route('clearStore', store =>
-        store === 'sessions' ? erase('clear-account') : api.clearStore(store));
-      route('clearAllStores', async () => {
-        const value = capture();
-        await erase('clear-account');
-        // Preserve other accounts' legacy backups. Auxiliary stores remain
-        // site-local and retain their existing explicit clear-all semantics.
-        for (const record of await api.getAllSessions()) {
-          if (record.accountScopeId === value.accountScopeId) await api.deleteRecord('sessions', record.id);
+      route('clearStore', (store, expectedScope) =>
+        store === 'sessions' ? erase('clear-account', '', undefined, expectedScope) : api.clearStore(store));
+      async function clearHistory(expectedScope, preflight) {
+        const accountScopeId = expectedScope?.accountScopeId;
+        const assertCurrent = () => {
+          if (!enabled() || typeof accountScopeId !== 'string' || accountScopeId !== (environment.codexOverleafDeriveAccountScopeId?.() || ''))
+            throw failure('account_scope_unavailable', 'A stable matching Overleaf account is required for shared history.');
+          expectedScope.assertCurrent?.();
+        };
+        assertCurrent();
+        const records = (await api.getAllSessions()).filter(record => (record.accountScopeId || '') === accountScopeId);
+        assertCurrent();
+        const { confirmedAt } = expectedScope;
+        const busyBackups = records.filter(record => record.pendingInputs?.some(item => item?.status === 'claimed')
+          || record.runs?.some(run => run?.status === 'running' || run?.undoStatus === 'running' || run?.retryingWriteback));
+        const superseded = accountScopeId && busyBackups.length && busyBackups.every(record => record.id && record.projectId)
+          && (await request('migration-status', capture('', accountScopeId)))?.complete === true;
+        assertCurrent();
+        if ((busyBackups.length && !superseded) || (Number.isFinite(confirmedAt)
+          && records.some(record => record.runs?.some(run => Date.parse(run?.startedAt) >= confirmedAt))))
+          throw failure('history_clear_busy', 'A run is in progress or started during confirmation.');
+        if (preflight) {
+          if (accountScopeId && await request('preflight-clear-account', capture('', accountScopeId), {
+            expectedAccountScopeId: accountScopeId, confirmedAt
+          }) !== true) throw failure('shared_store_unavailable', 'Shared history could not be verified.');
+          assertCurrent();
+          return;
         }
+        if (accountScopeId) await erase('clear-account', '', undefined, expectedScope);
+        for (const record of records) {
+          assertCurrent();
+          await api.deleteRecord('sessions', record.id);
+        }
+        assertCurrent();
+        if (!accountScopeId) return;
         await api.clearAuxiliaryStores();
+        assertCurrent();
         baselines.clear();
-      });
+      }
+      wrapped.preflightClearAllStores = expectedScope => clearHistory(expectedScope, true);
+      wrapped.clearAllStores = expectedScope => clearHistory(expectedScope, false);
       route('listRecentProjectsAcrossAccount', async options => {
         if (!options?.accountScopeId) return [];
         capture('', options.accountScopeId);
