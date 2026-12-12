@@ -1,5 +1,30 @@
 # Changelog
 
+## v2.8.0 - 2026-12-13
+
+### Fixed
+
+- A full queue rejects the new request instead of dropping the oldest one. Later runs wait for Steer now to finish, and a queued request starts only after the tab saves its claim.
+- After a reload, interrupted requests return paused once the extension confirms no tab still owns them. You can edit them or retry Resume if saving failed.
+- Clear local history checks for active work before clearing local agent history and again before deleting browser conversations. It warns if only one step succeeded. Without a verified account, it removes only legacy conversations with no account. Dashboard deletion skips sessions that changed while you were confirming.
+- Diagnostics no longer include run summaries from a different account or project.
+- Auto keeps filenames with repeated spaces distinct and no longer splits characters such as emoji when applying edits around a collaborator’s changes. Invalid UTF-8 in a local file no longer produces replacement text or a deletion in Overleaf.
+- If the experimental OT Mirror misses editor changes, it requires a fresh full sync before reusing the local copy.
+- Antigravity stops if the reported model or permission mode changes unexpectedly. Unrelated output no longer keeps a stalled run alive, and oversized messages now suggest reducing the size or number of images.
+- Managed updates can recover an interrupted authorization or a lost installation reply. Late notices no longer replace newer progress, and updates wait for queued runs that are starting.
+- Stopping one process no longer clears another process’s pending stop record. A cleanup failure no longer hides the original Codex error.
+- On Windows, Codex discovery follows the configured executable extensions and skips relative search paths.
+- Truncated file reads no longer count unseen lines as read.
+
+### Changed
+
+- Saving a conversation avoids rewriting unchanged sessions and usually reads only the active session.
+- Update packages still fit the updater in 2.7.6. The new updater accepts up to 4,000 files. Release candidate installers now record the correct update channel.
+
+### Known limitations
+
+- On Windows, six or more consecutive temporary failures reading a stop record while the Native Host disconnects can leave a project blocked. After confirming the process has exited, delete only its stale `.codex-stop-barrier.<uuid>.json` file in that project’s mirror root.
+
 ## v2.7.7 - 2026-12-12
 
 ### Added
