@@ -16,6 +16,13 @@
   const own = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
   const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  function sameRecord(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
+      || Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length && keys.every(key => own(right, key) && sameRecord(left[key], right[key]));
+  }
   const failure = (code, message) => Object.assign(new Error(message), { code });
   const conflict = () => failure('shared_session_conflict', 'The same session was edited in another tab. Refresh its history before retrying; the local draft was kept.');
   function part(value) {
@@ -298,9 +305,15 @@
                 }
                 if (existing) {
                   if (!base) throw failure('shared_session_conflict', 'Reload the session before updating existing history.');
+                  if (sameRecord(candidate, existing.record)) {
+                    appendResult(existing.record, existing.revision); return;
+                  }
                   // Keep the established first-durable-review-decision policy.
                   const reviewed = options.mergeSessionReviewState?.(candidate, existing.record, message.reviewRunIds || []) || candidate;
                   next = mergeSession(base, existing.record, reviewed);
+                  if (sameRecord(next, existing.record)) {
+                    appendResult(existing.record, existing.revision); return;
+                  }
                 } else if (base && !importing) {
                   throw failure('shared_session_deleted', 'The session no longer exists.');
                 }

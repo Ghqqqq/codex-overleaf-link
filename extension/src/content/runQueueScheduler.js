@@ -102,6 +102,7 @@
           }
           options.setQueue?.(sessionId, claimed.queue);
           return options.persist?.({
+            requireDurable: true,
             queueMutation: {
               type: 'claim',
               sessionId,
@@ -110,7 +111,11 @@
             }
           });
         })
-        .then(() => {
+        .then(receipt => {
+          const current = options.getQueue?.(sessionId)?.find(item => item.id === claimed.item.id);
+          if (receipt !== true || current?.status !== 'claimed' || current.claimToken !== claimed.item.claimToken) {
+            throw Object.assign(new Error('The queued input claim was not durably saved.'), { code: 'queue_claim_conflict' });
+          }
           options.onChange?.(sessionId);
           scheduling = false;
           return options.start?.(claimed.item, sessionId);

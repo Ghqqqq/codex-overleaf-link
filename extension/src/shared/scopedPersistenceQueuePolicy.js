@@ -99,6 +99,10 @@
         }
       }
       if (type === 'claim') {
+        if (!sessionId || !cleanPart(mutation.claimToken)) return { ok: false, reason: 'invalid_queue_mutation' };
+        if (next.queueTombstones[itemId] || next.sessionTombstones[sessionId]) {
+          return { ok: false, reason: 'queue_claim_conflict', itemId: itemId };
+        }
         var existing = next.queueClaims[itemId];
         if (existing && existing.ownerId !== writerId && !isExpiredClaim(existing)) {
           return {
@@ -192,6 +196,7 @@
     cleanPart: cleanPart,
     createQueueClaim: createQueueClaim,
     isClaimCurrent: isClaimCurrent,
+    isExpiredClaim: isExpiredClaim,
     mergeTombstones: mergeTombstones,
     normalizeMeta: normalizeMeta,
     normalizeQueueMutations: normalizeQueueMutations,

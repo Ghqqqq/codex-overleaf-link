@@ -108,6 +108,16 @@
         }
         var projected = applyQueueMutations(currentMeta, queueMutations, writerId);
         if (!projected.ok) return projected;
+        var claimsToVerify = [];
+        for (var claim of queueMutations) {
+          if (cleanPart(claim.type) !== 'claim') continue;
+          var owner = projected.meta.queueClaims[claim.itemId];
+          if (!owner || owner.ownerId !== writerId || owner.sessionId !== claim.sessionId
+            || owner.claimToken !== claim.claimToken || projected.meta.queueTombstones[claim.itemId]) {
+            return { ok: false, reason: 'queue_claim_conflict', itemId: claim.itemId };
+          }
+          claimsToVerify.push(owner);
+        }
         var nextMeta = Receipt.createFenceMeta({
           ...projected.meta,
           sessionTombstones: mergeTombstones(
@@ -128,15 +138,22 @@
             durableRevision: currentMeta.durableRevision,
             conflict: conflict,
             previousCommitIncomplete: Boolean(currentMeta.pendingCommit),
+            needsProjectCleanup: Boolean(currentMeta.pendingCommit || commitOptions?.sessionTombstones?.length)
+              || queueMutations.some(mutation => cleanPart(mutation.type) === 'remove')
+              || Object.values(nextMeta.queueClaims).some(claim => claim.ownerId !== writerId && !QueuePolicy.isExpiredClaim(claim)),
             writerId: writerId,
+            queueSessionIds: queueMutations.filter(mutation => cleanPart(mutation.type) !== 'remove')
+              .map(mutation => cleanPart(mutation.sessionId)).filter(Boolean),
+            claimsToVerify: claimsToVerify,
             currentMeta: currentMeta,
             nextMeta: nextMeta
           });
         } catch (error) {
           if (queueMutations.some(function (mutation) {
-            return ['remove', 'release', 'restore'].includes(cleanPart(mutation.type));
+            return ['claim', 'remove', 'release', 'restore'].includes(cleanPart(mutation.type));
           })) {
             var recoveredMeta = Receipt.createRecoveredMeta(currentMeta, nextMeta, writerId);
+            recoveredMeta.sessionTombstones = nextMeta.sessionTombstones;
             try {
               await adapter.write(scope, recoveredMeta);
               if (!token.detached && isCurrent(token)) {
