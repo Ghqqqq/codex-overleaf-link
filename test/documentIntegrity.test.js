@@ -178,6 +178,60 @@ test('edits outside a Native insertion rebase without corruption and Undo preser
   }
 });
 
+test('a legacy half-surrogate patch cannot combine with a collaborator’s character', async context => {
+  const path = 'main.tex', base = 'Equation:\n𝔸', current = 'Equation:\n🔸';
+  const editor = harness(context, { [path]: current });
+  const files = [{ path, content: base }];
+  const operations = Writeback.buildSyncApplyOperations([{ type: 'write', path, previousContent: base, content: 'Equation:\n𝔹',
+    patches: [{ from: 11, to: 12, expected: '\udd38', insert: '\udd39' }] }], { files });
+  const result = await editor.apply(files, operations);
+  assert.equal(editor.files.get(path), current);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+});
+
+test('surrogate pairs bound the changed envelope and cannot be split elsewhere during rebase', () => {
+  const path = 'main.tex', base = '𝔸x';
+  const lookup = Stale.buildBaseFileLookup([{ path, content: base }]);
+  for (const [current, from, to] of [['𝔹x', 0, 0], ['🔸x', 2, 2], ['𝔸y', 0, 1], ['y𝔸x', 1, 2]]) {
+    const operation = { type: 'edit', path, patches: [{ from, to, expected: base.slice(from, to), insert: '!' }] };
+    assert.equal(Stale.checkOperationFreshness(operation, current, lookup).code, 'stale_snapshot');
+  }
+});
+
+test('an adjacent whole-character edit rebases across CRLF without splitting the dispatched surrogate pair', async context => {
+  const path = 'main.tex', base = 'Equation:\r\n𝔸𝔸', current = 'Equation:\n🔸𝔸';
+  const editor = harness(context, { [path]: current });
+  const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path,
+    patches: [{ from: base.length - 2, to: base.length, expected: '𝔸', insert: '𝔹' }] }]);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(editor.files.get(path), 'Equation:\n🔸𝔹');
+  assert.deepEqual(result.applied[0].result.appliedPatches,
+    [{ from: current.length - 2, to: current.length, expected: '𝔸', insert: '𝔹' }]);
+});
+
+test('literal whitespace in project paths keeps repeated-text edits on their own baseline', async context => {
+  const path = 'a b.tex', sibling = 'a  b.tex';
+  const base = 'Source OLD notes\nClient OLD notes\n', other = 'Client OLD notes\n';
+  const editor = harness(context, { [path]: base, [sibling]: other });
+  const snapshot = editor.snapshot();
+  const operation = { type: 'edit', path, patches: [{ from: 7, to: 10, expected: 'OLD', insert: 'NEW' }] };
+  for (const prefix of ['', 'manual\n']) {
+    editor.files.set(path, prefix + base);
+    const result = await editor.apply(snapshot.files, [operation]);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(editor.files.get(path), prefix + 'Source NEW notes\nClient OLD notes\n');
+    assert.equal(editor.files.get(sibling), other);
+  }
+  const lookup = Stale.buildBaseFileLookup(snapshot.files);
+  assert.equal(lookup.get(path), base);
+  assert.equal(lookup.get(sibling), other);
+  Stale.removeExpectedFile(lookup, path);
+  assert.equal(Stale.checkOperationFreshness(operation, other, lookup).code, 'missing_base_file');
+  assert.equal(Stale.prepareOperationPatches(operation, other, lookup).code, 'missing_base_file');
+  assert.equal(lookup.get(sibling), other);
+});
+
 test('overlapping ranges, insertion boundaries and a spanning envelope block the entire file edit', async t => {
   const base = 'head\ntarget\nend\n', from = base.indexOf('target');
   const replace = { from, to: from + 6, expected: 'target', insert: 'replacement' };
