@@ -1,10 +1,10 @@
 (function initStaleGuard(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('./projectFiles'));
   } else {
-    root.CodexOverleafStaleGuard = factory();
+    root.CodexOverleafStaleGuard = factory(root.CodexOverleafProjectFiles);
   }
-})(typeof globalThis !== 'undefined' ? globalThis : window, function staleGuardFactory() {
+})(typeof globalThis !== 'undefined' ? globalThis : window, function staleGuardFactory(ProjectFiles) {
   'use strict';
 
   const DOCUMENT_PROVENANCE_OTHER_MIN = 0.9;
@@ -89,15 +89,7 @@
     }
 
     const filePath = normalizePath(operation.path);
-    if (!filePath || !baseFileLookup.has(filePath)) {
-      return {
-        ok: false,
-        code: 'missing_base_file',
-        reasonKey: 'missingBaseFile',
-        reasonParams: { filePath },
-        reason: `${filePath || '这个文件'} 在任务开始时没有被 Codex 读到。Codex 没有覆盖它；请刷新项目内容后重试。`
-      };
-    }
+    if (!filePath || !baseFileLookup.has(filePath)) return missingBaseFile(filePath);
 
     const baseContent = normalizeText(baseFileLookup.get(filePath));
     const current = normalizeText(currentContent);
@@ -110,6 +102,16 @@
     }
 
     return { ok: true };
+  }
+
+  function missingBaseFile(filePath) {
+    return {
+      ok: false,
+      code: 'missing_base_file',
+      reasonKey: 'missingBaseFile',
+      reasonParams: { filePath },
+      reason: `${filePath || '这个文件'} 在任务开始时没有被 Codex 读到。Codex 没有覆盖它；请刷新项目内容后重试。`
+    };
   }
 
   function staleSourceChanged(filePath) {
@@ -126,18 +128,27 @@
   // same envelope before any of them are applied to the editor.
   function prepareOperationPatches(operation, currentContent, baseFileLookup) {
     const path = normalizePath(operation?.path), base = baseFileLookup?.get(path);
+    if (baseFileLookup && (!path || typeof base !== 'string')) return missingBaseFile(path);
     const current = String(currentContent ?? '');
     const envelope = typeof base === 'string' ? changedEnvelope(normalizeText(base), normalizeText(current)) : null;
+    if (envelope && Array.isArray(operation.patches) && operation.patches.some(patch =>
+      splitsCodePoint(base, patch?.from) || splitsCodePoint(base, patch?.to))) return staleSourceChanged(path);
     const prepared = mapOperationPatches(operation, current, baseFileLookup, envelope);
     return !prepared.ok && envelope ? staleSourceChanged(path) : prepared;
+  }
+
+  function splitsCodePoint(text, offset) {
+    return text.codePointAt(offset - 1) > 0xffff;
   }
 
   function changedEnvelope(base, current) {
     if (base === current) return null;
     let prefix = 0, suffix = 0;
     while (prefix < base.length && prefix < current.length && base[prefix] === current[prefix]) prefix++;
+    if (splitsCodePoint(base, prefix) || splitsCodePoint(current, prefix)) prefix--;
     while (suffix < base.length - prefix && suffix < current.length - prefix
       && base[base.length - suffix - 1] === current[current.length - suffix - 1]) suffix++;
+    if (splitsCodePoint(base, base.length - suffix) || splitsCodePoint(current, current.length - suffix)) suffix--;
     return { prefix, end: base.length - suffix, delta: current.length - base.length };
   }
 
@@ -233,10 +244,8 @@
         insert = normalizeText(insert).replace(/\n/g, editorEnding);
       }
       // Leave equal surrounding text out of the dispatch/Track range.
-      let prefix = 0, oldEnd = expected.length, newEnd = insert.length;
-      while (prefix < oldEnd && prefix < newEnd && expected[prefix] === insert[prefix]) prefix += 1;
-      while (oldEnd > prefix && newEnd > prefix && expected[oldEnd - 1] === insert[newEnd - 1]) { oldEnd -= 1; newEnd -= 1; }
-      mapped.push({ from: from + prefix, to: from + oldEnd, expected: expected.slice(prefix, oldEnd), insert: insert.slice(prefix, newEnd) });
+      const { prefix, end, delta } = changedEnvelope(expected, insert) || { prefix: expected.length, end: expected.length, delta: 0 };
+      mapped.push({ from: from + prefix, to: from + end, expected: expected.slice(prefix, end), insert: insert.slice(prefix, end + delta) });
     }
     // Preserve source coordinates for line-ending-only conversion. A rebased
     // entry instead advances to its actual verified editor post-image.
@@ -311,11 +320,7 @@
   }
 
   function normalizePath(value) {
-    return String(value || '')
-      .replace(/\s+/g, ' ')
-      .replace(/\\/g, '/')
-      .trim()
-      .replace(/^\/+/, '');
+    return ProjectFiles.normalizeSafeProjectPath(value);
   }
 
   return {
