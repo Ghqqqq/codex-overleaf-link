@@ -235,9 +235,35 @@
     return (TRANSITIONS[fromPhase] || []).includes(toPhase);
   }
 
+  function matchesTerminalTransaction(state, transaction, { consent, authorization, canSettleRevocation } = {}) {
+    if (state.cancelRequested || ['authorized', 'bound'].includes(authorization?.state)) return false;
+    const createdAt = Date.parse(transaction.createdAt);
+    if (consent?.authorizationId && (consent.authorizedVersion !== transaction.targetVersion
+      || createdAt < consent.authorizedAt)) return false;
+    const sameTransaction = state.transactionId && transaction.id === state.transactionId;
+    const sameOperation = state.operationId && transaction.operationId === state.operationId;
+    if (consent?.revokingAuthorizationId) {
+      return Boolean(canSettleRevocation && state.recoveryPending
+        && (state.transactionId ? sameTransaction : sameOperation) && (!transaction.operationId || sameOperation)
+        && (!consent.revokingTransactionId || consent.revokingTransactionId === transaction.id)
+        && consent.revokingAuthorizationId === consent.authorizationId
+        && consent.revokingVersion === transaction.targetVersion && state.latestVersion === transaction.targetVersion);
+    }
+    const beforeStaging = ['checking', 'update_available', 'manual_install_required', 'downloading'].includes(state.state);
+    if (!beforeStaging && sameTransaction) return true;
+    if (sameOperation) return true;
+    const latestActivity = Math.max(state.lastCheckedAt || 0, state.stagedAt || 0,
+      state.phaseStartedAt || 0, consent?.authorizedAt || 0);
+    if (latestActivity) return createdAt > latestActivity;
+    return state.state === 'idle' && !state.transactionId && !state.operationId && !consent?.authorizationId;
+  }
+
   function reconcile(value, transaction, options = {}) {
     const state = normalize(value, options);
     const native = asObject(transaction);
+    if (['committed', 'rolled_back'].includes(native.state) && !matchesTerminalTransaction(state, native, options)) {
+      return { action: 'none', state };
+    }
     if (native.state === 'rolled_back') {
       return {
         action: 'reload_tabs',
@@ -257,7 +283,7 @@
           state: 'committed',
           currentVersion: targetVersion,
           latestVersion: targetVersion,
-          transactionId: '',
+          transactionId: native.id || state.transactionId,
           blocker: '',
           blockers: [],
           code: '',
@@ -330,6 +356,7 @@
     getPhaseTimeoutMs,
     isActive,
     isLegalTransition,
+    matchesTerminalTransaction,
     normalize,
     phaseOf,
     progressFor,
