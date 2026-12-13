@@ -456,6 +456,15 @@ test('Non-shell file read/edit tools allow 100%.tex and cost$.tex inside the wor
   assert.ok(readState().decisions.every(entry => entry.allowed === true));
 });
 
+test('Continuation prompts distinguish unverifiable path arguments from paths outside the workspace', () => {
+  for (const reason of ['invalid_path', 'unresolvable_path', 'cwd_invalid_path', 'cwd_unresolvable_path']) {
+    assert.equal(describeDeclinedPermissionForPrompt({ kind: 'edit', reason }).plainReason,
+      'path argument could not be verified as a workspace file path', reason);
+  }
+  assert.equal(describeDeclinedPermissionForPrompt({ kind: 'edit', reason: 'outside_mirror_workspace' }).plainReason,
+    'path outside the project workspace');
+});
+
 test('Shell command gate denies %USERPROFILE% and backslash LaTeX rg, names forbidden characters, suggests rg -F, and restates truncated userTask', async t => {
   const workspacePath = os.tmpdir();
 

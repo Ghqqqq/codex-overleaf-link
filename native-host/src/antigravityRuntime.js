@@ -772,11 +772,16 @@ function normalizeFieldKey(key) {
   return String(key || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-function isEditSearchStringField(rawKey, parentObj, toolKind) {
+function hasOwnEnumerableString(obj, key) {
+  return Object.prototype.propertyIsEnumerable.call(obj, key) && typeof obj[key] === 'string';
+}
+
+function isEditSearchStringField(rawKey, parentObj, toolKind, isMultiEditItem) {
   if (toolKind !== 'edit' || rawKey !== 'Target' || !parentObj || typeof parentObj !== 'object') {
     return false;
   }
-  return typeof parentObj.Path === 'string' && typeof parentObj.Replacement === 'string';
+  return (isMultiEditItem || hasOwnEnumerableString(parentObj, 'Path'))
+    && hasOwnEnumerableString(parentObj, 'Replacement');
 }
 
 function isPathLikeKey(rawKey) {
@@ -845,7 +850,7 @@ function parseCandidatePathString(rawValue, env = process.env, { allowEnvChars =
   return expanded;
 }
 
-function collectToolPolicyInputs(value, collected, depth = 0, key = '', toolKind = '') {
+function collectToolPolicyInputs(value, collected, depth = 0, key = '', toolKind = '', inMultiEdit = false) {
   if (depth > 6) {
     collected.overflow = true;
     return;
@@ -876,7 +881,9 @@ function collectToolPolicyInputs(value, collected, depth = 0, key = '', toolKind
       return;
     }
     for (const item of value) {
-      collectToolPolicyInputs(item, collected, depth + 1, key, toolKind);
+      const isEditItem = inMultiEdit && item !== null && typeof item === 'object'
+        && [Object.prototype, null].includes(Object.getPrototypeOf(item));
+      collectToolPolicyInputs(item, collected, depth + 1, key, toolKind, isEditItem);
     }
     return;
   }
@@ -887,10 +894,12 @@ function collectToolPolicyInputs(value, collected, depth = 0, key = '', toolKind
       return;
     }
     for (const [childKey, childValue] of entries) {
-      if (isEditSearchStringField(childKey, value, toolKind)) {
+      if (typeof childValue === 'string' && isEditSearchStringField(childKey, value, toolKind, inMultiEdit)) {
         continue;
       }
-      collectToolPolicyInputs(childValue, collected, depth + 1, childKey, toolKind);
+      const isEditList = toolKind === 'edit' && childKey === 'Edits'
+        && Array.isArray(childValue) && hasOwnEnumerableString(value, 'Path');
+      collectToolPolicyInputs(childValue, collected, depth + 1, childKey, toolKind, isEditList);
     }
     return;
   }
@@ -1587,15 +1596,11 @@ function collectSafeWorkspaceRelativePaths(toolCall = {}, workspacePath = '', en
 function isOutsideWorkspacePermissionReason(reason) {
   const code = String(reason || '');
   return code === 'outside_mirror_workspace'
-    || code === 'invalid_path'
-    || code === 'unresolvable_path'
     || code === 'outside_writing_style_bundle'
     || code === 'no_writing_style_root'
     || code.startsWith('writing_style_')
     || code.startsWith('command_path_')
-    || code === 'cwd_outside_mirror_workspace'
-    || code === 'cwd_invalid_path'
-    || code === 'cwd_unresolvable_path';
+    || code === 'cwd_outside_mirror_workspace';
 }
 
 function describeDeclinedPermissionForPrompt(decision = {}, toolCall = {}, workspacePath = '', env = process.env) {
@@ -1632,6 +1637,11 @@ function describeDeclinedPermissionForPrompt(decision = {}, toolCall = {}, works
       : 'write, exec, follow, or disallowed flags are not allowed in read-only commands';
   } else if (reason === 'ask_mode_read_only') {
     plainReason = 'edits not allowed in Ask mode';
+  } else if (reason === 'invalid_path'
+    || reason === 'unresolvable_path'
+    || reason === 'cwd_invalid_path'
+    || reason === 'cwd_unresolvable_path') {
+    plainReason = 'path argument could not be verified as a workspace file path';
   } else if (isOutsideWorkspacePermissionReason(reason)) {
     plainReason = 'path outside the project workspace';
   } else if (reason === 'reserved_workspace_directory'

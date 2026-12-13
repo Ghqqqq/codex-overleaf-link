@@ -945,16 +945,18 @@
     if (reason === 'ask_mode_read_only') {
       return textFor(locale, '已拦截：只问不改（Ask）模式下不允许修改文件。', 'Blocked: edits are not allowed in Ask mode.');
     }
-    if (reason === 'outside_mirror_workspace'
-      || reason === 'invalid_path'
+    if (reason === 'invalid_path'
       || reason === 'unresolvable_path'
+      || reason === 'cwd_invalid_path'
+      || reason === 'cwd_unresolvable_path') {
+      return textFor(locale, '已拦截：路径参数无法校验为工作区内的文件路径。', 'Blocked: a path argument could not be verified as a workspace file path.');
+    }
+    if (reason === 'outside_mirror_workspace'
       || reason === 'outside_writing_style_bundle'
       || reason === 'no_writing_style_root'
       || reason.startsWith('writing_style_')
       || reason.startsWith('command_path_')
-      || reason === 'cwd_outside_mirror_workspace'
-      || reason === 'cwd_invalid_path'
-      || reason === 'cwd_unresolvable_path') {
+      || reason === 'cwd_outside_mirror_workspace') {
       return textFor(locale, '已拦截：路径超出当前项目工作区。', 'Blocked: path is outside the project workspace.');
     }
     if (reason === 'reserved_workspace_directory'

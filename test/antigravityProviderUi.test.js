@@ -891,8 +891,18 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
 
   for (const locale of ['en', 'zh']) {
     const outsideMapped = AgentTranscript.mapAgentEventToActivity(outsidePathApproval, { locale, providerId: 'antigravity' });
+    assert.equal(outsideMapped.detail, locale === 'zh'
+      ? '已拦截：路径超出当前项目工作区。'
+      : 'Blocked: path is outside the project workspace.');
     assert.doesNotMatch(outsideMapped.detail, /secretuser|keys\.txt/);
     assert.doesNotMatch(outsideMapped.title, /secretuser|keys\.txt/);
+    for (const reason of ['invalid_path', 'unresolvable_path', 'cwd_invalid_path', 'cwd_unresolvable_path']) {
+      const approval = { ...outsidePathApproval, detail: { ...outsidePathApproval.detail, reason } };
+      const mapped = AgentTranscript.mapAgentEventToActivity(approval, { locale, providerId: 'antigravity' });
+      assert.equal(mapped.detail, locale === 'zh'
+        ? '已拦截：路径参数无法校验为工作区内的文件路径。'
+        : 'Blocked: a path argument could not be verified as a workspace file path.', reason);
+    }
   }
 });
 

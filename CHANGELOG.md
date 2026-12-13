@@ -11,6 +11,7 @@
 - Auto keeps filenames with repeated spaces distinct and no longer splits characters such as emoji when applying edits around a collaborator’s changes. Invalid UTF-8 in a local file no longer produces replacement text or a deletion in Overleaf.
 - If the experimental OT Mirror misses editor changes, it requires a fresh full sync before reusing the local copy.
 - Antigravity stops if the reported model or permission mode changes unexpectedly. Unrelated output no longer keeps a stalled run alive, and oversized messages now suggest reducing the size or number of images.
+- Antigravity Auto no longer mistakes search text with line breaks or inline math for file paths in multi-edit requests. The panel and continuation prompt now distinguish paths that could not be verified from paths outside the project workspace.
 - Managed updates can recover an interrupted authorization or a lost installation reply. Late notices no longer replace newer progress, and updates wait for queued runs that are starting.
 - Stopping one process no longer clears another process’s pending stop record. A cleanup failure no longer hides the original Codex error.
 - On Windows, Codex discovery follows the configured executable extensions and skips relative search paths.

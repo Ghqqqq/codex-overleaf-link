@@ -12,6 +12,7 @@ const { getProjectMirror } = require('../native-host/src/mirrorWorkspace');
 const WritingStyleRuntime = require('../native-host/src/writingStyleRuntime');
 const {
   decideAntigravityPermission,
+  describeDeclinedPermissionForPrompt,
   isAntigravityAuthError,
   probeAntigravityCliVersion,
   selectPermissionOutcome
@@ -514,6 +515,63 @@ test('Path boundary hardening checks workspace root + cwd, args/overflow, path-l
     allowed: false,
     response: { outcome: { outcome: 'cancelled' } }
   });
+});
+
+test('Auto treats multi-edit Targets as search text only with a parent Path and a string Replacement on the item', t => {
+  const { tempRoot, env } = createTestHarness(t);
+  const workspacePath = path.join(tempRoot, 'ws');
+  const file = path.join(workspacePath, 'tex_v1', 'a.tex');
+  const outside = path.join(tempRoot, 'outside.tex');
+  const edits = [{ Target: 'line1\nline2 $B$ 50% a..b', Replacement: 'y' }, { Target: 'x', Replacement: 'z' }];
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${edits[0].Target}\nx\n`, 'utf8');
+  const input = { Path: file, Edits: edits };
+  const call = { kind: 'edit', locations: [{ path: file }] };
+  const check = (toolCall, mode = 'auto') => decideAntigravityPermission({
+    mode, workspacePath, toolCall, env,
+    options: [{ optionId: 'allow-1', kind: 'allow_once' }, { optionId: 'reject-1', kind: 'reject_once' }]
+  });
+  for (const field of ['rawInput', 'args']) {
+    const toolCall = { ...call, [field]: input };
+    const decision = check(toolCall);
+    assert.equal(decision.allowed, true, field);
+    assert.equal(decision.reason, 'auto_mirror_write_allowed');
+    const declined = check(toolCall, 'ask');
+    assert.equal(declined.reason, 'ask_mode_read_only');
+    assert.equal(describeDeclinedPermissionForPrompt(declined, toolCall, workspacePath, env).target, 'file edit on `tex_v1/a.tex`');
+  }
+
+  const edit = rawInput => check({ ...call, rawInput });
+  assert.equal(edit({ ...input, Path: outside }).reason, 'outside_mirror_workspace');
+  for (const invalid of ['../x.tex', 'a$b.tex']) {
+    assert.equal(edit({ ...input, Path: invalid }).reason, 'invalid_path');
+  }
+  for (const field of ['file', 'Path']) {
+    assert.equal(edit({ ...input, Edits: [{ ...edits[0], [field]: outside }] }).reason, 'outside_mirror_workspace');
+  }
+  assert.equal(check({ ...call, rawInput: input, locations: [{ path: outside }] }).reason, 'outside_mirror_workspace');
+  assert.equal(check({ ...call, rawInput: input, content: [{ type: 'diff', path: outside }] }).reason, 'outside_mirror_workspace');
+  assert.equal(edit({ Edits: edits }).reason, 'invalid_path');
+  assert.equal(edit({ ...input, Edits: [{ Target: edits[0].Target }] }).reason, 'invalid_path');
+  assert.equal(edit({ ...input, Edits: [{ ...edits[0], Replacement: false }] }).reason, 'invalid_path');
+  assert.equal(edit({ ...input, Edits: [edits] }).reason, 'invalid_path');
+  assert.equal(edit({ ...input, Edits: [{ ...edits[0], nested: edits[0] }] }).reason, 'invalid_path');
+  assert.equal(check({ ...call, kind: 'move', rawInput: input }).reason, 'invalid_path');
+
+  const multiEdit = target => ({ Path: file, Edits: [{ Target: target, Replacement: 'x' }] });
+  assert.equal(edit(multiEdit({ Path: outside, cwd: tempRoot })).reason, 'cwd_outside_mirror_workspace');
+  assert.equal(edit(multiEdit([outside])).reason, 'outside_mirror_workspace');
+  assert.equal(check({ kind: 'edit', rawInput: multiEdit(false) }).reason, 'invalid_tool_arguments');
+  assert.equal(edit({ Path: file, Target: { Path: outside }, Replacement: 'x' }).reason, 'outside_mirror_workspace');
+
+  const inheritedPath = Object.assign(Object.create({ Path: outside }), {
+    file, Edits: [{ Target: outside, Replacement: 'x' }]
+  });
+  assert.equal(edit(inheritedPath).reason, 'outside_mirror_workspace');
+  const hiddenReplacement = Object.defineProperty({ Target: edits[0].Target }, 'Replacement', {
+    value: 'x', enumerable: false
+  });
+  assert.equal(edit({ Path: file, Edits: [hiddenReplacement] }).reason, 'invalid_path');
 });
 
 test('Session config defaults model to gemini-4-neon and fails before session/prompt with antigravity_mode_unavailable if mode is not default', async t => {
