@@ -45,8 +45,9 @@
       const operation = claimPlannedOperation(entry?.operation);
       const result = entry?.result || entry || {};
       const failure = normalizeFailure(result, operation);
+      const unchanged = collection === 'applied' && result.changedDocument === false;
       const changedDocument = result.changedDocument === true
-        || (collection === 'applied' && result.ok !== false);
+        || (collection === 'applied' && result.ok !== false && !unchanged);
       const mayHaveMutated = changedDocument
         || result.mayHaveMutated === true
         || failure?.changedDocument === true;
@@ -64,8 +65,8 @@
         failures: failure ? [failure] : [],
         trackedChanges: normalizeTrackedChanges(result.trackedChanges || entry?.trackedChanges),
         undoIds: normalizeStringArray(result.undoIds || entry?.undoIds),
-        baseAvailable: operation.baseContent !== undefined || operation.expected !== undefined,
-        expectedAvailable: operation.expected !== undefined || result.verifiedContent !== undefined
+        baseAvailable: !unchanged && (operation.baseContent !== undefined || operation.expected !== undefined),
+        expectedAvailable: !unchanged && (operation.expected !== undefined || result.verifiedContent !== undefined)
       });
     };
     (Array.isArray(applyResult?.applied) ? applyResult.applied : [])

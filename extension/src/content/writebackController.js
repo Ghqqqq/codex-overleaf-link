@@ -71,7 +71,7 @@
         reasonKey: 'localWorkspaceCreate',
         reason: 'Synced a new file from the local workspace.'
       };
-    }).filter(operation => operation.path);
+    }).map((operation, sequence) => ({ ...operation, sequence })).filter(operation => operation.path);
   }
 
   function getSyncChangePatches(change = {}) {
@@ -311,10 +311,22 @@
   }
 
   function getAppliedSyncChanges(syncChanges = [], applied = {}) {
-    const appliedPaths = new Set(getAppliedEntries(applied)
-      .map(item => item.operation?.path || item.operation?.to || item.operation?.from)
-      .filter(Boolean));
-    return (syncChanges || []).filter(change => appliedPaths.has(change.path));
+    const written = getAppliedEntries(applied).filter(item => item.result?.alreadyPresent !== true
+      && item.result?.changedDocument !== false).map(item => item.operation).filter(Boolean);
+    return (syncChanges || []).filter((change, index) => {
+      const match = written.findIndex(operation => {
+        if (operation.path !== change.path) return false;
+        if (Number.isSafeInteger(operation.sequence)) return operation.sequence === index;
+        if (operation.type !== 'edit') return operation.type === change.type;
+        if (change.type !== 'write') return false;
+        return operation.patches?.length
+          ? JSON.stringify(normalizeTextPatches(operation.patches)) === JSON.stringify(getSyncChangePatches(change))
+          : operation.replaceAll === change.content;
+      });
+      if (match < 0) return false;
+      written.splice(match, 1);
+      return true;
+    });
   }
 
 

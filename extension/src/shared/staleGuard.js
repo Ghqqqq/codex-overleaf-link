@@ -83,19 +83,27 @@
     return lookup.size ? lookup : null;
   }
 
-  function checkOperationFreshness(operation, currentContent, baseFileLookup) {
-    if (!baseFileLookup || operation?.type !== 'edit') {
-      return { ok: true };
-    }
-
+  function checkOperationFreshness(operation, currentContent, baseFileLookup, options = {}) {
+    if (operation?.type !== 'edit' || (!baseFileLookup && !options.retryReplay)) return { ok: true };
     const filePath = normalizePath(operation.path);
-    if (!filePath || !baseFileLookup.has(filePath)) return missingBaseFile(filePath);
-
-    const baseContent = normalizeText(baseFileLookup.get(filePath));
+    const base = baseFileLookup?.get(filePath);
+    if (!filePath || typeof base !== 'string') return options.retryReplay ? staleSourceChanged(filePath, true) : missingBaseFile(filePath);
+    const patches = Array.isArray(operation.patches) ? operation.patches : [];
+    const canConfirm = !options.noTraceUndo && typeof currentContent === 'string' && typeof options.patchedBase === 'string'
+      && !patches.some(patch => splitsCodePoint(base, patch?.from) || splitsCodePoint(base, patch?.to));
+    if (options.retryReplay) {
+      if (canConfirm && currentContent === options.patchedBase) return { ok: true, alreadyPresent: true };
+      return !options.confirmOnly && currentContent === base ? { ok: true } : staleSourceChanged(filePath, true);
+    }
+    const baseContent = normalizeText(base);
     const current = normalizeText(currentContent);
+    if (canConfirm && patches.length && (currentContent === options.patchedBase
+      || (current !== baseContent && current === normalizeText(options.patchedBase)))) {
+      return { ok: true, alreadyPresent: true };
+    }
     if (current !== baseContent) {
-      if (Array.isArray(operation.patches) && operation.patches.length) {
-        const preparedPatches = prepareOperationPatches(operation, currentContent, baseFileLookup);
+      if (patches.length) {
+        const preparedPatches = prepareOperationPatches(operation, currentContent, baseFileLookup, options);
         if (preparedPatches.ok) return { ok: true, reconciled: true, strategy: 'change-envelope', preparedPatches };
       }
       return staleSourceChanged(filePath);
@@ -114,23 +122,28 @@
     };
   }
 
-  function staleSourceChanged(filePath) {
+  function staleSourceChanged(filePath, retryReplay = false) {
     return {
       ok: false,
-      code: 'stale_snapshot',
-      reasonKey: 'staleSnapshot',
-      reasonParams: { filePath },
-      reason: `${filePath} 在任务执行期间被你或协作者改过，Codex 没有覆盖它。请查看差异后重试。`
+      code: retryReplay ? 'stale_source_changed' : 'stale_snapshot',
+      reasonKey: retryReplay ? 'retrySourceChanged' : 'staleSnapshot',
+      reasonParams: retryReplay ? { file: filePath } : { filePath },
+      reason: retryReplay ? `${filePath} 自上次同步失败后已被修改，未重复写入。请重新运行任务。`
+        : `${filePath} 在任务执行期间被你或协作者改过，Codex 没有覆盖它。请查看差异后重试。`
     };
   }
 
   // Rebase only ranges wholly in a common prefix/suffix. All patches use the
   // same envelope before any of them are applied to the editor.
-  function prepareOperationPatches(operation, currentContent, baseFileLookup) {
+  function prepareOperationPatches(operation, currentContent, baseFileLookup, options = {}) {
     const path = normalizePath(operation?.path), base = baseFileLookup?.get(path);
+    if (options.retryReplay && (options.confirmOnly || typeof base !== 'string' || base !== currentContent)) {
+      return staleSourceChanged(path, true);
+    }
     if (baseFileLookup && (!path || typeof base !== 'string')) return missingBaseFile(path);
     const current = String(currentContent ?? '');
     const envelope = typeof base === 'string' ? changedEnvelope(normalizeText(base), normalizeText(current)) : null;
+    if (envelope && options.noTraceUndo === true) envelope.allowAdjacentRanges = true;
     if (envelope && Array.isArray(operation.patches) && operation.patches.some(patch =>
       splitsCodePoint(base, patch?.from) || splitsCodePoint(base, patch?.to))) return staleSourceChanged(path);
     const prepared = mapOperationPatches(operation, current, baseFileLookup, envelope);
@@ -154,10 +167,75 @@
 
   function mapEnvelopeRange(from, to, envelope, insertion = from === to) {
     if (!envelope) return { from, to };
-    if (insertion && (from === envelope.prefix || from === envelope.end)) return null;
+    if ((insertion || !envelope.allowAdjacentRanges) && (to === envelope.prefix || from === envelope.end)) return null;
     if (to <= envelope.prefix) return { from, to };
     if (from >= envelope.end) return { from: from + envelope.delta, to: to + envelope.delta };
     return null;
+  }
+
+  function adjacentCopies(text, start, end, unit) {
+    let count = 0;
+    for (let offset = start; offset >= unit.length && text.endsWith(unit, offset); offset -= unit.length) count++;
+    for (let offset = end; text.startsWith(unit, offset); offset += unit.length) count++;
+    return count;
+  }
+
+  function sharesChange(text, prefix, end, unit) {
+    if (prefix >= end) return false;
+    const padding = unit.length - 1;
+    return text.slice(Math.max(0, prefix - padding), end + padding).includes(unit);
+  }
+
+  function lineRange(text, from, to) {
+    const start = from ? text.lastIndexOf('\n', from - 1) + 1 : 0;
+    const newline = text.indexOf('\n', to);
+    return { start, end: newline < 0 ? text.length : newline + 1 };
+  }
+
+  function sharesChangedLine(text, prefix, end, lines, target) {
+    if (prefix >= end) return false;
+    let start = prefix ? text.lastIndexOf('\n', prefix - 1) + 1 : 0;
+    while (start < end) {
+      const newline = text.indexOf('\n', start);
+      if ((start < target.start || start >= target.end) && lines.has(text.slice(start, newline < 0 ? text.length : newline))) return true;
+      if (newline < 0) break;
+      start = newline + 1;
+    }
+    return false;
+  }
+
+  function ambiguousRebase(base, current, envelope, from, mappedFrom, expected, insert) {
+    const change = changedEnvelope(expected, insert);
+    if (!change) return false;
+    const removed = expected.slice(change.prefix, change.end);
+    const added = insert.slice(change.prefix, change.end + change.delta);
+    const lines = new Set();
+    for (const unit of [removed, added]) {
+      if (!unit) continue;
+      if (adjacentCopies(base, from + change.prefix, from + change.end, unit)
+        !== adjacentCopies(current, mappedFrom + change.prefix, mappedFrom + change.end, unit)) return true;
+      if (unit.trim() && (sharesChange(base, envelope.prefix, envelope.end, unit)
+        || sharesChange(current, envelope.prefix, envelope.end + envelope.delta, unit))) return true;
+      if (unit.includes('\n')) for (const line of unit.split('\n')) if (line.trim()) lines.add(line);
+    }
+    const to = from + expected.length;
+    const original = lineRange(base, from, to), mapped = lineRange(current, mappedFrom, mappedFrom + expected.length);
+    const before = base.slice(original.start, original.end).split('\n');
+    const after = (base.slice(original.start, from) + insert + base.slice(to, original.end)).split('\n');
+    while (before.length && before.at(-1) === after.at(-1)) {
+      before.pop();
+      after.pop();
+    }
+    let first = 0;
+    while (first < before.length && before[first] === after[first]) first++;
+    for (const line of [...before.slice(first), ...after.slice(first)]) if (line.trim()) lines.add(line);
+    for (const line of lines) {
+      const unit = line + '\n';
+      if (adjacentCopies(base, original.start, original.end, unit)
+        !== adjacentCopies(current, mapped.start, mapped.end, unit)) return true;
+    }
+    return sharesChangedLine(base, envelope.prefix, envelope.end, lines, original)
+      || sharesChangedLine(current, envelope.prefix, envelope.end + envelope.delta, lines, mapped);
   }
 
   // Historical checkpoints already refer to observed applied offsets. This
@@ -178,6 +256,16 @@
     }
     const baseMap = lineEndingMap(base);
     const currentMap = lineEndingMap(current);
+    const forwardRebase = envelope && !envelope.allowAdjacentRanges;
+    const logicalBase = forwardRebase ? normalizeText(base) : '';
+    const logicalCurrent = forwardRebase ? normalizeText(current) : '';
+    function mapPatch(from, to, patch) {
+      const logicalFrom = baseMap.toLogical(from);
+      const range = mapEnvelopeRange(logicalFrom, baseMap.toLogical(to), envelope, from === to);
+      if (range && forwardRebase && ambiguousRebase(logicalBase, logicalCurrent, envelope, logicalFrom, range.from,
+        normalizeText(patch.expected), normalizeText(patch.insert))) return null;
+      return range;
+    }
     if (!baseMap.removed.length && !currentMap.removed.length) {
       if (!envelope) return { ok: true, patches };
       const mapped = [];
@@ -187,7 +275,7 @@
         if (!Number.isInteger(from) || !Number.isInteger(to) || from < previousTo || to < from || to > base.length
           || base.slice(from, to) !== expected) return patchMappingFailure('stale_patch');
         previousTo = to;
-        const range = mapEnvelopeRange(from, to, envelope);
+        const range = mapPatch(from, to, patch);
         if (!range || current.slice(range.from, range.to) !== expected) return patchMappingFailure('stale_patch');
         mapped.push({ ...range, expected, insert: String(patch.insert ?? '') });
       }
@@ -203,9 +291,9 @@
       }
       if (base.slice(from, to) !== String(patch.expected ?? '')) return patchMappingFailure('stale_patch');
       previousTo = to;
-      // Check each insertion boundary even if CRLF expansion later merges it
-      // with an adjacent nonempty range.
-      if (!mapEnvelopeRange(baseMap.toLogical(from), baseMap.toLogical(to), envelope, from === to)) {
+      // Check each patch boundary before CRLF expansion can merge it with
+      // an adjacent range and hide an unsafe insertion or deletion.
+      if (!mapPatch(from, to, patch)) {
         return patchMappingFailure('stale_patch');
       }
       // Expand only a split CRLF or a new pair formed across an edit edge.
@@ -247,8 +335,6 @@
       const { prefix, end, delta } = changedEnvelope(expected, insert) || { prefix: expected.length, end: expected.length, delta: 0 };
       mapped.push({ from: from + prefix, to: from + end, expected: expected.slice(prefix, end), insert: insert.slice(prefix, end + delta) });
     }
-    // Preserve source coordinates for line-ending-only conversion. A rebased
-    // entry instead advances to its actual verified editor post-image.
     let sourceContent = base;
     for (const patch of sourceChanges.reverse()) {
       sourceContent = sourceContent.slice(0, patch.from) + patch.insert + sourceContent.slice(patch.to);

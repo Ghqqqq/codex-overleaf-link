@@ -51,16 +51,21 @@
         const run = candidate && (!candidate.runProjectId || candidate.runProjectId === projectId) ? candidate : null;
         const facts = SettlementFacts.compactSettlementFacts(run?.settlement || run?.settlementFacts || {});
         const projection = run ? SettlementFacts.projectRunSettlement(run) : null;
-        const applied = array(record.appliedFiles).filter(file => path(typeof file === 'string' ? file : file?.path));
+        const unchanged = new Set(facts.fileSettlements.filter(file => file.documentEffect === 'unchanged').map(file => file.path));
+        const changed = file => {
+          const name = typeof file === 'string' ? file : file?.path;
+          return path(name) && !unchanged.has(name);
+        };
+        const applied = array(record.appliedFiles).filter(changed);
         const review = text(run?.trackedChangeStatus);
         const hasWrites = applied.length > 0 || run?.changedDocument === true
           || ['changed', 'possibly-changed'].includes(facts.documentEffect)
           || ['pending', 'accepted', 'rejected', 'needs_review'].includes(review)
           || run?.undoStatus === 'applied';
         let files = applied.slice();
-        files.push(...facts.fileSettlements.filter(file => ['complete', 'partial'].includes(file.applied)
-          || ['changed', 'possibly-changed'].includes(file.documentEffect)));
-        if (!files.length && hasWrites) files = array(record.changedFiles);
+        files.push(...facts.fileSettlements.filter(file => file.documentEffect !== 'unchanged'
+          && (['complete', 'partial'].includes(file.applied) || ['changed', 'possibly-changed'].includes(file.documentEffect))));
+        if (!files.length && hasWrites) files = array(record.changedFiles).filter(changed);
         const paths = [...new Set(files.flatMap(file => typeof file === 'string'
           ? [path(file)] : [path(file?.path), path(file?.destinationPath)]).filter(Boolean))];
         const unsafeSave = record.saveVerification?.ok === false

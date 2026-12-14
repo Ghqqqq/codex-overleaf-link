@@ -6,6 +6,7 @@ const State = require('../extension/src/shared/sessionState');
 const Db = require('../extension/src/shared/storageDb');
 const Undo = require('../extension/src/shared/undoOperations');
 const Settlement = require('../extension/src/shared/writebackSettlement');
+const { computeTextPatches } = require('../native-host/src/textPatch');
 const Review = require('../extension/src/content/runReviewController');
 const Panel = require('../extension/src/content/scopedPersistencePanelState');
 const Sessions = require('../extension/src/content/sessionPersistence');
@@ -518,7 +519,9 @@ async function retryRuntime(write) {
   const Transcript = require('../extension/src/shared/agentTranscript');
   const modules = withInert({
     SessionState: State, WritebackIntent: require('../extension/src/shared/writebackIntent'), WritebackSettlement: Settlement,
+    AgentBrand: require('../extension/src/shared/agentBrand'),
     WritebackController: require('../extension/src/content/writebackController'), AgentTranscript: Transcript, UndoOperations: Undo,
+    TrackedChangeCaptureController: require('../extension/src/content/trackedChangeCaptureController'),
     I18n: require('../extension/src/shared/i18n'), RunActivityModel: require('../extension/src/shared/runActivityModel'), StorageDb: Db,
     PageBridgeClient: { create: () => ({ start() {}, call: async () => ({ ok: true }) }) },
     SessionManager: { create(options) { callbacks.sessions = options; return withInert({
@@ -558,6 +561,7 @@ async function retryRuntime(write) {
     conclusion: Transcript.projectProductConclusion({ origin: 'product', key: 'partial_sync' }, 'en') });
   const run = { id: 'r', runProjectId: projectId, mode: 'auto', status: 'failed',
     executionSnapshot: { requireReviewing: false }, ...Undo.buildUndoCheckpoint(project, [operations[0]]),
+    undoExpectedFiles: [project.files[0]],
     settlement: Settlement.settle({ operations, applyResult: applied }).facts,
     events: [{ kind: 'report', title: report.title, status: report.status, timestamp: new Date().toISOString(),
       detail: report.text, detailStructured: report.structured }],
@@ -583,6 +587,399 @@ async function retryRuntime(write) {
   };
   return harness;
 }
+
+async function retryEditor(context, text, delayed = false, openFileByPath = async () => ({ ok: true })) {
+  const path = 'main.tex';
+  let clock = Date.now(), receipt;
+  const dispatches = [];
+  context.mock.method(Date, 'now', () => clock);
+  const harness = await retryRuntime(async (runtime, changes, project, options) => {
+    const writeback = runtime.callbacks.writeback;
+    const operations = writeback.buildSyncApplyOperations(changes, project);
+    receipt = await broker.applyOperations({ runProjectId: project.id, baseFiles: project.files,
+      operations, requireEditing: true, retryCreates: options.retryCreates });
+    const saveVerification = { ok: true, state: 'verified_saved' };
+    await writeback.recordUndoFromApply(project, receipt);
+    await writeback.settleWritebackRecovery(receipt, project, saveVerification, writeback.getCurrentRunView(), false);
+    writeback.appendCompletionReport({ operations, applyResults: [receipt], mode: 'auto', status: 'completed',
+      conclusion: options.assistantMessage, conclusionSource: { origin: 'product', key: 'writeback', outcome: 'synced',
+        prefixKey: options.assistantMessageKey, prefixLength: options.assistantMessage.length } });
+    return { operations, applied: receipt, hasSkippedOperations: receipt.skipped.length > 0,
+      settlement: Settlement.settle({ operations, applyResult: receipt, saveVerification }) };
+  });
+  const runProjectId = harness.project.id;
+  const router = require('../extension/src/page/writebackRouter').create({
+    window: { CodexOverleafWriteGuard: require('../extension/src/page/writeGuard'),
+      CodexOverleafStaleGuard: require('../extension/src/shared/staleGuard') },
+    treeOperations: { getProjectId: () => runProjectId, getActiveFilePath: () => path, openFileByPath },
+    delay: async ms => { clock += ms; }, writebackOpenSettleMs: 0,
+    captureEditorDocument: () => ({ ok: true, identityState: 'match', text, documentIdentity: { documentId: runProjectId } }),
+    readActiveEditorText: () => text, ensureEditing: async () => ({ ok: true }), isEditingConfirmedForNoTraceUndo: () => true,
+    replaceActiveEditorPatches(_patches, next) {
+      dispatches.push(next);
+      if (delayed !== true && delayed !== dispatches.length) text = next;
+      return { ok: true };
+    }
+  });
+  const journal = require('../extension/src/page/writebackReceiptJournal').create({
+    getProjectId: () => runProjectId, applyOperations: router.applyOperations
+  });
+  const broker = require('../extension/src/content/assetTransferBroker').create({
+    callPageBridge(method, params) {
+      assert.equal(method, 'applyOperations');
+      return journal.apply({ ...params, writebackRequestId: require('node:crypto').randomUUID() });
+    }
+  });
+  const replay = (content, operations) => {
+    const run = harness.run();
+    run.retryWriteback = { ...run.retryWriteback, baseFiles: [{ path, content }], operations };
+    return harness.retry();
+  };
+  return { ...harness, replay, dispatches, get text() { return text; }, get receipt() { return receipt; },
+    commit() { delayed = false; text = dispatches.at(-1); },
+    settle: (receipt, files) => harness.callbacks.writeback.settleWritebackRecovery(receipt, { files },
+      { state: 'verified_saved' }, { runProjectId, sessionId: 's', recordId: 'r' }, false),
+    apply: (content, operations) => router.applyOperations({ runProjectId, baseFiles: [{ path, content }], operations, requireEditing: true }) };
+}
+
+test('initial writeback waits for a late deletion before retrying its dependent insertion', async context => {
+  const path = 'main.tex', base = 'Title\nKeep this paragraph.\n', deleted = 'Title\n', final = base + 'Conclusion.\n';
+  const harness = await retryEditor(context, base, 1);
+  const operations = [computeTextPatches(base, deleted), computeTextPatches(deleted, final)]
+    .map((patches, sequence) => ({ type: 'edit', path, sequence, patches }));
+  const receipt = await harness.apply(base, operations);
+  assert.deepEqual(harness.dispatches, [deleted]);
+  assert.deepEqual(receipt.skipped.map(entry => entry.result.failure.code), ['write_operation_failed', 'prior_edit_failed']);
+  const { failure } = receipt.skipped[1].result;
+  assert.equal(failure.changedDocument, false);
+  assert.equal(failure.evidence.writeStarted, false);
+  assert.equal(failure.evidence.predecessorCode, 'write_operation_failed');
+  harness.run().settlement = Settlement.settle({ operations, applyResult: receipt }).facts;
+  await harness.settle(receipt, [{ path, content: base }]);
+  harness.commit();
+  await harness.retry();
+  assert.deepEqual(harness.dispatches, [deleted, final]);
+  assert.equal(harness.text, final);
+  assert.equal(harness.run().settlement.evidence.settled, 'complete');
+});
+
+test('Retry confirms a late deletion before writing its dependent insertion and owning only that insertion', async context => {
+  const path = 'main.tex', base = 'Title\nKeep this paragraph.\n', deleted = 'Title\n', final = base + 'Conclusion.\n';
+  const harness = await retryEditor(context, base, true);
+  await harness.replay(base, [computeTextPatches(base, deleted), computeTextPatches(deleted, final)]
+    .map(patches => ({ type: 'edit', path, patches })));
+  assert.deepEqual(harness.receipt.skipped.map(entry => entry.result.failure.code), ['write_operation_failed', 'stale_source_changed']);
+  assert.deepEqual(harness.dispatches, [deleted]);
+  harness.commit();
+  await harness.retry();
+  assert.equal(harness.text, final);
+  assert.deepEqual(harness.dispatches, [deleted, final]);
+  assert.equal(harness.receipt.applied[0].result.alreadyPresent, true);
+  const run = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+  assert.equal(run.undoExpectedFiles.find(file => file.path === path).content, deleted);
+  assert.equal(run.settlement.evidence.settled, 'complete');
+  assert.equal(run.retryWriteback, undefined);
+});
+
+test('a failed reopen keeps untouched dependent edits in sequence, but not an uncertain path', async context => {
+  let opens = 0;
+  const path = 'main.tex', base = 'A', operations = ['A', 'AB'].map((text, sequence) => ({ type: 'edit', path, sequence,
+    patches: computeTextPatches(text, sequence ? 'ABC' : 'AB') }));
+  const harness = await retryEditor(context, base, false, async () => ({ ok: ++opens > 2 }));
+  const receipt = await harness.apply(base, operations), files = [{ path, content: base }];
+  assert.equal(receipt.skipped[1].result.failure.code, 'prior_edit_failed');
+  await harness.settle(receipt, files);
+  await harness.retry();
+  assert.deepEqual(harness.dispatches, ['AB', 'ABC']);
+  delete receipt.skipped[1].result.failure.evidence.writeStarted;
+  await harness.settle(receipt, files);
+  assert.equal(harness.run().retryWriteback, undefined);
+});
+
+for (const legacy of ['truncated', 'duplicate']) test(`a ${legacy} legacy Retry cannot settle a skipped same-path successor by confirming only its predecessor`, async context => {
+  const path = 'main.tex', base = 'Title\nKeep this paragraph.\n', deleted = 'Title\n';
+  const harness = await retryEditor(context, base, true);
+  await harness.replay(base, [computeTextPatches(base, deleted), computeTextPatches(deleted, base + 'Conclusion.\n')]
+    .map(patches => ({ type: 'edit', path, patches })));
+  const { operations } = harness.run().retryWriteback;
+  if (legacy === 'duplicate') operations[1] = JSON.parse(JSON.stringify(operations[0]));
+  else operations.length = 1;
+  harness.commit();
+  await harness.retry();
+  assert.equal(harness.text, deleted);
+  assert.deepEqual(harness.dispatches, [deleted]);
+  assert.equal(harness.receipt.applied.length, legacy === 'duplicate' ? 2 : 1);
+  assert.ok(harness.receipt.applied.every(entry => entry.result.alreadyPresent));
+  const run = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+  const report = run.events.filter(event => event.kind === 'report').at(-1);
+  assert.notEqual(run.settlement.evidence.settled, 'complete');
+  assert.notEqual(run.settlement.evidence.applied, 'complete');
+  assert.equal(run.settlement.failures[0].code, 'stale_source_changed');
+  assert.equal(run.settlement.fileSettlements.find(file => file.path === path).applied, 'partial');
+  assert.equal(run.status, 'failed');
+  assert.equal(report.status, 'failed');
+  assert.equal(report.failure.code, 'stale_source_changed');
+  assert.equal(report.detailStructured.conclusionSource.outcome, 'partial_sync');
+});
+
+test('a successful Retry of another file leaves a withheld path failed in the persisted report', async context => {
+  const harness = await retryEditor(context, 'A');
+  const skipped = (path, sequence, code, changedDocument) => ({ operation: { type: 'edit', path, sequence,
+    patches: computeTextPatches('A', 'AB') }, result: { ok: false, code,
+    failure: { code, stage: 'write', file: path, changedDocument } } });
+  const receipt = { applied: [], skipped: [skipped('blocked.tex', 0, 'write_operation_failed', false),
+    skipped('blocked.tex', 1, 'write_observed_mismatch', true), skipped('main.tex', 2, 'write_operation_failed', false)] };
+  harness.run().settlement = Settlement.settle({ operations: receipt.skipped.map(entry => entry.operation), applyResult: receipt }).facts;
+  await harness.settle(receipt, ['blocked.tex', 'main.tex'].map(path => ({ path, content: 'A' })));
+  assert.deepEqual(Array.from(harness.run().retryWriteback.operations, item => item.path), ['main.tex']);
+  await harness.retry();
+  const run = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+  const report = run.events.filter(event => event.kind === 'report').at(-1);
+  assert.equal(harness.text, 'AB');
+  assert.notEqual(run.settlement.evidence.settled, 'complete');
+  assert.equal(run.status, 'failed');
+  assert.equal(report.status, 'failed');
+  assert.equal(report.failure.file, 'blocked.tex');
+  assert.equal(report.detailStructured.conclusionSource.outcome, 'partial_sync');
+  assert.deepEqual(report.detailStructured.meta.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [1, 2]);
+});
+
+test('Retry never pairs a rebased editor post-image with Native offsets after two failed opens', async context => {
+  const path = 'main.tex', base = 'Header\nB\nC\nD\n', source = base.replace('D', 'Done');
+  const edited = source.replace('Header', 'Header!'), final = source.replace('C', 'New\nC');
+  let opens = 0;
+  const harness = await retryEditor(context, base.replace('Header', 'Header!'), false,
+    async () => ({ ok: ![2, 3].includes(++opens) }));
+  const operations = [computeTextPatches(base, source), computeTextPatches(source, final)]
+    .map((patches, sequence) => ({ type: 'edit', path, sequence, patches }));
+  const receipt = await harness.apply(base, operations);
+  assert.equal(opens, 3);
+  assert.equal(receipt.applied[0].result.verifiedContent, edited);
+  assert.equal(receipt.skipped[0].result.failure.stage, 'navigation');
+  await harness.settle(receipt, [{ path, content: base }]);
+  const persistedBase = harness.run().retryWriteback.baseFiles[0].content;
+  await harness.retry();
+  assert.equal(harness.text, edited);
+  assert.deepEqual(harness.dispatches, [edited]);
+  assert.equal(persistedBase, source);
+  assert.equal(harness.receipt.skipped[0].result.failure.code, 'stale_source_changed');
+  delete receipt.applied[0].result.sourceContent;
+  await harness.settle(receipt, [{ path, content: base }]);
+  assert.equal(harness.run().retryWriteback, undefined);
+});
+
+test('repeated Retry sync confirms a late word-to-words commit once without extending Undo', async context => {
+  const path = 'main.tex';
+  const operation = { type: 'edit', path, patches: require('../native-host/src/textPatch').computeTextPatches('word', 'words') };
+  const harness = await retryEditor(context, 'word', true);
+  const first = await harness.apply('word', [operation]);
+  assert.equal(first.skipped[0].result.failure.code, 'write_operation_failed');
+  await harness.replay('word', [first.skipped[0].operation]);
+  assert.equal(harness.receipt.skipped[0].result.failure.code, 'write_operation_failed');
+  assert.equal(harness.run().retryWriteback.operations.length, 1);
+  const persisted = JSON.parse(JSON.stringify(harness.run().retryWriteback));
+  persisted.operations.push(operation);
+  harness.run().retryWriteback = persisted;
+  harness.commit();
+  await harness.retry();
+  assert.deepEqual(harness.dispatches, ['words', 'words']);
+  assert.equal(harness.text, 'words');
+  assert.equal(harness.receipt.applied.length, 2);
+  assert.ok(harness.receipt.applied.every(entry => entry.result.alreadyPresent && !entry.result.changedDocument));
+  const settled = harness.run();
+  assert.equal(settled.status, 'completed');
+  assert.equal(settled.settlement.evidence.settled, 'complete');
+  assert.equal(settled.settlement.fileSettlements.find(file => file.path === path).documentEffect, 'unchanged');
+  assert.deepEqual(Array.from(settled.undoOperations, item => item.path), ['first.tex']);
+  assert.deepEqual(Array.from(settled.appliedOperations, item => item.path), ['first.tex']);
+  assert.equal(settled.retryWriteback, undefined);
+  const report = settled.events.filter(event => event.kind === 'report').at(-1);
+  assert.equal(report.failure, undefined);
+  assert.match(report.detailStructured.meta.find(row => row.key === 'undo').value, /\b1\b/);
+  assert.equal(report.detailStructured.conclusionSource.outcome, 'synced');
+  assert.ok(report.detailStructured.meta.some(row => row.key === 'alreadyPresent' && row.value === path));
+});
+
+test('a confirmed duplicate advances the replay base only once before a failed successor', async context => {
+  const edit = (before, after) => ({ type: 'edit', path: 'main.tex', patches: computeTextPatches(before, after) });
+  const suffix = edit('word', 'words');
+  const harness = await retryEditor(context, 'words', 1);
+  await harness.replay('word', [suffix, suffix, edit('words', 'words!')]);
+  assert.equal(harness.receipt.applied.length, 2);
+  assert.equal(harness.receipt.skipped[0].result.failure.code, 'write_operation_failed');
+  assert.equal(harness.run().retryWriteback?.baseFiles[0].content, 'words');
+  assert.equal(harness.run().retryWriteback.operations.length, 1);
+  harness.commit();
+  await harness.retry();
+  assert.deepEqual(harness.dispatches, ['words!']);
+  assert.equal(harness.run().settlement.evidence.settled, 'complete');
+});
+
+test('legacy Retry withholds a repeated block before dispatch and keeps its failures visible', async context => {
+  const Completion = require('../extension/src/content/runCompletionMeta');
+  const base = 'Header\nB\nC\nD\n';
+  for (const mixed of [false, true]) await context.test(mixed ? 'with a clean path' : 'only repeated edits', async scenario => {
+    const path = mixed ? 'blocked.tex' : 'main.tex';
+    const harness = await retryEditor(scenario, base);
+    const block = [[9, 'New\n'], [13, 'Z\n']].map(([from, insert]) => ({ type: 'edit', path,
+      patches: [{ from, to: from, expected: '', insert }] }));
+    const clean = mixed ? [{ type: 'edit', path: 'main.tex', patches: computeTextPatches(base, 'Clean\n') }] : [];
+    const operations = [...block, ...clean];
+    const skipped = operations.map(operation => ({ operation, result: { ok: false, code: 'target_file_open_failed', changedDocument: false } }));
+    const run = harness.run();
+    run.settlement = Settlement.settle({ operations, applyResult: { applied: [], skipped } }).facts;
+    run.settlement.failures.push(...run.settlement.failures.filter(failure => failure.file === path));
+    run.retryWriteback = { ...run.retryWriteback, v: 1, operations: [...operations, ...block],
+      baseFiles: [...new Set(operations.map(operation => operation.path))].map(path => ({ path, content: base })) };
+    await harness.retry();
+    assert.deepEqual(harness.dispatches, mixed ? ['Clean\n'] : []);
+    assert.equal(harness.text, mixed ? 'Clean\n' : base);
+    if (mixed) assert.equal(harness.receipt.skipped.length, 0);
+    else assert.equal(harness.receipt, undefined);
+    const saved = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+    assert.equal(saved.retryWriteback, undefined);
+    assert.equal(saved.status, 'failed');
+    assert.equal(saved.settlement.evidence.settled, 'partial');
+    assert.equal(saved.settlement.fileSettlements.find(file => file.path === path).operationIds.length, 2);
+    assert.equal(saved.settlement.failures.filter(failure => failure.file === path && failure.code === 'target_file_open_failed').length, 4);
+    assert.ok(saved.settlement.failures.every(failure => failure.file === path));
+    const report = saved.events.filter(event => event.kind === 'report').at(-1);
+    assert.equal(report.status, 'failed');
+    assert.equal(report.failure.code, 'ambiguous_retry_history');
+    assert.equal(report.detailStructured.conclusionSource.outcome, mixed ? 'partial_sync' : 'blocked_sync');
+    assert.deepEqual(report.detailStructured.meta.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [Number(mixed), 4]);
+    assert.match(report.detail, /rerun the task/i);
+    for (const locale of ['en', 'zh']) {
+      const outcome = Completion.projectFinishedRun(saved, locale, { projectRunSettlement: Settlement.projectRunSettlement });
+      assert.match(outcome.nextStep, locale === 'zh' ? /重新运行.*任务/ : /rerun the task/i);
+    }
+  });
+});
+
+test('legacy Retry writes a consecutive duplicate insertion only once', async context => {
+  const base = 'Header\nB\nC\nD\n';
+  const insertion = { type: 'edit', path: 'main.tex', patches: [{ from: 9, to: 9, expected: '', insert: 'New\n' }] };
+  const harness = await retryEditor(context, base);
+  await harness.replay(base, [insertion, structuredClone(insertion)]);
+  assert.deepEqual(harness.dispatches, ['Header\nB\nNew\nC\nD\n']);
+  assert.equal(harness.receipt.applied[1].result.confirmOnly, true);
+  assert.equal(harness.run().status, 'completed');
+});
+
+test('new Retry intents keep ordered repeats independent after reload', async context => {
+  const path = 'main.tex';
+  const operations = ['one', 'two', 'one'].map((source, sequence) => ({ type: 'edit', path, sequence,
+    patches: computeTextPatches(source, source === 'one' ? 'two' : 'one') }));
+  for (const current of ['one', 'two']) await context.test(`editor starts at ${current}`, async scenario => {
+    const harness = await retryEditor(scenario, current);
+    const skipped = operations.map(operation => ({ operation, result: { ok: false, code: 'target_file_open_failed',
+      failure: { code: 'target_file_open_failed', stage: 'navigation', changedDocument: false } } }));
+    harness.run().settlement = Settlement.settle({ operations, applyResult: { skipped } }).facts;
+    await harness.settle({ applied: [], skipped }, [{ path, content: 'one' }]);
+    const saved = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+    assert.equal(saved.retryWriteback.v, 2);
+    harness.run().retryWriteback = saved.retryWriteback;
+    await harness.retry();
+    assert.equal(harness.receipt.applied.length, operations.length);
+    if (current === 'two') assert.equal(harness.receipt.applied[0].result.alreadyPresent, true);
+    assert.deepEqual(harness.dispatches, current === 'one' ? ['two', 'one', 'two'] : ['one', 'two']);
+    assert.equal(harness.text, 'two');
+    assert.equal(harness.run().status, 'completed');
+  });
+});
+
+test('Retry retains the verified pre-image of the first remaining edit on a shared path', async context => {
+  const path = 'main.tex', original = 'Header\nB\nC\nD\n', advanced = 'Header!\nB\nC\nD\n';
+  const operations = [{ type: 'edit', path, sequence: 0, patches: require('../native-host/src/textPatch').computeTextPatches(original, advanced) },
+    { type: 'edit', path, sequence: 1, patches: [{ from: 10, to: 10, expected: '', insert: 'New\n' }] }];
+  for (const current of [advanced, original]) await context.test(current === advanced ? 'already present' : 'written', async scenario => {
+    const harness = await retryEditor(scenario, current, current === advanced ? 1 : 2);
+    const receipt = await harness.apply(original, operations);
+    assert.equal(receipt.applied[0].result.alreadyPresent === true, current === advanced);
+    assert.equal(receipt.skipped[0].result.failure.code, 'write_operation_failed');
+    const settle = () => harness.settle(receipt, [{ path, content: original }]);
+    await settle();
+    assert.equal(harness.run().retryWriteback.baseFiles[0].content, advanced);
+    harness.commit();
+    await harness.retry();
+    assert.equal(harness.receipt.applied[0].result.alreadyPresent, true);
+    assert.deepEqual(harness.dispatches, [...(current === original ? [advanced] : []), 'Header!\nB\nNew\nC\nD\n']);
+    delete receipt.applied[0].result.verifiedContent;
+    await settle();
+    assert.equal(harness.run().retryWriteback, undefined);
+  });
+});
+
+test('legacy Retry uses the intent Track mode for both dispatch and Undo despite an opposite panel setting', async context => {
+  for (const tracked of [false, true]) await context.test(tracked ? 'tracked' : 'plain', async () => {
+    let requested;
+    const harness = await retryRuntime(async (runtime, changes, project, options) => {
+      requested = options.requireReviewing;
+      const writeback = runtime.callbacks.writeback;
+      const operations = writeback.buildSyncApplyOperations(changes, project);
+      const applied = { applied: [{ operation: operations[0], result: { ok: true, verified: true, verifiedContent: after } }],
+        skipped: [], trackedChanges: tracked ? [{ path: 'main.tex', id: 'tracked-edit', key: 'native:doc:tracked-edit' }] : [] };
+      await writeback.recordUndoFromApply(project, applied);
+      return { operations, applied, hasSkippedOperations: false, settlement: Settlement.settle({ operations, applyResult: applied }) };
+    });
+    const run = harness.run();
+    run.executionSnapshot = { mode: 'auto' };
+    run.retryWriteback.requireReviewing = tracked;
+    harness.callbacks.sessions.getState().requireReviewing = !tracked;
+    await harness.retry();
+    assert.equal(requested, tracked);
+    const saved = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+    if (tracked) {
+      assert.equal(saved.trackedChangeStatus, 'pending');
+      assert.equal(saved.undoTrackedChanges[0].id, 'tracked-edit');
+    } else {
+      assert.ok(saved.undoOperations.some(operation => operation.path === 'main.tex'));
+      assert.equal(saved.undoBaseFiles.find(file => file.path === 'main.tex').content, after);
+    }
+  });
+});
+
+async function mixedRetry() {
+  const harness = await retryRuntime(async (runtime, changes, project, options) => {
+    const writeback = runtime.callbacks.writeback;
+    const operations = writeback.buildSyncApplyOperations(changes, project);
+    const applied = { ok: true, skipped: [], applied: operations.map(operation => ({ operation,
+      result: { ok: true, verified: true, verifiedContent: after, ...(operation.path === 'existing.tex'
+        ? { alreadyPresent: true, idempotent: true, changedDocument: false } : {}) } })) };
+    const saveVerification = { ok: true, state: 'verified_saved' };
+    await writeback.recordUndoFromApply(project, applied);
+    await writeback.settleWritebackRecovery(applied, project, saveVerification, writeback.getCurrentRunView(), false);
+    writeback.appendCompletionReport({ operations, applyResults: [applied], mode: 'auto', status: 'completed',
+      conclusion: options.assistantMessage, conclusionSource: { origin: 'product', key: 'writeback', outcome: 'synced',
+        prefixKey: options.assistantMessageKey, prefixLength: options.assistantMessage.length } });
+    return { operations, applied, hasSkippedOperations: false, settlement: Settlement.settle({ operations, applyResult: applied, saveVerification }) };
+  });
+  const run = harness.run(), path = 'existing.tex';
+  run.retryWriteback = { ...run.retryWriteback, operations: [
+    { type: 'edit', path, patches: require('../native-host/src/textPatch').computeTextPatches(before, after) },
+    ...run.retryWriteback.operations], baseFiles: [{ path, content: before }, ...run.retryWriteback.baseFiles] };
+  await harness.retry();
+  const saved = State.normalizePanelState(harness.snapshots.at(-1)).sessions[0].runs[0];
+  assert.equal(saved.status, 'completed');
+  return { saved, report: saved.events.filter(event => event.kind === 'report').at(-1) };
+}
+
+test('mixed Retry sync retains earlier Undo checkpoints and counts only reversible writes', async () => {
+  const { saved, report } = await mixedRetry();
+  for (const field of ['appliedOperations', 'undoOperations', 'undoBaseFiles', 'undoExpectedFiles']) {
+    assert.deepEqual(saved[field].map(item => item.path).sort(), ['first.tex', 'main.tex'], field);
+  }
+  assert.deepEqual(saved.undoExpectedFiles.map(item => item.content), [before, before]);
+  assert.deepEqual(saved.undoBaseFiles.map(item => item.content), [after, after]);
+  assert.match(report.detailStructured.meta.find(row => row.key === 'undo').value, /\b2\b/);
+});
+
+test('mixed Retry sync drops the resolved write failure even when the already-present file is different', async () => {
+  const { saved, report } = await mixedRetry();
+  assert.equal(saved.settlement.evidence.settled, 'complete');
+  assert.equal(report.failure, undefined);
+  assert.equal(Settlement.projectRunSettlement(saved).primaryFailure, null);
+});
 
 test('Retry sync Stop preserves returned writes and save evidence on its owning run', async t => {
   for (const saved of [false, true]) await t.test(saved ? 'late saved reply' : 'cancelled save confirmation', async () => {

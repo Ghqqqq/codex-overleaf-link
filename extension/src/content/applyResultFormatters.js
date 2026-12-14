@@ -23,25 +23,30 @@
     }
     const appliedEntries = getAppliedEntries(result);
     const skippedEntries = getSkippedEntries(result);
-    const applied = appliedEntries.length;
+    const isUnchanged = item => item.result?.alreadyPresent === true || item.result?.changedDocument === false;
+    const alreadyPresent = appliedEntries.filter(isUnchanged);
+    const written = appliedEntries.filter(item => !isUnchanged(item));
+    const applied = written.length;
     const skipped = skippedEntries.length;
     const skippedFailures = skippedEntries
       .map(item => normalizeSkippedFailure(item))
       .filter(Boolean);
     const primaryFailure = pickPrimarySkippedFailure(skippedFailures);
     const detail = {
-      [tx('Written', '已写入')]: appliedEntries.map(item => ({
+      [tx('Written', '已写入')]: written.map(item => ({
         [tr('detailAction')]: formatOperationType(item.operation?.type),
         [tr('detailFile')]: item.operation?.path,
         [tx('Status', '状态')]: item.result?.status
       })),
+      ...(alreadyPresent.length ? { [tr('writeAlreadyPresent')]: alreadyPresent.map(item => item.operation?.path) } : {}),
       [tr('detailSkipped')]: skippedEntries.map(item => buildSkippedDetail(item))
     };
     if (primaryFailure && primaryFailure.nextAction) {
       detail[tr('detailNext')] = primaryFailure.nextAction;
     }
     appendRunEvent({
-      title: tx(`Write result: wrote ${applied} item(s), skipped ${skipped}`, `写入结果：已写入 ${applied} 项，跳过 ${skipped} 项`),
+      title: alreadyPresent.length && !applied && !skipped ? tr('writeAlreadyPresent')
+        : tx(`Write result: wrote ${applied} item(s), skipped ${skipped}`, `写入结果：已写入 ${applied} 项，跳过 ${skipped} 项`),
       status: skipped ? 'failed' : 'completed',
       detail
     });
@@ -240,6 +245,7 @@
   }
 
   function formatCatalogFailureReason(result, path) {
+    if (result.reasonKey === 'retrySourceChanged') return tr('retrySourceChanged', { file: path });
     if (!FailureReasons?.formatFailureReasonForDisplay) return '';
     // Compact historical settlements can omit canonical validation fields.
     // Their display is still recoverable without re-normalizing stored facts.

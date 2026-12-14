@@ -206,23 +206,77 @@
 
   // A Retry sync re-settles only the files it replays: merge them over the run's original facts.
   function mergeRetrySettlement(previous, retryFacts, failureReasons = DefaultFailureReasons) {
-    if (!retryFacts || typeof retryFacts !== 'object') return previous || null;
-    if (!previous || typeof previous !== 'object') return retryFacts;
+    return mergeRetryOutcome(previous, retryFacts, { failureReasons }).facts;
+  }
+
+  function withholdAmbiguousRetry(previous, operations) {
+    const code = 'ambiguous_retry_history';
+    const skipped = operations.map(operation => ({ operation, result: { ok: false, code, changedDocument: false } }));
+    const blocked = settle({ operations, applyResult: { skipped } }).facts;
+    if (!previous) return blocked;
+    const files = new Map((previous.fileSettlements || []).map(file => [file.path, file]));
+    for (const file of blocked.fileSettlements) {
+      const original = files.get(file.path);
+      files.set(file.path, original ? { ...original, applied: original.applied === 'complete' ? 'partial' : original.applied,
+        failureCodes: [...new Set([code, ...(original.failureCodes || [])])] } : file);
+    }
+    return compactSettlementFacts({ ...previous, fileSettlements: [...files.values()],
+      failures: [...blocked.failures, ...(previous.failures || [])],
+      evidence: { ...previous.evidence, applied: previous.evidence?.applied === 'complete' ? 'partial' : previous.evidence?.applied,
+        settled: previous.evidence?.settled === 'needs-review' ? 'needs-review' : 'partial' } });
+  }
+
+  function retrySteps(operations, receipt) {
+    const entries = [...(receipt?.applied || []), ...(receipt?.skipped || [])];
+    const steps = new Map();
+    for (const [sequence, { path, type }] of operations.entries()) {
+      const matches = entries.filter(({ operation }) => operation?.path === path && operation.type === type
+        && (operation.sequence === sequence || (operation.sequence === undefined
+          && operations.filter(item => item.path === path).length === 1)));
+      const result = matches.length === 1 && matches[0].result;
+      if (result?.confirmOnly) continue;
+      if (!steps.has(path)) steps.set(path, []);
+      steps.get(path).push(result ? type : null);
+    }
+    return steps;
+  }
+
+  function mergeRetryOutcome(previous, retryFacts, { operations, receipt, failureReasons = DefaultFailureReasons } = {}) {
+    if (!retryFacts || typeof retryFacts !== 'object') return { facts: previous || null, unresolved: previous?.failures || [] };
+    if (!previous || typeof previous !== 'object') return { facts: retryFacts, unresolved: [] };
     const retried = new Map((retryFacts.fileSettlements || []).map(file => [file.path, file]));
-    const fileSettlements = [...(previous.fileSettlements || []).map(file => retried.get(file.path) || file),
+    const coverage = operations ? retrySteps(operations, receipt)
+      : new Map([...retried].map(([path, file]) => [path, file.operationIds?.length ? ['unknown'] : []]));
+    const unresolved = (previous.failures || []).filter(failure => {
+      const step = coverage.get(failure.file)?.shift();
+      const type = failure.operationType === 'retry-edit' ? 'edit' : failure.operationType;
+      return !step || (step !== 'unknown' && type && type !== step);
+    });
+    const fileSettlements = [...(previous.fileSettlements || []).map(file => {
+      const retry = retried.get(file.path);
+      if (!retry) return file;
+      const merged = file.documentEffect === 'changed' && retry.documentEffect === 'unchanged'
+        ? { ...file, applied: retry.applied === 'failed' ? 'partial' : retry.applied,
+          readBack: retry.readBack, failureCodes: retry.failureCodes } : retry;
+      const pending = unresolved.filter(failure => failure.file === file.path);
+      return !pending.length ? merged : { ...merged, applied: merged.applied === 'complete' ? 'partial' : merged.applied,
+        failureCodes: [...new Set([...(merged.failureCodes || []), ...pending.map(failure => failure.code)])] };
+    }),
       ...[...retried.values()].filter(file => !(previous.fileSettlements || []).some(old => old.path === file.path))];
-    const stillFailing = new Set(fileSettlements.flatMap(file => file.failureCodes || []));
-    const resolved = new Set([...retried.values()].filter(file => file.applied === 'complete').map(file => file.path));
-    const failures = [...(previous.failures || []).filter(failure => !resolved.has(failure.file)
-      && (failure.file || stillFailing.has(failure.code))), ...(retryFacts.failures || [])];
+    const failures = [...(retryFacts.failures || []), ...unresolved];
     const all = (key, value) => fileSettlements.every(file => file[key] === value);
     const any = (key, value) => fileSettlements.some(file => file[key] === value);
-    return compactSettlementFacts({ ...previous, fileSettlements, failures, documentEffect: retryFacts.documentEffect === 'changed' ? 'changed' : previous.documentEffect,
+    const incomplete = failures.length || previous.compaction?.omittedFailures;
+    const applied = !incomplete && all('applied', 'complete') ? 'complete'
+      : any('applied', 'complete') || any('applied', 'partial') ? 'partial' : 'none';
+    const settled = deriveSettledEvidence(selectPrimaryFailure(failures, failureReasons), fileSettlements);
+    const facts = compactSettlementFacts({ ...previous, fileSettlements, failures, documentEffect: retryFacts.documentEffect === 'changed' ? 'changed' : previous.documentEffect,
       evidence: { ...previous.evidence, saved: retryFacts.evidence?.saved || previous.evidence?.saved,
-        applied: all('applied', 'complete') ? 'complete' : any('applied', 'complete') ? 'partial' : previous.evidence?.applied,
+        applied,
         readBack: all('readBack', 'exact') ? 'exact' : any('readBack', 'mismatch') ? 'mismatch' : 'partial',
-        settled: deriveSettledEvidence(selectPrimaryFailure(failures, failureReasons), fileSettlements) },
+        settled: incomplete && settled === 'complete' ? 'partial' : settled },
       capturedAt: retryFacts.capturedAt || previous.capturedAt });
+    return { facts, unresolved };
   }
 
   function deriveSettledEvidence(primaryFailure, fileSettlements = []) {
@@ -648,6 +702,12 @@
   }
 
   function attachVerifiedContentToOperation(operation, result) {
+    if (result?.alreadyPresent === true) {
+      return operation?.type === 'edit' && result.ok === true && result.verified === true
+        && result.changedDocument === false && typeof result.verifiedContent === 'string'
+        ? { type: 'edit', path: operation.path, patches: operation.patches, replaceAll: operation.replaceAll,
+          alreadyPresent: true, verifiedContent: result.verifiedContent } : null;
+    }
     if (!operation || typeof operation !== 'object') return operation;
     const createdDirectories = (Array.isArray(result?.createdDirectories) ? result.createdDirectories
       : Array.isArray(result?.moveProof?.createdDirectories) ? result.moveProof.createdDirectories : [])
@@ -746,7 +806,9 @@
     SETTLEMENT_FACTS_MAX_BYTES,
     aggregateFileSettlements,
     applySettlementTransition,
+    mergeRetryOutcome,
     mergeRetrySettlement,
+    withholdAmbiguousRetry,
     acceptDiagnosticStatus,
     attachVerifiedContentToOperation,
     attachAcceptNotVerifiedFailure,

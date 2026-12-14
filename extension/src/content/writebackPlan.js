@@ -185,8 +185,15 @@
   function buildAuditSummaryFromApply({ operations = [], applyResults = [], blockedFiles = [], resultStatus = 'completed', saveVerification = null } = {}) {
     const appliedFiles = [];
     const skippedFiles = [];
+    const changes = (operations || []).slice();
     for (const result of applyResults || []) {
       for (const item of getAppliedEntries(result)) {
+        if (item.result?.alreadyPresent === true || item.result?.changedDocument === false) {
+          const index = changes.findIndex(operation => operation?.path === item.operation?.path
+            && operation?.type === item.operation?.type && operation?.sequence === item.operation?.sequence);
+          if (index >= 0) changes.splice(index, 1);
+          continue;
+        }
         appliedFiles.push(summarizeOperationForAudit(item.operation, item.result, 'applied'));
       }
       for (const item of getSkippedEntries(result)) {
@@ -194,8 +201,8 @@
       }
     }
     return {
-      changedFiles: (operations || []).map(operation => summarizeOperationForAudit(operation, {}, 'changed')),
-      ['diffSummary']: buildAuditDiffSummary(operations),
+      changedFiles: changes.map(operation => summarizeOperationForAudit(operation, {}, 'changed')),
+      ['diffSummary']: buildAuditDiffSummary(changes),
       blockedFiles,
       appliedFiles,
       skippedFiles,

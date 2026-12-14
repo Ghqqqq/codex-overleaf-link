@@ -68,7 +68,11 @@
           continue;
         }
         const currentBeforeEdit = workingFilesByPath.get(operation.path);
-        if (!fullRestoreEditPaths.has(operation.path)) {
+        if (operation.alreadyPresent === true) {
+          if (currentBeforeEdit !== operation.verifiedContent && undo.some(item => item.path === operation.path || item.to === operation.path)) {
+            unavailable.set(operation.path, 'snapshot_undo_unavailable');
+          }
+        } else if (!fullRestoreEditPaths.has(operation.path)) {
           const hasAppliedPatches = Array.isArray(operation.appliedPatches) && typeof operation.verifiedContent === 'string';
           const inversePatches = hasAppliedPatches
             ? buildVerifiedInversePatches(operation.appliedPatches, operation.verifiedContent)
@@ -155,7 +159,7 @@
       if (mappedPaths.has(inverse.path) && inverseBases.has(inverse)) {
         const current = workingFilesByPath.get(inverse.path);
         const base = StaleGuard.buildBaseFileLookup([{ path: inverse.path, content: inverseBases.get(inverse) }]);
-        const fresh = StaleGuard.checkOperationFreshness(inverse, current, base);
+        const fresh = StaleGuard.checkOperationFreshness(inverse, current, base, { noTraceUndo: true });
         const prepared = fresh.ok && inverse.patches
           ? fresh.preparedPatches || StaleGuard.prepareOperationPatches(inverse, current, base) : fresh;
         if (typeof current !== 'string' || !prepared.ok) {
@@ -219,10 +223,11 @@
   function selectExpectedFilesForTrackedUndo(project, operations = [], trackedChanges = [], previousExpectedFiles = []) {
     const checkpoint = buildUndoCheckpoint(project, operations);
     const unavailable = new Set(checkpoint.undoUnavailable.map(item => item.path));
-    const mappedPaths = new Set(operations.filter(operation => Array.isArray(operation?.appliedPatches)).map(operation => operation.path));
+    const mappedPaths = new Set(operations.filter(operation => operation?.alreadyPresent === true
+      || Array.isArray(operation?.appliedPatches)).map(operation => operation.path));
     const paths = new Set();
     for (const change of trackedChanges || []) if (change?.path) paths.add(change.path);
-    for (const operation of operations || []) {
+    for (const operation of checkpoint.appliedOperations) {
       if (operation?.path) paths.add(operation.path);
       if (operation?.to) paths.add(operation.to);
     }
@@ -237,7 +242,7 @@
     // This preserves the editor's unchanged line endings and collaborator
     // content, including when the ZIP baseline used a different representation.
     const hasVerifiedPatches = operations.some(operation => typeof operation?.verifiedContent === 'string'
-      && Array.isArray(operation.patches) && operation.patches.length);
+      && (operation.alreadyPresent === true || operation.patches?.length));
     const restored = hasVerifiedPatches ? buildExpectedFilesAfterOperations({ files: checkpoint.undoBaseFiles }, checkpoint.undoOperations) : new Map();
     for (const file of project?.files || []) {
       if (paths.has(file?.path) && !unavailable.has(file.path) && typeof file?.content === 'string' && !expectedByPath.has(file.path)) {
@@ -255,7 +260,7 @@
       undoOperations,
       undoBaseFiles: filesMapToList(selectUndoBaseFiles(expectedFiles, undoOperations)),
       undoUnavailable,
-      appliedOperations: (appliedOperations || []).map(operation => unavailable.has(operation?.path)
+      appliedOperations: (appliedOperations || []).filter(operation => operation?.alreadyPresent !== true).map(operation => unavailable.has(operation?.path)
         ? { ...operation, undoUnavailable: unavailable.get(operation.path) } : operation)
     };
   }
@@ -666,6 +671,7 @@
   }
 
   return {
+    applyTextPatches,
     getUndoUnavailableFiles,
     withAvailableUndo,
     compactUnavailableUndoOperations,

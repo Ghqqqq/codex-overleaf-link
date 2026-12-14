@@ -552,27 +552,28 @@
     // landed in Overleaf. The manual-confirm path already records undo right
     // after its write — match that ordering here (v1.6.2).
     appendApplyResult(applied);
+    const written = { ...applied, applied: (applied?.applied || []).filter(entry => entry?.result?.alreadyPresent !== true
+      && entry?.result?.changedDocument !== false) };
     await recordUndoFromApply(project, applied);
     const skippedEntries = getSkippedEntries(applied);
     if (skippedEntries.length) {
-      appendPartialWritebackWarning(applied);
+      appendPartialWritebackWarning(written);
     }
     if (runMode === 'auto') {
-      renderReadOnlyDiffReview(getAppliedSyncChanges(syncChanges, applied));
+      renderReadOnlyDiffReview(getAppliedSyncChanges(syncChanges, written));
     }
     const appliedPaths = getAppliedOperationPaths(applied);
+    const writtenPaths = getAppliedOperationPaths(written);
     appendRunEvent({
       title: tx('Overleaf writeback returned its result.', 'Overleaf 写回已返回结果。'),
       status: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
       activity: { v: 1, kind: 'sync', id: writebackActivityId,
         state: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
         paths: operations.map(operation => operation.path).filter(Boolean),
-        written: appliedPaths.length, skipped: skippedEntries.length }
+        written: written.applied.length, skipped: skippedEntries.length }
     });
-    // Only probe save-state + refresh the mirror when real writes landed. A
-    // zero-write run (every operation skipped) has nothing to save-verify, so
-    // skip the ~5s probe and its misleading "could not verify saved" warning
-    // (v1.6.2).
+    // Already-present text also needs independent save and mirror evidence.
+    // Skip the save probe only when every operation was skipped.
     let confirmation;
     try {
       confirmation = appliedPaths.length
@@ -618,8 +619,8 @@
         appendRunRecordEvent(saveTarget.recordId, { kind: 'technical', title: 'Mirror refresh requires a fresh read', status: 'info', detail: { reason: error.message } });
         return invalidateWritebackMirror(saveTarget);
       }), saveTarget);
-    const compileSummary = appliedPaths.length
-      ? await autoRecompileAfterWriteback(appliedPaths, saveVerification, {
+    const compileSummary = writtenPaths.length
+      ? await autoRecompileAfterWriteback(writtenPaths, saveVerification, {
         autoRecompile: options.autoRecompile,
         mode: runMode,
         runProjectId: saveTarget.runProjectId
@@ -634,7 +635,7 @@
     const hasSkippedApplyResult = skippedEntries.length > 0;
     const writebackIncomplete = !hasConfirmedApplyResult || hasSkippedApplyResult;
     const summaryLine = appendChangeSummary({
-      notes: hasConfirmedApplyResult
+      notes: appliedPaths.length && !writtenPaths.length ? tr('writeAlreadyPresent') : hasConfirmedApplyResult
         ? tx('Local Codex changes were synced back to Overleaf.', '本地 Codex 改动已同步回 Overleaf。')
         : tx('Local Codex changes were sent to Overleaf, but Codex could not confirm the write result.', '本地 Codex 改动已发送到 Overleaf，但 Codex 没能确认写入结果。'),
       operations,
@@ -656,7 +657,7 @@
     const writebackNextStep = !hasConfirmedApplyResult
       ? tx('Check Overleaf manually before running again. Local mirror refresh and auto compile were skipped.', '再次运行前请先手动检查 Overleaf。本地 mirror 刷新和自动编译已跳过。')
       : hasSkippedApplyResult
-        ? formatWritebackSkippedNextStep(applied)
+        ? formatWritebackSkippedNextStep(written)
         : tx('Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。');
     appendCompletionReport({
       conclusion: appendCompileSummaryToConclusion(writebackConclusion, compileSummary),

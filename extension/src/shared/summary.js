@@ -138,7 +138,7 @@
     const operations = [];
     for (const result of applyResults) {
       for (const item of getApplyResultEntries(result, 'applied')) {
-        if (item?.operation) {
+        if (item?.operation && item.result?.alreadyPresent !== true && item.result?.changedDocument !== false) {
           operations.push(item.operation);
         }
       }

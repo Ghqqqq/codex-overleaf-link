@@ -70,6 +70,32 @@ function roundtripRun(run, fallback = true) {
   return Session.normalizePanelState({ activeSessionId: 's', sessions: [JSON.parse(JSON.stringify(row))] }).sessions[0].runs[0];
 }
 
+test('persisted reports localize already-present edits separately from written and skipped counts', () => {
+  const existing = { operation: { type: 'edit', path: 'existing.tex' },
+    result: { ok: true, alreadyPresent: true, changedDocument: false, verified: true, verifiedContent: 'existing' } };
+  const written = { operation: { type: 'edit', path: 'written.tex' },
+    result: { ok: true, changedDocument: true, verified: true, verifiedContent: 'written' } };
+  for (const applied of [[existing], [existing, written]]) {
+    const operations = applied.map(entry => entry.operation);
+    const applyResult = { ok: true, applied, skipped: [] };
+    const run = outcomeRun({ locale: 'en', operations, applyResults: [applyResult],
+      conclusion: productText('synced', 'en'), conclusionSource: { origin: 'product', key: 'writeback', outcome: 'synced', prefixLength: 0 } },
+    { settlement: Settlement.settle({ operations, applyResult }).facts });
+    for (const locale of ['en', 'zh']) {
+      const tx = (en, zh) => locale === 'zh' ? zh : en;
+      const rows = Completion.projectCompletionMeta(run.events[0].detailStructured.meta, run, {
+        tx, getLocale: () => locale, isTrackedChangeLifecycleRun: () => false, projectRunSettlement: Settlement.projectRunSettlement });
+      const present = rows.find(row => row.key === 'alreadyPresent');
+      assert.equal(present.label, I18n.t(locale, 'writeAlreadyPresent'));
+      assert.equal(present.value, existing.operation.path);
+      assert.deepEqual(rows.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [applied.length - 1, 0]);
+      const summary = Completion.summarizeCompletionMeta(rows, run, { tx });
+      if (applied.length === 1) assert.equal(summary.facts.find(fact => fact.key === 'write').text, present.label);
+      assert.equal(projectOutcome(run, locale), null);
+    }
+  }
+});
+
 test('new refresh reports distinguish Ask zero writes from Auto uncertainty through storage', () => {
   for (const locale of ['en', 'zh']) {
     for (const [mode, fields, kind] of [['ask', {}, 'didnt-finish'], ['auto', {}, 'didnt-finish'],
@@ -102,7 +128,7 @@ test('new refresh reports distinguish Ask zero writes from Auto uncertainty thro
   }
 });
 
-async function governanceReport(locale, assistantMessage, rules) {
+async function autoWriteback(locale, rules, changes, project, overrides = {}, assistantMessage = '') {
   const tx = (en, zh) => locale === 'zh' ? zh : en;
   const tr = (key, values) => I18n.t(locale, key, values);
   const plan = require('../extension/src/content/writebackPlan').create({ tx, tr,
@@ -112,7 +138,7 @@ async function governanceReport(locale, assistantMessage, rules) {
   // Load the complete browser module; production planning, governance and settlement own the result.
   const window = {};
   require('node:vm').runInNewContext(require('node:fs').readFileSync(
-    require.resolve('../extension/src/content/writebackOrchestrator'), 'utf8'), { window, Function });
+    require.resolve('../extension/src/content/writebackOrchestrator'), 'utf8'), { window, Function, setTimeout, clearTimeout });
   let input;
   const orchestrator = window.CodexOverleafWritebackOrchestrator.create({ ...plan, tx, tr, getLocale: () => locale,
     getState: () => ({ mode: 'auto' }), cleanFinalAnswer: value => String(value || '').trim(),
@@ -120,11 +146,112 @@ async function governanceReport(locale, assistantMessage, rules) {
     appendCompletionReport: value => { input = value; },
     buildSyncApplyOperations: require('../extension/src/content/writebackController').buildSyncApplyOperations,
     getSkippedEntries: result => result.skipped || [], formatWritebackSkippedNextStep: () => '',
-    writebackSettlement: Settlement });
-  const result = await orchestrator.applySyncChangesToOverleaf([{ path: 'main.tex', content: 'after' }],
-    { files: [{ path: 'main.tex', content: 'before' }] }, { mode: 'auto', assistantMessage });
-  return { input: { ...input, locale }, fields: { settlement: result.settlement.facts } };
+    writebackSettlement: Settlement, ...overrides });
+  const result = await orchestrator.applySyncChangesToOverleaf(changes, project, { mode: 'auto', assistantMessage,
+    requireReviewing: false, autoRecompile: false });
+  await orchestrator.getPendingMirrorRefresh();
+  return { input: { ...input, locale }, fields: { settlement: result.settlement.facts }, audit: result.audit };
 }
+
+function governanceReport(locale, assistantMessage, rules) {
+  return autoWriteback(locale, rules, [{ path: 'main.tex', content: 'after' }],
+    { files: [{ path: 'main.tex', content: 'before' }] }, {}, assistantMessage);
+}
+
+async function attributedWrites(changes) {
+  const writeback = require('../extension/src/content/writebackController');
+  const project = { id: 'p', files: [...new Set(changes.map(change => change.path))].map(path => ({ path, content: 'word' })) };
+  const events = [];
+  let diff, checkpoint;
+  const result = await autoWriteback('en', {}, changes, project, {
+    getCurrentRunView: () => ({ runProjectId: 'p', sessionId: 's', recordId: 'r' }), getCurrentProjectId: () => 'p',
+    writebackController: writeback, getAppliedOperationPaths: writeback.getAppliedOperationPaths,
+    getAppliedSyncChanges: writeback.getAppliedSyncChanges, compileAdapter: require('../extension/src/shared/compileAdapter'),
+    hasApplyResultEntries: value => value.applied.length > 0, hasSkippedApplyOperations: () => false,
+    ensureReviewingBeforeWrite: async () => ({ ok: true }), appendRunEvent: event => events.push(event), appendRunRecordEvent() {},
+    appendOperationsPreview() {}, renderReadOnlyDiffReview: value => { diff = value; }, appendChangeSummary: () => '',
+    recordUndoFromApply: (_project, value) => { checkpoint = value; },
+    assetTransferBroker: { async applyOperations({ operations }) {
+      return { ok: true, skipped: [], applied: structuredClone(operations).map((operation, index) => ({ operation,
+        result: { ok: true, verified: true, verifiedContent: changes[index].content,
+          ...(changes[index].existing ? { alreadyPresent: operation.type === 'edit', changedDocument: false, idempotent: true } : {}) } })) };
+    } },
+    callPageBridge: async () => ({ ok: true, state: 'verified_saved' }),
+    sendBackgroundNative: async ({ params }) => ({ ok: true, result: { ok: true,
+      confirmed: params.expectedFiles.map(file => ({ path: file.path, hash: file.sha256 })) } }) });
+  return { ...result, diff, checkpoint, activity: events.find(event => event.activity?.state === 'completed').activity };
+}
+
+test('audit and Change History distinguish unchanged receipts from written files without losing save evidence', async () => {
+  const history = require('../extension/src/shared/changeHistoryModel');
+  const existing = { path: 'existing.tex', type: 'write', previousContent: 'word', content: 'words', existing: true };
+  for (const mixed of [false, true]) {
+    const changes = [existing, { type: 'create', path: 'exists.tex', content: 'words', existing: true }];
+    if (mixed) changes.push({ ...existing, path: 'written.tex', existing: false });
+    const { audit, fields, input, activity } = await attributedWrites(changes);
+    const paths = mixed ? ['written.tex'] : [];
+    assert.equal(activity.written, paths.length);
+    const report = Transcript.buildHumanCompletionReport(input);
+    assert.deepEqual(report.structured.meta.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [paths.length, 0]);
+    assert.deepEqual(audit.appliedFiles.map(file => file.path), paths);
+    assert.deepEqual(audit.changedFiles.map(file => file.path), paths);
+    assert.equal(audit.diffSummary.filesChanged, paths.length);
+    assert.equal(audit.saveVerification.state, 'verified_saved');
+    assert.equal(fields.settlement.fileSettlements.find(file => file.path === existing.path).readBack, 'exact');
+    const [row] = history.project([{ ...audit, projectId: 'p', sessionId: 's', turnId: 'r' }], { projectId: 'p',
+      accountScopeId: 'account', sessions: [{ id: 's', runs: [{ id: 'r', status: 'completed', ...fields }] }] });
+    assert.equal(row.status, mixed ? 'written' : 'unchanged');
+    assert.equal(row.hasWrites, mixed);
+    assert.deepEqual(row.paths, paths);
+  }
+});
+
+test('an unchanged Retry on a previously written path resolves only its outstanding failure', () => {
+  const path = 'main.tex', first = { type: 'edit', path, sequence: 0 }, second = { ...first, sequence: 1 };
+  const verified = { ok: true, verified: true };
+  const previous = Settlement.settle({ operations: [first, second], applyResult: {
+    applied: [{ operation: first, result: { ...verified, changedDocument: true } }],
+    skipped: [{ operation: second, result: { ok: false, code: 'write_operation_failed', changedDocument: false } }] } }).facts;
+  const retried = Settlement.settle({ operations: [second], applyResult: { applied: [{ operation: second,
+    result: { ...verified, alreadyPresent: true, changedDocument: false } }] } }).facts;
+  const settlement = Settlement.mergeRetrySettlement(previous, retried);
+  assert.equal(settlement.fileSettlements[0].documentEffect, 'changed');
+  assert.equal(settlement.fileSettlements[0].applied, 'complete');
+  assert.deepEqual(settlement.fileSettlements[0].operationIds, previous.fileSettlements[0].operationIds);
+  assert.deepEqual(settlement.fileSettlements[0].failureCodes, []);
+  assert.deepEqual(settlement.failures, []);
+  const [row] = require('../extension/src/shared/changeHistoryModel').project([{ projectId: 'p', sessionId: 's', turnId: 'r',
+    appliedFiles: [] }], { projectId: 'p', accountScopeId: 'account', sessions: [{ id: 's', runs: [{ id: 'r', status: 'completed', settlement }] }] });
+  assert.deepEqual(row.paths, [path]);
+  assert.equal(row.status, 'written');
+});
+
+test('a changed Retry source replaces the earlier failure with localized rerun guidance after reload', () => {
+  const operation = { type: 'edit', path: 'main.tex' }, operations = [operation];
+  const skipped = code => ({ applied: [], skipped: [{ operation, result: { ok: false, code,
+    failure: { ...Failures.normalizeWritebackFailure({ ok: false, code }, operation), operationType: 'retry-edit', changedDocument: false } } }] });
+  const applyResult = skipped('stale_source_changed');
+  const settlement = Settlement.mergeRetrySettlement(Settlement.settle({ operations, applyResult: skipped('write_operation_failed') }).facts,
+    Settlement.settle({ operations, applyResult }).facts);
+  const run = outcomeRun({ status: 'failed', operations, applyResults: [applyResult], conclusion: productText('partial_sync', 'en'),
+    conclusionSource: { origin: 'product', key: 'writeback', outcome: 'partial_sync', prefixLength: 0 } }, { settlement });
+  assert.equal(Settlement.projectRunSettlement(run).primaryFailure.code, 'stale_source_changed');
+  for (const locale of ['zh', 'en']) {
+    const outcome = projectOutcome(run, locale);
+    assert.equal(outcome.title, I18n.t(locale, 'retrySourceChanged', { file: operation.path }));
+  }
+});
+
+test('Written changes and sync activity attribute operations rather than paths on a shared file', async () => {
+  const changes = [['word', 'words'], ['words', 'words!'], ['words!', 'words!!']].map(([previousContent, content], index) =>
+    ({ path: 'main.tex', type: 'write', previousContent, content, existing: index === 0 }));
+  const { activity, diff, checkpoint, input } = await attributedWrites(changes);
+  assert.deepEqual(diff, changes.slice(1));
+  assert.equal(activity.written, 2);
+  assert.equal(checkpoint.applied.length, 3);
+  const report = Transcript.buildHumanCompletionReport(input);
+  assert.deepEqual(report.structured.meta.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [2, 0]);
+});
 
 test('governance blocks preserve the model prefix and project the actual path-rule cause', async () => {
   const prefix = 'Added % b6-readonly …\nModel 原文🙂  stays exact.';

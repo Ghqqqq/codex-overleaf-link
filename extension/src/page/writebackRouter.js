@@ -401,8 +401,27 @@
         })
       };
     }
+    const retryReplay = options.retryCreates === true ? new Map() : null;
+    if (retryReplay) {
+      const previousByPath = new Map();
+      operations = operations.map((operation, index) => {
+        const { type, path, patches, replaceAll, sequence = index } = normalizeOperationPaths(operation);
+        const previous = previousByPath.get(path);
+        if (type !== 'edit') {
+          previousByPath.delete(path);
+          return operation;
+        }
+        const payload = patches?.length ? JSON.stringify(patches.map(({ from, to, expected, insert }) => [from, to, expected, insert]))
+          : typeof replaceAll === 'string' ? JSON.stringify(replaceAll) : null;
+        const replay = { previous, payload, duplicate: payload !== null && payload === previous?.payload };
+        previousByPath.set(path, replay);
+        retryReplay.set(sequence, retryReplay.has(sequence) ? null : replay);
+        return { ...operation, sequence };
+      });
+    }
     const result = await applyOperationsCore(operations, {
       ...options,
+      retryReplay,
       noTraceUndo: false,
       trackReviewingChanges
     });
@@ -502,7 +521,8 @@
     const deferredCreates = [];
     let haltRemainingOperations = false;
     const reopenQueue = new Map();
-    const failedNavigations = new Map();
+    const failedEdits = new Map();
+    const initialWrite = !options.retryReplay && !options.noTraceUndo;
     let reopenBlock = null;
     const deadlineFailure = () => Number.isFinite(options.deadlineAt) && now() >= options.deadlineAt
       ? { ok: false, code: 'writeback_deadline_exceeded', changedDocument: false,
@@ -514,6 +534,7 @@
       return code ? writeGuardSurface.abortDispatchResult(code, runProjectId || null, projectId).skipped[0].result : null;
     };
     const editOptions = navigation => ({ navigation, baseFileLookup, provenanceReferences, runProjectId, deadlineAt: options.deadlineAt,
+      retryReplay: options.retryReplay,
       reviewGuard: options.reviewGuard, reviewAwait: options.reviewAwait,
       recheckEditDispatch: () => {
         if (readWriteCancellationSequence() !== cancelBaselineSequence) return cancelledSkipResult;
@@ -526,6 +547,9 @@
       } : null,
       trackReviewingChanges: options.trackReviewingChanges === true, noTraceUndo: options.noTraceUndo === true });
     const record = (operation, result) => {
+      if (operation.type === 'edit' && options.retryReplay?.get(operation.sequence)?.duplicate) {
+        result = { ...result, confirmOnly: true };
+      }
       if (result.trackedChangeCapture) trackedChangeCaptures.push(result.trackedChangeCapture);
       if (operation.type === 'edit' && result.ok && Array.isArray(result.trackedChanges)) {
         trackedChanges.push(...result.trackedChanges);
@@ -563,12 +587,13 @@
       }
       const pathSafety = validateOperationProjectPaths(operation);
       if (!pathSafety.ok) {
+        if (initialWrite && operation.type === 'edit' && operation.path) failedEdits.set(operation.path, pathSafety);
         skipped.push({ operation, result: pathSafety });
         continue;
       }
       let result;
       if (operation.type === 'edit') {
-        const failed = failedNavigations.get(operation.path);
+        const failed = failedEdits.get(operation.path);
         if (failed) {
           record(operation, priorEditFailed(operation.path, failed));
           continue;
@@ -585,8 +610,8 @@
           reopenQueue.set(operation.path, { head: operation, operations: new Set([operation]), navigation, result });
           continue;
         }
-        if (result.failure?.stage === 'navigation' || result.failure?.code === 'document_identity_mismatch') {
-          failedNavigations.set(operation.path, result);
+        if (!result.ok && (initialWrite || result.failure?.stage === 'navigation' || result.failure?.code === 'document_identity_mismatch')) {
+          failedEdits.set(operation.path, result);
         }
       } else if (['binary-create', 'overwrite-binary'].includes(operation.type)) {
         result = await applyBinaryAssetOperation(operation, { baseFileLookup, baseBinaryFileLookup });
@@ -726,15 +751,34 @@
     return { ...provenance, reason: failure.userMessage, failure };
   }
 
+  function hasMountedEditorRead(capture, text) {
+    if (typeof text !== 'string') return false;
+    if (capture?.ok) return capture.text === text;
+    const identity = getActiveEditorIdentity();
+    if (identity?.type === 'codemirror-view') {
+      const view = identity.view, doc = view?.state?.doc;
+      return view?.dom?.isConnected === true && typeof view.dispatch === 'function' && doc === identity.doc
+        && doc?.length === text.length && doc.toString() === text;
+    }
+    return false;
+  }
+
+  function retrySourceChanged(path) {
+    const reason = `${path} changed since the failed sync. No edit was applied. Rerun the task.`;
+    return { ok: false, code: 'stale_source_changed', reasonKey: 'retrySourceChanged', reason, changedDocument: false,
+      failure: buildPageFailure('stale_source_changed', { file: path, operationType: 'retry-edit',
+        changedDocument: false, retryable: false, userMessage: reason, evidence: { writeStarted: false } }) };
+  }
+
   async function applyEditOperation(operation, options = {}) {
     const reviewBlock = options.reviewGuard?.();
     if (reviewBlock) return reviewBlock;
+    const replay = options.retryReplay?.get(operation.sequence);
+    if (options.retryReplay && (!replay || (replay.previous && !replay.previous.confirmed))) return retrySourceChanged(operation.path);
     const currentPath = getActiveFilePath();
     const identityContext = options.navigation.identityContext;
     const editorReady = await awaitReview(options, () => ensureEditorReadyForOperation(operation, currentPath, identityContext, options));
-    if (!editorReady.ok) {
-      return editorReady;
-    }
+    if (!editorReady.ok) return editorReady;
 
     if (options.noTraceUndo === true) {
       const editing = await awaitReview(options, () => confirmNoTraceUndoEditing(options));
@@ -742,22 +786,25 @@
     }
     const trackReviewingChanges = options.trackReviewingChanges === true;
     const forbidTrackedChanges = options.forbidTrackedChanges === true;
-    const observeTrackedChanges = trackReviewingChanges || forbidTrackedChanges;
-    const operationPaths = collectOperationPaths([operation]);
-    const captureBaseline = trackReviewingChanges ? prepareTrackedChangeCapture(operation.path) : null;
-    const trackedBefore = observeTrackedChanges
-      ? (captureBaseline?.refs || collectTrackedChangeRefsForPaths(operationPaths))
-      : [];
-    let current = editorReady.text;
-    let freshness = window.CodexOverleafStaleGuard?.checkOperationFreshness(
-      operation,
-      current,
-      options.baseFileLookup
+    const hasPatches = Array.isArray(operation.patches) && operation.patches.length > 0;
+    const base = replay?.duplicate ? replay.previous.base : options.baseFileLookup?.get(operation.path);
+    if (replay) replay.base = base;
+    const lookup = replay?.duplicate ? new Map([[operation.path, base]]) : options.baseFileLookup;
+    const intended = hasPatches && typeof base === 'string' && !options.noTraceUndo
+      ? applyTextPatches(base, operation.patches) : replay && typeof operation.replaceAll === 'string'
+        ? { ok: true, text: operation.replaceAll } : null;
+    if (replay && (!intended?.ok || !window.CodexOverleafStaleGuard)) return retrySourceChanged(operation.path);
+    const checkFreshness = (text, capture) => window.CodexOverleafStaleGuard?.checkOperationFreshness(
+      operation, text, lookup, { noTraceUndo: options.noTraceUndo, retryReplay: Boolean(replay), confirmOnly: replay?.duplicate,
+        patchedBase: intended?.ok && hasMountedEditorRead(capture, text) ? intended.text : undefined }
     ) || { ok: true };
+    let current = editorReady.text;
+    let freshness = checkFreshness(current, editorReady.capture);
     if (!freshness.ok) {
-      const ready = await awaitReview(options, () => waitForFreshEditorTextForOperation(operation, options.baseFileLookup, 1500, identityContext, options.provenanceReferences));
+      const ready = await awaitReview(options, () => waitForFreshEditorTextForOperation(operation, checkFreshness, 1500, identityContext, options.provenanceReferences));
       if (options.reviewGuard?.()) return options.reviewGuard();
       if (!ready.ok) {
+        if (replay) return retrySourceChanged(operation.path);
         const decorated = attachWritebackDebug(freshness, 'stale_guard', operation, options.baseFileLookup, current, {
           initialActivePath: currentPath,
           editorReadyDebug: editorReady.debug || null,
@@ -797,10 +844,14 @@
 
     let nextContent = null;
     let preparedPatches;
-    if (Array.isArray(operation.patches) && operation.patches.length) {
-      preparedPatches = freshness.preparedPatches || window.CodexOverleafStaleGuard?.prepareOperationPatches(operation, current, options.baseFileLookup)
+    if (freshness.alreadyPresent) {
+      nextContent = current;
+    } else if (hasPatches) {
+      preparedPatches = freshness.preparedPatches || window.CodexOverleafStaleGuard?.prepareOperationPatches(operation, current, lookup,
+        { retryReplay: Boolean(replay), confirmOnly: replay?.duplicate, noTraceUndo: options.noTraceUndo })
         || { ok: true, patches: operation.patches };
-      const patched = preparedPatches.ok ? applyTextPatches(current, preparedPatches.patches) : preparedPatches;
+      const patched = !preparedPatches.ok ? preparedPatches : intended && current === base
+        ? intended : applyTextPatches(current, preparedPatches.patches);
       if (!patched.ok) {
         const decorated = attachWritebackDebug(patched, 'apply_text_patches', operation, options.baseFileLookup, current, {
           initialActivePath: currentPath,
@@ -827,6 +878,7 @@
         return decorated;
       }
       nextContent = patched.text;
+      if (!options.noTraceUndo && nextContent === current && intended?.ok) freshness.alreadyPresent = true;
     } else if (typeof operation.replaceAll === 'string') {
       nextContent = operation.replaceAll;
     } else if (typeof operation.find === 'string' && typeof operation.replace === 'string') {
@@ -844,6 +896,12 @@
       };
     }
 
+    const observeTrackedChanges = !freshness.alreadyPresent && (trackReviewingChanges || forbidTrackedChanges);
+    const operationPaths = collectOperationPaths([operation]);
+    const captureBaseline = observeTrackedChanges && trackReviewingChanges ? prepareTrackedChangeCapture(operation.path) : null;
+    const trackedBefore = observeTrackedChanges
+      ? (captureBaseline?.refs || collectTrackedChangeRefsForPaths(operationPaths))
+      : [];
     await awaitReview(options, () => settleDocumentProvenance(operation.path, options.provenanceReferences, identityContext, options.deadlineAt));
     if (options.noTraceUndo === true) {
       const blocked = typeof options.recheckWriteProject === 'function'
@@ -880,12 +938,24 @@
     if (editorReady.documentId && (provenance.identityState !== 'match'
       || provenance.capture?.documentIdentity.documentId !== editorReady.documentId)) return documentMismatchResult(operation.path);
     if (getActiveFilePath() !== operation.path || dispatchText !== current) {
+      if (replay) return retrySourceChanged(operation.path);
       const reason = 'The editor changed before the edit could be applied; the document was not overwritten.';
       return { ok: false, code: 'stale_source_changed', reason,
         failure: buildPageFailure('stale_source_changed', { file: operation.path,
           operationType: options.noTraceUndo ? 'undo' : 'edit', changedDocument: false, userMessage: reason }) };
     }
-    const result = Array.isArray(operation.patches) && operation.patches.length
+    if (freshness.alreadyPresent) {
+      if (!hasMountedEditorRead(provenance.capture, dispatchText)) {
+        return documentMismatchResult(operation.path, { ok: false, code: 'document_identity_mismatch', identityState: 'unavailable' });
+      }
+      if (replay) replay.confirmed = true;
+      const sourceContent = intended.text;
+      window.CodexOverleafStaleGuard.updateExpectedFileContent(options.baseFileLookup, operation.path, sourceContent);
+      return { ok: true, verified: true, verifiedContent: current, changedDocument: false,
+        ...(sourceContent !== current ? { sourceContent } : {}),
+        alreadyPresent: true, idempotent: true, trackedChanges: [] };
+    }
+    const result = hasPatches
       ? replaceActiveEditorPatches(preparedPatches.patches, nextContent, { expectedCapture: provenance.capture })
       : replaceActiveEditorText(nextContent, { expectedCapture: provenance.capture });
     if (!result.ok) {
@@ -904,10 +974,11 @@
       const evidence = { originalCode: verified.code || '', writeMethod: result.method || '', writeStarted: true,
         ...verified.evidence };
       if (verified.evidence?.observedIsBefore && verified.evidence.activeMatchesTarget) {
-        // The editor still holds exactly the pre-write text: the write never landed, so a retry is safe.
+        // Readback still shows the pre-image, but a late commit is possible.
+        // Retry must check the original post-image before dispatching again.
         decorated.failure = buildPageFailure('write_operation_failed', {
           file: operation?.path || '', operationType: operation?.type || 'edit', changedDocument: false,
-          userMessage: `Overleaf did not accept the edit to ${operation?.path || 'the target file'}; the document was left unchanged.`,
+          userMessage: `Overleaf still showed the original text of ${operation?.path || 'the target file'} when Codex checked the edit.`,
           technicalMessage: verified.reason || '', evidence
         });
         return decorated;
@@ -969,15 +1040,18 @@
         };
       }
     }
+    if (replay) replay.confirmed = true;
+    const sourceContent = intended?.ok ? intended.text : preparedPatches?.sourceContent ?? nextContent;
     window.CodexOverleafStaleGuard?.updateExpectedFileContent(
       options.baseFileLookup,
       operation.path,
-      preparedPatches?.sourceContent ?? nextContent
+      sourceContent
     );
     return {
       ...result,
       verified: true,
       verifiedContent: nextContent,
+      ...(sourceContent !== nextContent ? { sourceContent } : {}),
       ...(preparedPatches ? { appliedPatches: preparedPatches.patches } : {}),
       trackedChangeCapture,
       trackedChanges: mergeTrackedChangeRefs(trackedChanges)
@@ -1155,6 +1229,7 @@
         return {
           ok: true,
           text: lastText,
+          capture: provenance.capture,
           documentId: provenance.capture?.documentIdentity.documentId
         };
       }
@@ -1244,7 +1319,7 @@
     return normalized.trim().length === 0 ? '' : normalized;
   }
 
-  async function waitForFreshEditorTextForOperation(operation, baseFileLookup, waitMs = 1500, identityContext, references) {
+  async function waitForFreshEditorTextForOperation(operation, checkFreshness, waitMs = 1500, identityContext, references) {
     const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
     while (Date.now() < deadline) {
       if (operation?.path && getActiveFilePath() !== operation.path) {
@@ -1254,17 +1329,12 @@
       const observed = readActiveEditorText();
       const provenance = documentProvenance(operation.path, observed, references, identityContext);
       const text = provenance.capture?.text ?? observed;
-      const freshness = window.CodexOverleafStaleGuard?.checkOperationFreshness(
-        operation,
-        text,
-        baseFileLookup
-      ) || { ok: true };
+      const freshness = checkFreshness(text, provenance.capture);
       if (freshness.ok && provenance.ok) {
         return {
           ok: true,
           text,
-          freshness,
-          capture: provenance.capture
+          freshness
         };
       }
       await delay(60);

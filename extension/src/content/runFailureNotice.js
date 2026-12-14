@@ -87,7 +87,9 @@
         const value = runTr(key);
         return value && value !== key ? value : undefined;
       });
-      message.textContent = sanitizeText((display?.message || [file, failure?.userMessage].filter(Boolean).join(': ')).slice(0, 1000))
+      const reason = failure?.code === 'stale_source_changed' && failure.operationType === 'retry-edit'
+        ? runTr('retrySourceChanged', { file }) : display?.message || [file, failure?.userMessage].filter(Boolean).join(': ');
+      message.textContent = sanitizeText(reason.slice(0, 1000))
         || runTr('runFeedbackGeneric');
       notice.append(heading, message);
       if (unconfirmed) {

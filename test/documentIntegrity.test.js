@@ -208,15 +208,297 @@ test('surrogate pairs bound the changed envelope and cannot be split elsewhere d
   }
 });
 
-test('an adjacent whole-character edit rebases across CRLF without splitting the dispatched surrogate pair', async context => {
-  const path = 'main.tex', base = 'Equation:\r\n𝔸𝔸', current = 'Equation:\n🔸𝔸';
+test('a distinct whole-character edit rebases across CRLF without splitting the dispatched surrogate pair', async context => {
+  const path = 'main.tex', base = 'Equation:\r\n𝔸 𝔹', current = 'Equation:\n🔸 𝔹';
   const editor = harness(context, { [path]: current });
   const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path,
-    patches: [{ from: base.length - 2, to: base.length, expected: '𝔸', insert: '𝔹' }] }]);
+    patches: [{ from: base.length - 2, to: base.length, expected: '𝔹', insert: '𝔺' }] }]);
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(editor.files.get(path), 'Equation:\n🔸𝔹');
+  assert.equal(editor.files.get(path), 'Equation:\n🔸 𝔺');
   assert.deepEqual(result.applied[0].result.appliedPatches,
-    [{ from: current.length - 2, to: current.length, expected: '𝔸', insert: '𝔹' }]);
+    [{ from: current.length - 2, to: current.length, expected: '𝔹', insert: '𝔺' }]);
+});
+
+test('an identical collaborator edit is synced without writing, capturing Track or claiming Undo', async context => {
+  const path = 'main.tex', sentence = 'Repeated sentence.', twice = sentence + ' ' + sentence;
+  const lifecycle = Lifecycle.create;
+  context.mock.method(Lifecycle, 'create', deps => ({ ...lifecycle(deps),
+    prepareTrackedChangeCapture() { assert.fail('must not capture an existing change'); },
+    captureTrackedWrite() { assert.fail('must not claim an existing change'); } }));
+  for (const [base, intended] of [[sentence, twice], [twice, sentence],
+    ['word\r\nkeep\r\nword\r\n', 'words\r\nkeep\r\nwords\r\n'], ['', sentence], [sentence, '']]) {
+    const current = intended.replace(/\r\n/g, '\n');
+    const editor = harness(context, { [path]: current });
+    const project = { files: [{ path, content: base }] };
+    const operations = Writeback.buildSyncApplyOperations([{ type: 'write', path,
+      patches: computeTextPatches(base, intended) }], project);
+    const applied = await editor.apply(project.files, operations, { requireReviewing: true, requireEditing: false });
+    assert.equal(applied.ok, true, JSON.stringify(applied));
+    assert.deepEqual(editor.writes, []);
+    assert.equal(editor.files.get(path), current);
+    assert.deepEqual(applied.trackedChangeCaptures, []);
+    assert.deepEqual(applied.trackedChanges, []);
+    const entry = applied.applied[0];
+    assert.equal(entry.result.alreadyPresent, true);
+    assert.equal(entry.result.changedDocument, false);
+    assert.equal(entry.result.verifiedContent, current);
+    assert.equal(entry.result.appliedPatches, undefined);
+    const checkpoint = Undo.buildUndoCheckpoint(project, applied.applied.map(item =>
+      Settlement.attachVerifiedContentToOperation(item.operation, item.result)).filter(Boolean));
+    assert.deepEqual(checkpoint.undoOperations, []);
+    assert.deepEqual(checkpoint.appliedOperations, []);
+    const facts = Settlement.settle({ operations, applyResult: applied }).facts;
+    assert.equal(facts.documentEffect, 'unchanged');
+    assert.equal(facts.evidence.applied, 'complete');
+    assert.equal(facts.evidence.readBack, 'exact');
+    assert.equal(facts.evidence.settled, 'complete');
+    assert.equal(facts.recoveryAvailability.legacyBaseline, false);
+    assert.equal(Settlement.projectRunSettlement({ ...checkpoint, settlement: facts }).canUndo, false);
+    assert.equal(writeOutcome(operations, applied), null);
+  }
+});
+
+test('clearing a file cannot be confirmed by a missing editor or an empty comment textarea', async context => {
+  const path = 'main.tex', base = 'word';
+  let clock = 1000, selected = 'old.tex', surface = { tagName: 'TEXTAREA', value: 'old' };
+  context.mock.method(Date, 'now', () => clock);
+  const adapter = Editor.create({ findEditorTextArea: () => surface });
+  const router = Router.create({ ...adapter, window: { CodexOverleafWriteGuard: Guard, CodexOverleafStaleGuard: Stale },
+    treeOperations: { getProjectId: () => PROJECT, getActiveFilePath: () => selected,
+      async openFileByPath() { selected = path; if (surface?.value === 'old') surface = null; return { ok: true }; } },
+    captureEditorDocument: () => ({ ok: false, identityState: 'unavailable', reason: 'identity_unavailable' }),
+    getActiveEditorIdentity: () => surface ? { type: 'textarea', node: surface } : null,
+    activeEditorIdentityChanged: previous => previous?.node !== surface,
+    delay: async ms => { clock += ms; }, writebackOpenSettleMs: 0,
+    ensureEditing: async () => ({ ok: true }), isEditingConfirmedForNoTraceUndo: () => true,
+    replaceActiveEditorPatches() { return { ok: false, changedDocument: false, code: 'editor_unavailable' }; } });
+  const clear = () => router.applyOperations({ runProjectId: PROJECT, requireEditing: true, baseFiles: [{ path, content: base }],
+    operations: [{ type: 'edit', path, patches: computeTextPatches(base, '') }] });
+  const missing = await clear();
+  assert.equal(adapter.detectEditor().ok, false);
+  assert.equal(missing.applied.length, 0);
+  assert.equal(missing.skipped[0].result.failure.changedDocument, false);
+  surface = { tagName: 'TEXTAREA', value: '', isConnected: true };
+  assert.equal((await clear()).applied.length, 0);
+  const editor = harness(context, { [path]: '' });
+  assert.equal((await editor.apply([{ path, content: base }], [{ type: 'edit', path,
+    patches: computeTextPatches(base, '') }])).applied[0].result.alreadyPresent, true);
+});
+
+test('Undo keeps an already-present pre-image before a same-file whole-document write', async context => {
+  const path = 'main.tex', project = { files: [{ path, content: 'word' }] };
+  const editor = harness(context, { [path]: 'words' });
+  const result = await editor.apply(project.files, [{ type: 'edit', path, patches: computeTextPatches('word', 'words') },
+    { type: 'edit', path, replaceAll: 'words!' }]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(editor.writes, [path]);
+  const receipts = result.applied.map(entry => Settlement.attachVerifiedContentToOperation(entry.operation, entry.result)).filter(Boolean);
+  const checkpoint = Undo.buildUndoCheckpoint(project, receipts);
+  assert.equal(checkpoint.appliedOperations.length, 1);
+  assert.equal(checkpoint.undoOperations.length, 1);
+  assert.equal(checkpoint.undoOperations[0].replaceAll, 'words');
+  checkpoint.undoExpectedFiles = Undo.selectExpectedFilesForTrackedUndo(project, receipts);
+  assert.deepEqual(checkpoint.undoExpectedFiles, [{ path, content: 'words' }]);
+  const undo = Undo.buildSnapshotRestoreUndo(JSON.parse(JSON.stringify(checkpoint)));
+  assert.equal((await editor.apply(checkpoint.undoBaseFiles, undo.operations, { reviewingPolicy: 'no-trace-undo' })).ok, true);
+  assert.equal(editor.files.get(path), 'words');
+});
+
+test('intentional line-ending conversions dispatch when the raw editor still matches the source', async context => {
+  const path = 'run.sh';
+  for (const [base, intended] of [['one\ntwo\n', 'one\r\ntwo\r\n'], ['one\r\ntwo\r\n', 'one\ntwo\n'],
+    ['one\r\ntwo\n', 'one\ntwo\r\n']]) {
+    const editor = harness(context, { [path]: base });
+    const apply = () => editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }]);
+    assert.equal((await apply()).ok, true);
+    assert.deepEqual(editor.writes, [path]);
+    assert.equal(editor.files.get(path), intended);
+    assert.equal((await apply()).applied[0].result.alreadyPresent, true);
+    assert.deepEqual(editor.writes, [path]);
+  }
+});
+
+test('a mapped CRLF conversion that changes no editor bytes has no dispatch or inverse', async context => {
+  const path = 'main.tex', base = 'one\r\ntwo\r\n', current = 'one\ntwo\n';
+  const project = { files: [{ path, content: base }] }, editor = harness(context, { [path]: current });
+  const result = await editor.apply(project.files, [{ type: 'edit', path, patches: computeTextPatches(base, 'one\ntwo\r\n') }]);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.applied[0].result.alreadyPresent, true);
+  const receipts = result.applied.map(item => Settlement.attachVerifiedContentToOperation(item.operation, item.result));
+  assert.deepEqual(Undo.buildUndoCheckpoint(project, receipts).undoOperations, []);
+});
+
+test('Retry refuses a changed base even when a distant edit would allow a forward rebase', async context => {
+  const path = 'main.tex', sentence = 'Repeated sentence.\n', end = '\\end{document}\n';
+  const base = 'Title v1\n' + sentence.repeat(2) + end, intended = 'Title v1\n' + sentence + end;
+  for (const current of [base.replace('v1', 'v2'), intended.replace('v1', 'v2'),
+    base.replaceAll('\n', '\r\n'), intended.replaceAll('\n', '\r\n')]) {
+    const editor = harness(context, { [path]: current });
+    const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }],
+      { retryCreates: true });
+    assert.deepEqual(editor.writes, []);
+    assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+    assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+    assert.equal(result.skipped[0].result.reasonKey, 'retrySourceChanged');
+  }
+  const editor = harness(context, { [path]: intended });
+  const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, replaceAll: intended }], { retryCreates: true });
+  assert.equal(result.applied[0].result.alreadyPresent, true);
+  assert.deepEqual(editor.writes, []);
+});
+
+test('a duplicated retry remains confirmation-only across other files even if its first change is reverted', async context => {
+  const path = 'main.tex', other = 'other.tex';
+  const editor = harness(context, { [path]: 'word', [other]: 'old' }, {
+    onOpen({ files, writes }) { if (writes.length === 1) files.set(path, 'word'); }
+  });
+  const edit = { type: 'edit', path, patches: computeTextPatches('word', 'words') };
+  const result = await editor.apply(editor.snapshot().files, [edit,
+    { type: 'edit', path: other, patches: computeTextPatches('old', 'new') }, edit], { retryCreates: true });
+  assert.deepEqual(editor.writes, [path, other]);
+  assert.equal(editor.files.get(path), 'word');
+  assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+  assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+});
+
+test('a distant title change cannot hide a repeated insertion or deletion at a rebased position', async context => {
+  const path = 'main.tex';
+  for (const newline of ['\n', '\r\n']) {
+    const source = text => text.replace(/\n/g, newline);
+    for (const [prefix, expected, insert, suffix, current] of [
+      ['Title v1\nBody.\n', '', 'New paragraph.\n', '\\end{document}\n', 'Title v2\nBody.\nNew paragraph.\n\\end{document}\n'],
+      ['Title v1\ndup\ndup\n', 'dup\n', '', '', 'Title v2\ndup\ndup\n'],
+      ['Title v1\nBody.\n', 'word', 'words', '\n', 'Title v2\nBody.\nwords\n'],
+      ['Title v1\ndup\n', 'dup\n', '', '\\end{document}\n', 'Title v2\ndup\n\\end{document}\n'],
+      ['', 'word', 'words', 's\nTitle v1', 'wordss\nTitle v2'],
+      ['', 'dup\n', '', 'dup\nTitle v1', 'dup\ndup\ndup\nTitle v2']
+    ]) {
+      const base = source(prefix + expected + suffix), from = source(prefix).length;
+      const patch = { from, to: from + source(expected).length, expected: source(expected), insert: source(insert) };
+      const editor = harness(context, { [path]: current });
+      const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: [patch] }]);
+      assert.deepEqual(editor.writes, []);
+      assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+      assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+    }
+  }
+  for (const [current, insert] of [['Title v2\nBody.\n', 'New paragraph.\n'], ['Title v1\nBody.\n', 'Body.\n']]) {
+    const base = 'Title v1\nBody.\n', editor = harness(context, { [path]: current });
+    const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path,
+      patches: [{ from: base.length, to: base.length, expected: '', insert }] }]);
+    assert.equal(result.ok, true);
+    assert.equal(editor.files.get(path), current + insert);
+  }
+});
+
+test('initial rebase refuses shared replacement lines, periodic rows and partial wrap edits', async context => {
+  const path = 'main.tex';
+  for (const [base, intended, current] of [
+    ['Equation:\r\n𝔸 𝔸', 'Equation:\r\n𝔸 𝔹', 'Equation:\n🔸 𝔸'],
+    ['We use Adam.\nSeeds: 5.\n', 'We use Adam.\nWe set lr=1e-3.\nWe average over five random seeds.\n',
+      'We use AdamW.\nWe set lr=1e-3.\nSeeds: 5.\n'],
+    ['Title v1\nDup.\nDup.\nOld.\n', 'Title v1\nDup.\nNew.\n', 'Title v2\nDup.\nOld.\n'],
+    ['Title v1\nrow\nrow\nend\n', 'Title v1\nhdr\nrow\nrow\nend\n', 'Title v2\nhdr\nrow\nrow\nrow\nend\n'],
+    ['Title v1\nB\nC\n', 'Title v1\nA\nB\nD\nC\n', 'Title v2\nA\nB\nD\nB\nC\n']
+  ]) {
+    const editor = harness(context, { [path]: current });
+    const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }]);
+    assert.deepEqual(editor.writes, [], base);
+    assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+    assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+  }
+});
+
+test('initial writeback never applies a successor in the coordinates of a refused edit', async context => {
+  const path = 'main.tex';
+  const insert = (from, text) => ({ patches: [{ from, to: from, expected: '', insert: text }] });
+  const titles = 'Title v1\nBody.\nTitle v2\nLong enough footer.\n', changed = titles.replace('v1', 'v2');
+  const base = 'Header\nB\nC\nD\n', source = base.replace('D', 'Done');
+  for (const [name, content, current, expected, edits] of [
+    ['ambiguous title', titles, changed, changed, [insert(23, ' extra'), insert(30, 'Note.\n')]],
+    ['stale replacement after rebase', base, base.replace('Header', 'Header!'), source.replace('Header', 'Header!'),
+      [{ patches: computeTextPatches(base, source) }, { replaceAll: source.replace('C', 'New\nC') }, insert(13, 'Z\n')]]
+  ]) await context.test(name, async scenario => {
+    const editor = harness(scenario, { [path]: current });
+    const operations = edits.map((edit, sequence) => ({ type: 'edit', path, sequence, ...edit }));
+    const result = await editor.apply([{ path, content }], operations);
+    assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+    assert.equal(editor.files.get(path), expected);
+    assert.deepEqual(editor.writes, expected === current ? [] : [path]);
+    const { failure } = result.skipped[1].result;
+    assert.equal(failure.code, 'prior_edit_failed');
+    assert.equal(failure.changedDocument, false);
+    assert.equal(failure.evidence.writeStarted, false);
+    assert.equal(failure.evidence.predecessorCode, 'stale_source_changed');
+  });
+});
+
+test('initial rebase checks complete lines even when Native or the guard trims shared characters', async context => {
+  const path = 'main.tex';
+  for (const [base, intended, current] of [
+    ['Title v1\nDup.\nDup.\nOld.\n', 'Title v1\nDup.\nDifferent.\n', 'Title v2\nDup.\nOld.\n'],
+    ...['five', '5'].map(count => [`We use Adam.\nWe use ${count} seeds.\n`,
+      `We use Adam.\nWe set lr=1e-3.\nWe average over ${count} random seeds.\n`,
+      `We use AdamW.\nWe set lr=1e-3.\nWe use ${count} seeds.\n`])
+  ]) await context.test(base.trim().split('\n').at(-1), async scenario => {
+    const editor = harness(scenario, { [path]: current });
+    const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }]);
+    assert.deepEqual(editor.writes, []);
+    assert.equal(editor.files.get(path), current);
+    assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+  });
+});
+
+test('an unchanged character padding a distant title edit does not block a math insertion', async context => {
+  const path = 'main.tex', base = 'Title v1\n' + 'Unrelated line.\n'.repeat(10) + '$x$\n';
+  const current = base.replace('v1', 'v2'), intended = base.replace('$x$', '$vx$');
+  const editor = harness(context, { [path]: current });
+  const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }]);
+  assert.equal(result.ok, true);
+  assert.equal(editor.files.get(path), intended.replace('v1', 'v2'));
+});
+
+test('initial rebase preserves legitimate blank-line runs after an unrelated title edit', async context => {
+  const path = 'main.tex';
+  for (const [before, after] of [[2, 3], [3, 2]]) {
+    const base = 'Title v1\nBody.' + '\n'.repeat(before) + 'End.\n';
+    const intended = 'Title v1\nBody.' + '\n'.repeat(after) + 'End.\n';
+    const editor = harness(context, { [path]: base.replace('v1', 'v2') });
+    const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path, patches: computeTextPatches(base, intended) }]);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(editor.files.get(path), intended.replace('v1', 'v2'));
+  }
+});
+
+test('forward replacements need a gap from both envelope edges, including mapped CRLF offsets', async context => {
+  const path = 'main.tex';
+  for (const newline of ['\n', '\r\n']) {
+    const base = 'head' + newline + 'left OLD right';
+    const operation = { type: 'edit', path, patches: computeTextPatches(base, base.replace('OLD', 'NEW')) };
+    for (const [line, allowed] of [['left !OLD right', false], ['left OLD! right', false],
+      ['left! OLD right', true], ['left OLD !right', true]]) {
+      const current = 'head\n' + line;
+      const editor = harness(context, { [path]: current });
+      const result = await editor.apply([{ path, content: base }], [operation]);
+      assert.equal(result.ok, allowed, JSON.stringify(result));
+      assert.equal(editor.files.get(path), allowed ? current.replace('OLD', 'NEW') : current);
+      assert.deepEqual(editor.writes, allowed ? [path] : []);
+      if (!allowed) {
+        const failure = result.skipped[0].result.failure;
+        assert.equal(failure.code, 'stale_source_changed');
+        assert.equal(failure.evidence.writeStarted, false);
+      }
+    }
+  }
+});
+
+test('an adjacent stored inverse retains its no-trace Undo mapping across CRLF', async context => {
+  const path = 'main.tex', base = 'Equation:\r\n𝔸𝔹', current = 'Equation:\n🔸𝔹';
+  const editor = harness(context, { [path]: current });
+  const result = await editor.apply([{ path, content: base }], [{ type: 'edit', path,
+    patches: [{ from: base.length - 2, to: base.length, expected: '𝔹', insert: '𝔸' }] }], { reviewingPolicy: 'no-trace-undo' });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(editor.files.get(path), 'Equation:\n🔸𝔸');
 });
 
 test('literal whitespace in project paths keeps repeated-text edits on their own baseline', async context => {

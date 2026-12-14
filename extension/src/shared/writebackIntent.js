@@ -4,6 +4,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : window, function (Undo) {
   'use strict';
   const MAX_BYTES = 300 * 1024;
+  const VERSION = 2;
   const types = new Set(['edit', 'create', 'delete', 'rename', 'move', 'binary-create', 'overwrite-binary']);
   const path = value => typeof value === 'string' && value && !value.startsWith('/')
     && !/^[A-Za-z]:/.test(value) && !value.replace(/\\/g, '/').split('/').some(part => !part || part === '.' || part === '..');
@@ -45,7 +46,7 @@
     const baseFiles = (Array.isArray(value.baseFiles) ? value.baseFiles : [])
       .filter(file => paths.has(file?.path) && typeof file.content === 'string')
       .map(file => ({ path: file.path, content: file.content }));
-    const result = { v: 1, id: String(value.id).slice(0, 160), projectId: String(value.projectId).slice(0, 160),
+    const result = { v: value.v === VERSION ? VERSION : 1, id: String(value.id).slice(0, 160), projectId: String(value.projectId).slice(0, 160),
       accountScopeId: String(value.accountScopeId).slice(0, 160), sessionId: String(value.sessionId).slice(0, 160),
       runId: String(value.runId).slice(0, 160), createdAt: String(value.createdAt || '').slice(0, 64),
       requireReviewing: value.requireReviewing === true, operations, baseFiles };
@@ -53,8 +54,75 @@
     const size = typeof TextEncoder === 'function' ? new TextEncoder().encode(JSON.stringify(result)).length : JSON.stringify(result).length * 2;
     return size <= MAX_BYTES ? result : null;
   }
+  function partitionRetry({ v, operations, baseFiles }) {
+    if (v === VERSION) return { operations, baseFiles, withheld: [] };
+    const withheld = new Map();
+    const histories = new Map();
+    for (const operation of operations) {
+      const { path, type, patches, replaceAll, content } = operation;
+      if (!histories.has(path)) histories.set(path, { seen: new Set() });
+      const history = histories.get(path);
+      const edit = patches?.length ? [...patches].sort((left, right) => left.from - right.from) : replaceAll;
+      const payload = JSON.stringify([type, type === 'edit' ? edit : content]);
+      if (type === 'edit' && history.previous === payload) continue;
+      if (history.seen.has(payload)) withheld.set(path, operation);
+      history.seen.add(payload);
+      history.previous = payload;
+    }
+    return { operations: operations.filter(operation => !withheld.has(operation.path)),
+      baseFiles: baseFiles.filter(file => !withheld.has(file.path)), withheld: [...withheld.values()] };
+  }
   function expectedFiles(value) {
     return Undo.buildExpectedFilesAfterOperations({ files: value.baseFiles }, value.operations.filter(op => !op.type.includes('binary')));
+  }
+  function retainableSkip({ operation, result }, dependent) {
+    const failure = result?.failure;
+    if (result?.confirmOnly || failure?.changedDocument !== false || result.changedDocument === true
+      || result.mayHaveMutated || failure.mayHaveMutated) return false;
+    if (operation.type === 'delete') return failure.code === 'source_zip_unavailable';
+    if (operation.type !== 'edit') return false;
+    if (failure.stage === 'navigation' || failure.code === 'write_operation_failed') return true;
+    return dependent && failure.evidence?.writeStarted === false && (failure.code === 'prior_edit_failed'
+      || (failure.code === 'stale_source_changed' && failure.operationType === 'retry-edit'));
+  }
+  function replayBase(preceding, originals) {
+    let content = originals.length === 1 ? originals[0].content : undefined;
+    for (const { operation, result } of preceding) {
+      if (operation.type !== 'edit' || result?.ok !== true || result.verified !== true
+        || typeof result.verifiedContent !== 'string') return;
+      if (result.confirmOnly) {
+        if (!result.alreadyPresent || result.verifiedContent !== content) return;
+        continue;
+      }
+      if (typeof result.sourceContent === 'string') {
+        content = result.sourceContent;
+        continue;
+      }
+      if (operation.patches?.length && typeof content === 'string') {
+        const applied = Undo.applyTextPatches(content, operation.patches);
+        if (!applied.ok || applied.text !== result.verifiedContent) return;
+      } else if (operation.patches?.length || operation.replaceAll !== result.verifiedContent) return;
+      content = result.verifiedContent;
+    }
+    return content;
+  }
+  function remainingEdits(receipt, files = []) {
+    const skipped = (receipt.skipped || []).filter(entry => entry.operation?.path)
+      .sort((left, right) => left.operation.sequence - right.operation.sequence);
+    const bases = new Map();
+    for (const path of new Set(skipped.map(entry => entry.operation.path))) {
+      const touchesPath = entry => entry.operation?.path === path || entry.operation?.to === path;
+      const preceding = (receipt.applied || []).filter(touchesPath);
+      const remaining = skipped.filter(touchesPath);
+      if (!remaining.every((entry, index) => retainableSkip(entry, index > 0 && remaining[0].operation.type === 'edit'))) continue;
+      const ordered = [...preceding, ...remaining].map(entry => entry.operation);
+      if (ordered.length > 1 && ordered.some(({ sequence }, index) => !Number.isSafeInteger(sequence)
+        || (index > 0 && sequence <= ordered[index - 1].sequence))) continue;
+      const content = replayBase(preceding, files.filter(file => file?.path === path));
+      if (typeof content === 'string') bases.set(path, content);
+    }
+    return { baseFiles: [...bases].map(([path, content]) => ({ path, content })),
+      operations: skipped.map(entry => entry.operation).filter(operation => bases.has(operation.path)) };
   }
   function normalizeSaveCheck(value) {
     if (!value?.projectId || !value.accountScopeId || !value.sessionId || !value.runId
@@ -74,5 +142,5 @@
       accountScopeId: String(value.accountScopeId).slice(0, 160), sessionId: String(value.sessionId).slice(0, 160),
       runId: String(value.runId).slice(0, 160), createdAt: String(value.createdAt || '').slice(0, 64), files } : null;
   }
-  return { normalize, normalizeSaveCheck, expectedFiles, MAX_BYTES };
+  return { normalize, normalizeSaveCheck, expectedFiles, remainingEdits, partitionRetry, MAX_BYTES, VERSION };
 });

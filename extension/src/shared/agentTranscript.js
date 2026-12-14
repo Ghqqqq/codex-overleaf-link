@@ -1545,20 +1545,26 @@
   function buildHumanCompletionReport(input = {}) {
     const locale = normalizeLocale(input);
     const applyResults = normalizeApplyResults(input.applyResults);
-    const appliedCount = countApplyResultEntries(applyResults, 'applied');
+    const applied = applyResults.flatMap(result => getApplyResultEntries(result, 'applied'));
+    const alreadyPresent = applied.filter(item => item?.result?.alreadyPresent === true || item?.result?.changedDocument === false);
+    const writtenCount = applied.length - alreadyPresent.length;
     const skippedCount = countApplyResultEntries(applyResults, 'skipped');
     const translatedError = input.errorMessage ? translateRawError(input.errorMessage, { mode: input.mode, locale, code: input.failure?.code,
       providerId: input.providerId, threadId: input.threadId, brand: input.brand,
       codexReturned: input.conclusionKey === 'error:post_processing' }) : null;
     const userReport = normalizeUserReport(input.userReport);
     const report = userReport || buildFallbackReport(input, {
-      appliedCount,
+      appliedCount: applied.length,
+      writtenCount,
       skippedCount,
       translatedError
     }, locale);
 
     if (!report.writeResult && (applyResults.length || input.includeWriteResult)) {
-      report.writeResult = formatWriteResult(appliedCount, skippedCount, locale);
+      report.writeResult = formatWriteResult(writtenCount, skippedCount, locale);
+    }
+    if (alreadyPresent.length) {
+      report.alreadyPresent = [...new Set(alreadyPresent.map(item => item.operation?.path).filter(Boolean))].join(', ');
     }
     if (!report.undo && input.undoCount !== undefined) {
       report.undo = input.undoCount
@@ -1631,6 +1637,9 @@
     addStructuredListSection(bodySections, textFor(locale, '跳过原因', 'Skipped'), report.skippedChanges, locale);
 
     const meta = [];
+    if (report.alreadyPresent) {
+      meta.push({ key: 'alreadyPresent', label: getI18nModule().t(locale, 'writeAlreadyPresent'), value: report.alreadyPresent });
+    }
     const unchangedReason = localizeVisibleReason(report.unchangedReason || '', locale);
     if (unchangedReason) {
       meta.push({
@@ -1679,6 +1688,9 @@
     addListSection(sections, textFor(locale, '发现', 'Findings'), report.findings, locale);
     addListSection(sections, textFor(locale, '计划修改', 'Planned changes'), report.plannedChanges, locale);
     addListSection(sections, textFor(locale, '修改', 'Changes'), report.appliedChanges, locale);
+    if (report.alreadyPresent) {
+      sections.push(getI18nModule().t(locale, 'writeAlreadyPresent') + textFor(locale, '：', ': ') + report.alreadyPresent);
+    }
     const unchangedReason = localizeVisibleReason(report.unchangedReason || '', locale);
     if (unchangedReason) {
       sections.push(textFor(locale, `未修改原因：${unchangedReason}`, `Why nothing changed: ${unchangedReason}`));
@@ -1726,7 +1738,7 @@
       skippedChanges: collectSkippedOperations(input.applyResults).map(item => formatSkippedOperationLine(item, locale)),
       unchangedReason: input.unchangedReason || (noWrites ? inferUnchangedReason(input, locale) : ''),
       writeResult: input.writeResult || (counts.appliedCount || counts.skippedCount
-        ? formatWriteResult(counts.appliedCount, counts.skippedCount, locale)
+        ? formatWriteResult(counts.writtenCount, counts.skippedCount, locale)
         : ''),
       undo: input.undo,
       nextStep: input.nextStep
@@ -2105,7 +2117,7 @@
     const operations = [];
     for (const result of normalizeApplyResults(applyResults)) {
       for (const item of getApplyResultEntries(result, 'applied')) {
-        if (item?.operation) {
+        if (item?.operation && item.result?.alreadyPresent !== true && item.result?.changedDocument !== false) {
           operations.push(item.operation);
         }
       }
@@ -2278,7 +2290,9 @@
     }
     const localized = failureReasons.localizeFailureReason(failure, locale, failureI18nLookup(locale));
     const rendered = Object.assign({}, failure, {
-      userMessage: localized.userMessage || failure.userMessage,
+      userMessage: result.reasonKey === 'retrySourceChanged'
+        ? getI18nModule().t(locale, 'retrySourceChanged', { file: operation?.path || failure.file })
+        : localized.userMessage || failure.userMessage,
       nextAction: localized.nextAction || failure.nextAction
     });
     return formatFailureBlock(rendered, locale, '  ');

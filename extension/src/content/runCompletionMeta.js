@@ -142,6 +142,7 @@
       return translated !== key ? translated : undefined;
     });
     const file = typeof failure?.file === 'string' ? failure.file : '';
+    const retryStale = cause => cause?.code === 'stale_source_changed' && cause.operationType === 'retry-edit';
     const shortKey = `runOutcomeCause_${failure?.source === 'panel_reload' ? 'panel_reload_interrupted' : failure?.code}`;
     const detectorIds = Array.isArray(failure?.evidence?.detectorIds) ? [...new Set(failure.evidence.detectorIds)] : [];
     const detectorId = detectorIds.length === 1 ? detectorIds[0] : '';
@@ -171,11 +172,12 @@
       const failures = Array.isArray(facts.failures) ? facts.failures : [];
       const entries = files.flatMap(item => {
         const result = [];
-        if (['complete', 'partial'].includes(item.applied)) result.push({ file: item.path, written: true });
+        if (['complete', 'partial'].includes(item.applied) && item.documentEffect !== 'unchanged') result.push({ file: item.path, written: true });
         if (['failed', 'partial'].includes(item.applied)) {
           const cause = failures.find(candidate => candidate?.file === item.path)
             || { code: item.failureCodes?.[0], file: item.path };
-          const reason = cause.code === 'stale_source_changed' ? t('runOutcomeStaleReason')
+          const reason = retryStale(cause) ? t('retrySourceChanged', { file: item.path })
+            : cause.code === 'stale_source_changed' ? t('runOutcomeStaleReason')
             : FailureReasons.formatFailureReasonForDisplay(cause, locale, t)?.userMessage || t('runOutcomeSkipped');
           result.push({ file: item.path, written: false, reason });
         }
@@ -184,8 +186,10 @@
       return { ...base, kind: 'partly-written', tone: 'warning', status: t('runOutcomePartial'),
         title: t('runOutcomePartialTitle', { wrote, total: wrote + skipped }), body: '',
         files: entries.sort((a, b) => Number(b.written) - Number(a.written)),
-        nextStep: t('runOutcomePartialNext') };
+        nextStep: retryStale(failure) || failure?.code === 'ambiguous_retry_history' ? base.nextStep : t('runOutcomePartialNext') };
     }
+    if (wrote === 0 && skipped > 0 && retryStale(failure)) return { ...base, kind: 'not-written', tone: 'warning',
+      status: t('runOutcomeIncomplete'), title: t('retrySourceChanged', { file }), body: '' };
     if (wrote === 0 && skipped > 0 && facts.documentEffect === 'unchanged' && failure) {
       return { ...base, kind: 'not-written', tone: 'warning', status: t('runOutcomeNotWritten'),
         title: shortTitle || t('runOutcomeNotWritten'),
@@ -218,6 +222,8 @@
   }
 
   const FLAT_REPORT_STATUS_SECTIONS = [
+    { key: 'alreadyPresent', prefixes: [I18n.t('en', 'writeAlreadyPresent') + ':', I18n.t('zh', 'writeAlreadyPresent') + '：'],
+      en: I18n.t('en', 'writeAlreadyPresent'), zh: I18n.t('zh', 'writeAlreadyPresent') },
     { key: 'saveState', prefixes: ['Save:', '保存：'], en: 'Save', zh: '保存' },
     { key: 'unchangedReason', prefixes: ['Why nothing changed:', '未修改原因：'], en: 'Why nothing changed', zh: '未修改原因' },
     { key: 'writeResult', prefixes: ['Write result:', '写入结果：'], en: 'Write result', zh: '写入结果' },
@@ -551,6 +557,7 @@
     const facts = [];
     if (failed) facts.push({ key: 'write', tone: 'fail', text: unconfirmed ? tx('Write not confirmed', '写入结果未确认') : tx('Write incomplete', '写入未完成') });
     else if (wrote) facts.push({ key: 'write', text: tx(`Wrote ${wrote} item${wrote === 1 ? '' : 's'}`, `已写入 ${wrote} 项`) });
+    else if (find('alreadyPresent')) facts.push({ key: 'write', text: tx(I18n.t('en', 'writeAlreadyPresent'), I18n.t('zh', 'writeAlreadyPresent')) });
     else if (reason && !GENERIC_UNCHANGED_REASONS.has(reason)) facts.push({ key: 'write', text: tx('Not written: ', '未写入：') + reason.replace(/[.。]$/, '') });
     else facts.push({ key: 'write', text: tx('No files written', '未写入文件') });
     if (skipped) facts.push({ key: 'skip', tone: 'warn', text: tx(`${skipped} skipped`, `跳过 ${skipped} 项`) });

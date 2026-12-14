@@ -106,6 +106,11 @@
     },
 
     // 9.2 Preflight
+    ambiguous_retry_history: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'The saved sync history contains repeated changes that cannot be safely replayed.',
+      fallbackNextAction: 'Review the current file, then rerun the task.'
+    },
     prior_edit_failed: {
       stage: 'preflight', severity: 'blocked', defaultRetryable: false,
       fallbackUserMessage: 'Codex skipped this edit because an earlier edit to the same file failed.',
@@ -1028,7 +1033,8 @@
   function selectPrimaryWritebackFailure(failures) {
     if (!Array.isArray(failures)) return null;
     const review = failures.filter(isUnconfirmedWriteFailure);
-    return selectPrimaryFailure(review.length ? review : failures);
+    if (review.length) return selectPrimaryFailure(review);
+    return failures.find(failure => failure?.code === 'ambiguous_retry_history') || selectPrimaryFailure(failures);
   }
 
   function buildFallbackFailureReason(code, op) {

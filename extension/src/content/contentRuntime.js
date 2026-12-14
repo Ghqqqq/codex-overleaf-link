@@ -732,7 +732,10 @@
     getLocale,
     appendRunEvent,
     appendChangeSummary,
-    appendCompletionReport,
+    appendCompletionReport: input => {
+      if (currentRunView?.writebackRetry) currentRunView.retryReport = input;
+      else appendCompletionReport(input);
+    },
     appendOperationsPreview,
     appendPartialWritebackWarning,
     appendApplyResult,
@@ -8007,7 +8010,7 @@
       return 0;
     }
     run = Modules.UndoOperations.withAvailableUndo(run);
-    const trackedEditorUndoCount = hasTrackedEditorUndo(run) ? 1 : 0;
+    const trackedEditorUndoCount = buildTrackedUndoPostFiles(Modules.UndoOperations.textUndoRun(run)).length;
     if (trackedEditorUndoCount) {
       return trackedEditorUndoCount + Modules.UndoOperations.getFileUndoOperations(run).length;
     }
@@ -8050,7 +8053,7 @@
     const creates = operations.filter(op => op.type === 'create' && typeof op.content === 'string');
     record.retryRequireReviewing = requireReviewing === true;
     if (!creates.length) return;
-    const candidate = Modules.WritebackIntent.normalize({ ...owner, id: crypto.randomUUID(),
+    const candidate = Modules.WritebackIntent.normalize({ ...owner, id: crypto.randomUUID(), v: Modules.WritebackIntent.VERSION,
       operations: creates, baseFiles: [], requireReviewing });
     const safe = Modules.SessionState.pickWritebackRecovery({ ...record, retryWriteback: candidate }).retryWriteback;
     if (safe) record.retryWriteback = safe; else delete record.retryWriteback;
@@ -8066,13 +8069,15 @@
       : typeof record.retryRequireReviewing === 'boolean' ? record.retryRequireReviewing
         : record.executionSnapshot?.requireReviewing === true;
     const owner = recoveryOwner(target);
-    const skippedPaths = new Set((applied.skipped || []).map(entry => entry.operation?.path));
-    const creates = (record.retryWriteback?.operations || []).filter(op => skippedPaths.has(op.path));
-    // Untouched edits (never opened / rejected) and deletes whose server check failed are safe to replay.
-    const edits = (applied.skipped || []).filter(({ operation: op, result }) => result?.failure?.changedDocument === false && ((op?.type === 'edit'
-      && (result.failure.stage === 'navigation' || result.failure.code === 'write_operation_failed')) || (op?.type === 'delete' && result.failure.code === 'source_zip_unavailable'))).map(entry => entry.operation);
-    const base = { ...(record.retryWriteback || { ...owner, id: crypto.randomUUID() }), requireReviewing: retryReviewing,
-      baseFiles: project?.files || [], requestId: applied.receiptUnconfirmed ? applied.requestId || '' : '' };
+    const skippedCreates = new Set((applied.skipped || []).filter(entry => entry.operation?.type === 'create')
+      .map(entry => entry.operation.path));
+    const creates = (record.retryWriteback?.operations || []).filter(op => op.type === 'create' && skippedCreates.has(op.path));
+    // A failed edit may still commit late. Keep the pre-image of the first
+    // remaining operation, including earlier same-file baseline advances.
+    const { operations: edits, baseFiles } = Modules.WritebackIntent.remainingEdits(applied, project?.files || []);
+    const base = { ...(record.retryWriteback || { ...owner, id: crypto.randomUUID() }), v: Modules.WritebackIntent.VERSION,
+      requireReviewing: retryReviewing,
+      baseFiles, requestId: applied.receiptUnconfirmed ? applied.requestId || '' : '' };
     // An oversized edit pre-image must not cost the create retries (the intent has a 300 KiB ceiling).
     const safeRetry = [[...creates, ...edits], creates].filter(ops => ops.length).map(ops => Modules.SessionState
       .pickWritebackRecovery({ ...record, retryWriteback: Modules.WritebackIntent.normalize({ ...base, operations: ops }) }).retryWriteback).find(Boolean);
@@ -8092,6 +8097,25 @@
     await flushQueuedSaveState();
   }
 
+  function appendRetryReport(report, unresolved, incomplete) {
+    if (!incomplete) return appendCompletionReport(report);
+    const blocked = new Map(unresolved.filter(failure => failure.code === 'ambiguous_retry_history').map(failure => [failure.file, failure]));
+    const skipped = unresolved.filter(failure => failure.code !== 'ambiguous_retry_history'
+      || !unresolved.some(other => other.file === failure.file && other.code !== failure.code)).map(original => {
+      const failure = blocked.get(original.file) || original;
+      return { operation: { type: original.operationType, path: original.file }, result: { ok: false, code: failure.code, failure } };
+    });
+    let { conclusion, conclusionSource } = report;
+    if (conclusionSource?.outcome === 'synced') {
+      const length = conclusionSource.prefixLength;
+      const note = Modules.AgentTranscript.projectProductConclusion({ origin: 'product', key: 'partial_sync_note' }, getLocale());
+      conclusion = `${conclusion.slice(0, length)}\n\n${note}${conclusion.slice(length)}`;
+      conclusionSource = { ...conclusionSource, outcome: 'partial_sync' };
+    }
+    appendCompletionReport({ ...report, conclusion, conclusionSource, status: 'failed',
+      ...(skipped.length ? { applyResults: [...(report.applyResults || []), { skipped }], failure: undefined, nextStep: undefined } : {}) });
+  }
+
   async function retryRunWriteback(runId) {
     if (isClearingHistory() || currentRunView || trackedChangeInFlight.size) return;
     const session = getActiveSession(state);
@@ -8103,6 +8127,9 @@
       || owner.accountScopeId !== cachedAccountScopeId || owner.sessionId !== session.id
       || owner.runId !== record.id || record.undoStatus === 'applied' || record.trackedChangeStatus === 'rejected') return;
     const originalStatus = record.status;
+    const replay = intent && Modules.WritebackIntent.partitionRetry(intent);
+    const retryRequireReviewing = typeof record.executionSnapshot?.requireReviewing === 'boolean'
+      ? record.executionSnapshot.requireReviewing : intent?.requireReviewing === true;
     const retryAutoRecompile = typeof record.executionSnapshot?.autoRecompile === 'boolean'
       ? record.executionSnapshot.autoRecompile : undefined;
     const generation = spaRouteGeneration;
@@ -8111,6 +8138,8 @@
     // State is renormalized during the awaits below (probes, session sync), which
     // replaces run objects; always write through the current copy.
     const live = () => (isOwnerScope() && findRunRecord(runId, session.id)) || record;
+    const mergeRetry = (current, outcome) => WritebackSettlement.mergeRetryOutcome(
+      current.settlement, outcome.settlement?.facts, { operations: replay?.operations, receipt: outcome.applied });
     let finished = false;
     let retryOutcome = null;
     runCancellationRequested = false;
@@ -8118,7 +8147,7 @@
     const requestId = record.nativeRequestId || `writeback:${owner.sessionId}:${runId}`;
     const ownerToken = crypto.randomUUID();
     const retryView = { recordId: runId, sessionId: session.id, runProjectId: owner.projectId,
-      runAccountScopeId: owner.accountScopeId, executionSnapshot: record.executionSnapshot,
+      runAccountScopeId: owner.accountScopeId, executionSnapshot: { ...record.executionSnapshot, requireReviewing: retryRequireReviewing },
       startedAt: Date.now(), writebackRetry: true };
     currentRunView = retryView;
     setRunning(true);
@@ -8151,19 +8180,42 @@
         if (receipt?.state === 'running') throw new Error(tx('The previous upload is still finishing. Try again shortly.', '上一轮上传仍在收尾，请稍后再试。'));
       }
       if (intent?.operations.length) {
-        // Edits replay against the run's original base files, so the stale guard still refuses changed documents.
-        const result = await applySyncChangesToOverleaf(intent.operations.map(op => op.type === 'edit'
+        // Manual replay accepts only the saved pre-image or its exact post-image, never a rebase.
+        const { operations, baseFiles, withheld } = replay;
+        const ambiguousEdit = operations.find(op => op.type === 'edit'
+          && (baseFiles.filter(file => file.path === op.path).length !== 1
+            || (!op.patches?.length && typeof op.replaceAll !== 'string')));
+        if (ambiguousEdit) throw new Error(tr('retrySourceChanged', { file: ambiguousEdit.path }));
+        if (withheld.length) {
+          assertOwner();
+          const current = live();
+          current.settlement = WritebackSettlement.withholdAmbiguousRetry(current.settlement, withheld);
+          if (operations.length) current.retryWriteback = { ...intent, v: Modules.WritebackIntent.VERSION, operations, baseFiles };
+          else {
+            delete current.retryWriteback;
+            const conclusionSource = { origin: 'product', key: 'writeback', outcome: 'blocked_sync', prefixLength: 0 };
+            retryView.retryReport = { mode: 'auto', conclusionSource,
+              conclusion: Modules.AgentTranscript.projectProductConclusion({ origin: 'product', key: 'blocked_sync' }, getLocale()) };
+          }
+        }
+        const result = operations.length ? await applySyncChangesToOverleaf(operations.map(op => op.type === 'edit'
           ? { type: 'write', path: op.path, patches: op.patches, content: op.replaceAll } : op.type === 'delete' ? { type: 'delete', path: op.path } : { ...op, type: 'create' }),
-          // The submitted snapshot owns the write mode; older intents may carry a lost value.
-          { id: owner.projectId, files: intent.baseFiles }, { mode: 'auto', requireReviewing: typeof record.executionSnapshot?.requireReviewing === 'boolean'
-            ? record.executionSnapshot.requireReviewing : intent.requireReviewing,
+          { id: owner.projectId, files: baseFiles }, { mode: 'auto', requireReviewing: retryRequireReviewing,
             autoRecompile: retryAutoRecompile,
-            retryCreates: true, assistantMessageKey: 'retry_sync', assistantMessage: tx('Retried the remaining file transfers for this task.', '已重试本轮未完成的文件同步。') });
+            retryCreates: true, assistantMessageKey: 'retry_sync', assistantMessage: tx('Retried the remaining file transfers for this task.', '已重试本轮未完成的文件同步。') })
+          : { hasSkippedOperations: true };
         retryOutcome = result;
         assertOwner();
-        if (result.settlement?.facts) live().settlement = WritebackSettlement.mergeRetrySettlement(live().settlement, result.settlement.facts); // Keep files outside the retry.
-        await finishRunView(result.hasSkippedOperations ? tx('Sync incomplete', '同步未完成') : tx('Synced', '已同步'),
-          result.hasSkippedOperations ? 'failed' : 'completed');
+        const current = live();
+        const { facts, unresolved } = mergeRetry(current, result);
+        if (facts) {
+          current.settlement = facts;
+          current.partialWriteback = facts.evidence.applied === 'partial';
+        }
+        const incomplete = result.hasSkippedOperations || facts?.failures?.length || facts?.compaction?.omittedFailures;
+        if (retryView.retryReport) appendRetryReport(retryView.retryReport, unresolved, incomplete);
+        await finishRunView(incomplete ? tx('Sync incomplete', '同步未完成') : tx('Synced', '已同步'),
+          incomplete ? 'failed' : 'completed');
         finished = true;
       } else if (check) {
         const result = await writebackController.confirmSaveCheck(check, { assertCurrent: assertOwner,
@@ -8187,8 +8239,7 @@
         && current && !current.forkSnapshot && current.runProjectId === owner.projectId) {
         // Stop cannot erase writes returned by Retry sync, including a saved
         // reply that arrived after cancellation. Keep earlier files' facts too.
-        if (outcome.settlement?.facts) current.settlement = WritebackSettlement.mergeRetrySettlement(
-          current.settlement, outcome.settlement.facts);
+        if (outcome.settlement?.facts) current.settlement = mergeRetry(current, outcome).facts;
         appendRunCancelledReport(outcome, false);
         await finishRunView(tx('Cancelled', '已取消'), 'cancelled');
         finished = true;
@@ -8303,11 +8354,15 @@
   async function recordUndoFromApply(project, applyResult) {
     const directoryRecovery = Modules.DirectoryCleanupRecovery ? getDirectoryCleanupRecovery() : null;
     directoryRecovery?.capture(currentRunView, applyResult);
-    const appliedEntries = getAppliedEntries(applyResult).filter(entry => entry.result?.idempotent !== true);
-    if (!currentRunView?.recordId || !appliedEntries.length) {
+    const appliedEntries = getAppliedEntries(applyResult).filter(entry => entry.result?.alreadyPresent === true
+      || (entry.result?.idempotent !== true && entry.result?.changedDocument !== false));
+    const ownedPaths = new Set(appliedEntries.filter(entry => entry.result?.alreadyPresent !== true)
+      .flatMap(entry => [entry.operation?.path, entry.operation?.to]).filter(Boolean));
+    if (!currentRunView?.recordId || !ownedPaths.size) {
       return;
     }
-    const appliedOperations = appliedEntries
+    const inScope = item => !currentRunView.writebackRetry || ownedPaths.has(item?.path) || ownedPaths.has(item?.to);
+    const appliedOperations = appliedEntries.filter(entry => inScope(entry.operation))
       .map(item => attachVerifiedContentToOperation(item.operation, item.result))
       .filter(Boolean);
     const skippedEntries = getSkippedEntries(applyResult);
@@ -8317,34 +8372,36 @@
       return;
     }
 
-    let combinedAppliedOperations = [
-      ...(Array.isArray(record.appliedOperations) ? record.appliedOperations : []),
+    const retained = field => (record[field] || []).filter(item => !inScope(item));
+    const combinedAppliedOperations = [
+      ...(record.appliedOperations || []).filter(inScope),
       ...appliedOperations
     ];
-    const checkpoint = buildUndoCheckpoint(project, combinedAppliedOperations);
-    combinedAppliedOperations = checkpoint.appliedOperations;
-    record.appliedOperations = combinedAppliedOperations;
+    const undoProject = currentRunView.writebackRetry ? { ...project,
+      files: project.files.map(file => record.undoExpectedFiles?.find(original => original.path === file.path) || file) } : project;
+    const checkpoint = buildUndoCheckpoint(undoProject, combinedAppliedOperations);
+    record.appliedOperations = [...retained('appliedOperations'), ...checkpoint.appliedOperations];
     if (checkpoint.undoUnavailable.length) {
       appendRunEvent({ title: tr('failureReason_snapshot_undo_unavailable_user'), status: 'warning',
         detail: checkpoint.undoUnavailable.map(item => ({ [tr('detailFile')]: item.path,
           [tr('detailReason')]: item.code, [tr('detailNext')]: tr('failureReason_snapshot_undo_unavailable_next') })) });
     }
-    const createdCheckpoint = buildCreatedFileUndoCheckpoint(project, combinedAppliedOperations, record);
+    const createdCheckpoint = buildCreatedFileUndoCheckpoint(project, checkpoint.appliedOperations, {
+      undoOperations: (record.undoOperations || []).filter(inScope), undoBaseFiles: (record.undoBaseFiles || []).filter(inScope)
+    });
+    const expectedFiles = changes => [...retained('undoExpectedFiles'), ...selectExpectedFilesForTrackedUndo(
+      undoProject, combinedAppliedOperations, changes.filter(inScope), (record.undoExpectedFiles || []).filter(inScope)
+    )];
 
     if ((currentRunView?.executionSnapshot?.requireReviewing ?? state.requireReviewing) === true) {
       const combinedTrackedChanges = normalizeApplyTrackedChanges([
         ...(Array.isArray(record.undoTrackedChanges) ? record.undoTrackedChanges : []),
         ...trackedChanges
       ]);
-      record.undoOperations = createdCheckpoint.undoOperations;
-      record.undoBaseFiles = createdCheckpoint.undoBaseFiles;
+      record.undoOperations = [...createdCheckpoint.undoOperations, ...retained('undoOperations')];
+      record.undoBaseFiles = [...createdCheckpoint.undoBaseFiles, ...retained('undoBaseFiles')];
       record.undoTrackedChanges = combinedTrackedChanges;
-      record.undoExpectedFiles = selectExpectedFilesForTrackedUndo(
-        project,
-        combinedAppliedOperations,
-        combinedTrackedChanges,
-        record.undoExpectedFiles
-      );
+      record.undoExpectedFiles = expectedFiles(combinedTrackedChanges);
       record.undoOperations = Modules.UndoOperations.getFileUndoOperations(record);
       record.undoStatus = '';
       record.partialWriteback = skippedEntries.length > 0;
@@ -8401,15 +8458,10 @@
       ...createdCheckpoint.undoBaseFiles
     ];
     if (!checkpoint.undoOperations.length && !checkpoint.undoUnavailable.length) return;
-    record.undoOperations = checkpoint.undoOperations;
-    record.undoBaseFiles = checkpoint.undoBaseFiles;
-    record.undoTrackedChanges = [];
-    record.undoExpectedFiles = selectExpectedFilesForTrackedUndo(
-      project,
-      combinedAppliedOperations,
-      [],
-      record.undoExpectedFiles
-    );
+    record.undoOperations = [...checkpoint.undoOperations, ...retained('undoOperations')];
+    record.undoBaseFiles = [...checkpoint.undoBaseFiles, ...retained('undoBaseFiles')];
+    record.undoTrackedChanges = retained('undoTrackedChanges');
+    record.undoExpectedFiles = expectedFiles([]);
     record.undoStatus = '';
     record.partialWriteback = skippedEntries.length > 0;
     refreshRunCardControls(record.id);
@@ -8672,6 +8724,7 @@
     const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
     const settlementProjection = WritebackSettlement.projectRunSettlement(record || {});
     const undoCount = settlementProjection.canUndo ? getRunUndoCount(record) : 0;
+    const failure = input.failure || settlementProjection.primaryFailure || undefined;
     const report = buildHumanCompletionReport({
       ...input,
       locale: getLocale(),
@@ -8681,7 +8734,7 @@
       applyResults,
       undoCount,
       settlementProjection,
-      failure: input.failure || settlementProjection.primaryFailure || undefined,
+      failure,
       includeWriteResult: true
     });
 
@@ -8700,7 +8753,7 @@
       // which recovery button to render. (Fixed in v1.7.5: callers passed
       // input.failure since v1.6.2 but it was never forwarded, so recovery
       // buttons on completion reports could never appear.)
-      failure: input.failure || settlementProjection.primaryFailure || undefined,
+      failure,
       compileErrors: input.compileErrors || undefined,
       rejectedHunks: input.rejectedHunks || currentRunView?.rejectedHunks || undefined
     });
@@ -8898,6 +8951,8 @@
   }
 
   function formatWritebackSkippedNextStep(result = {}) {
+    const stale = getSkippedEntries(result).find(entry => entry.result?.reasonKey === 'retrySourceChanged');
+    if (stale) return tr('retrySourceChanged', { file: stale.operation.path });
     const appliedCount = getAppliedEntries(result).length;
     if (appliedCount > 0) {
       return tx('Review the skipped reasons. You can use "Undo written parts" to roll back what already reached Overleaf, then fix conflicts and retry.', '请查看跳过原因。已写入的部分可以点击“撤销已写入部分”回退，处理冲突后再重试。');
