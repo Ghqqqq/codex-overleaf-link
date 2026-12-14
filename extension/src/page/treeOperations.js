@@ -387,18 +387,44 @@
       domClickActivePath: '',
       managerMethods: []
     };
+    const deadlineAt = Number.isFinite(options.deadlineAt) ? options.deadlineAt : Infinity;
+    const expired = () => deadlineAt !== Infinity && Date.now() >= deadlineAt;
+    const failed = () => ({ ok: false, reason: `Could not open ${normalizedPath}; ${formatOpenDiagnostics(diagnostics)}`, diagnostics });
+    const waitForActivation = async timeoutMs => {
+      if (deadlineAt === Infinity) return waitForActiveFile(normalizedPath, timeoutMs);
+      const until = Math.min(deadlineAt, Date.now() + timeoutMs);
+      while (Date.now() < until) {
+        if (getActiveFilePath() === normalizedPath) return true;
+        await delay(Math.max(0, Math.min(100, until - Date.now())));
+      }
+      return !expired() && getActiveFilePath() === normalizedPath;
+    };
+    const managerSettled = async opening => {
+      let timer;
+      try {
+        const timeout = new Promise(resolve => {
+          timer = window.setTimeout(() => resolve(false), Math.max(0, deadlineAt - Date.now()));
+        });
+        return await Promise.race([Promise.resolve(opening).then(() => true), timeout]);
+      } finally {
+        if (timer != null) window.clearTimeout?.(timer);
+      }
+    };
 
+    if (expired()) return failed();
     let node = findFileTreeNode(normalizedPath, { invalidateCache: true });
     diagnostics.initialDomNodeFound = Boolean(node);
-    if (!node && normalizedPath.includes('/')) {
+    if (!node && normalizedPath.includes('/') && deadlineAt === Infinity) {
       diagnostics.ancestorFolders = await ensureAncestorFoldersVisible(normalizedPath);
       node = findFileTreeNode(normalizedPath, { invalidateCache: true });
       diagnostics.postExpandDomNodeFound = Boolean(node);
     }
     if (node) {
+      if (expired()) return failed();
       dispatchFileTreeOpenClick(node);
-      await delay(250);
-      const active = await waitForActiveFile(normalizedPath, options.activeWaitMs ?? 5000);
+      if (expired()) return failed();
+      await delay(Math.min(250, deadlineAt - Date.now()));
+      const active = await waitForActivation(options.activeWaitMs ?? 5000);
       diagnostics.domClickActivePath = getActiveFilePath();
       if (active) {
         return {
@@ -410,9 +436,11 @@
       // settling (e.g. right after a multi-file write). Re-resolve the row,
       // activate the row itself plus a keyboard Enter, and wait once more.
       const retryNode = findFileTreeNode(normalizedPath, { invalidateCache: true }) || node;
+      if (expired()) return failed();
       dispatchActivationSequence(retryNode);
+      if (expired()) return failed();
       dispatchKeyboardOpen(findFileTreeOpenClickTarget(retryNode) || retryNode);
-      const retried = await waitForActiveFile(normalizedPath, options.retryWaitMs ?? 4000);
+      const retried = await waitForActivation(options.retryWaitMs ?? 4000);
       diagnostics.domRetryActivePath = getActiveFilePath() || 'unknown';
       if (retried) {
         return {
@@ -422,6 +450,7 @@
       }
     }
 
+    if (expired()) return failed();
     const manager = findFileTreeManager();
     const openMethods = ['openDoc', 'openFile', 'selectFile', 'selectEntity'];
     const openArgs = buildManagerOpenArgs(normalizedPath);
@@ -433,6 +462,7 @@
       }
 
       for (const openArg of openArgs) {
+        if (expired()) return failed();
         const methodDiagnostics = {
           method: methodName,
           argType: openArg.type,
@@ -440,8 +470,11 @@
           activePath: ''
         };
         try {
-          await method.call(manager, openArg.value);
-          const active = await waitForActiveFile(normalizedPath, 5000);
+          const opening = method.call(manager, openArg.value);
+          if (deadlineAt === Infinity || typeof opening?.then !== 'function') await opening;
+          else if (!await managerSettled(opening)) return failed();
+          if (expired()) return failed();
+          const active = await waitForActivation(5000);
           methodDiagnostics.ok = active;
           methodDiagnostics.activePath = getActiveFilePath();
           diagnostics.managerMethods.push(methodDiagnostics);
@@ -459,11 +492,7 @@
       }
     }
 
-    return {
-      ok: false,
-      reason: `Could not open ${normalizedPath}; ${formatOpenDiagnostics(diagnostics)}`,
-      diagnostics
-    };
+    return failed();
   }
 
   function buildManagerOpenArgs(filePath) {

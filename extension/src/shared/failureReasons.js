@@ -106,6 +106,11 @@
     },
 
     // 9.2 Preflight
+    prior_edit_failed: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'Codex skipped this edit because an earlier edit to the same file failed.',
+      fallbackNextAction: 'Check the earlier failure and the current file before retrying.'
+    },
     sensitive_content_blocked: {
       stage: 'preflight', severity: 'blocked', defaultRetryable: false,
       fallbackUserMessage: 'Sensitive content was found before sending, so Codex did not receive this request.',

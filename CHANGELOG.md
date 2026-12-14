@@ -9,6 +9,7 @@
 - Clear local history checks for active work before clearing local agent history and again before deleting browser conversations. It warns if only one step succeeded. Without a verified account, it removes only legacy conversations with no account. Dashboard deletion skips sessions that changed while you were confirming.
 - Diagnostics no longer include run summaries from a different account or project.
 - Auto keeps filenames with repeated spaces distinct and no longer splits characters such as emoji when applying edits around a collaborator’s changes. Invalid UTF-8 in a local file no longer produces replacement text or a deletion in Overleaf.
+- When Overleaf is slow to switch files, Auto checks the editor again and, if needed, tries opening the file once more before skipping the edit.
 - If the experimental OT Mirror misses editor changes, it requires a fresh full sync before reusing the local copy.
 - Antigravity stops if the reported model or permission mode changes unexpectedly. Unrelated output no longer keeps a stalled run alive, and oversized messages now suggest reducing the size or number of images.
 - Antigravity Auto no longer mistakes search text with line breaks or inline math for file paths in multi-edit requests. The panel and continuation prompt now distinguish paths that could not be verified from paths outside the project workspace.

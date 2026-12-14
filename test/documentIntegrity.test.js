@@ -5,6 +5,7 @@ const Files = require('../extension/src/shared/projectFiles');
 const Stale = require('../extension/src/shared/staleGuard');
 const Writeback = require('../extension/src/content/writebackController');
 const Router = require('../extension/src/page/writebackRouter');
+const Journal = require('../extension/src/page/writebackReceiptJournal');
 const Editor = require('../extension/src/page/overleafEditor');
 const Guard = require('../extension/src/page/writeGuard');
 const Capture = require('../extension/src/page/trackedChangeCapture');
@@ -105,9 +106,11 @@ function harness(t, initial, options = {}) {
     captureEditorDocument: identity.captureEditorDocument, resolveTargetDocument: identity.resolveTargetDocument,
     getCodeMirrorEditorView: () => views.get(active), getTrackedChangeDocumentId: idFor,
     getActiveEditorIdentity: () => ({ type: 'codemirror-view', view: views.get(active), state: views.get(active).state, doc: views.get(active).state.doc }),
-    activeEditorIdentityChanged: previous => previous?.doc !== views.get(active).state.doc,
+    activeEditorIdentityChanged: previous => previous?.view !== views.get(active)
+      || previous.state !== views.get(active).state || previous.doc !== views.get(active).state.doc,
     normalizeSafeProjectPath: Files.normalizeSafeProjectPath,
-    writebackOpenSettleMs: options.settleMs ?? 0, delay: async ms => { clock += ms; options.onDelay?.(api); },
+    readWriteCancellationSequence: options.readWriteCancellationSequence,
+    writebackOpenSettleMs: options.settleMs ?? 0, delay: async ms => { clock += ms; options.onDelay?.(api, ms); },
     compileBridge: { markSourceEdited() {} },
     getReviewingState: () => { options.onReviewState?.(api); return { reviewing: { ok: reviewing } }; },
     isReviewingConfirmedForWrite: state => state.reviewing.ok,
@@ -118,9 +121,13 @@ function harness(t, initial, options = {}) {
     collectElements: () => [], isInsideCodexPanel: () => false,
     waitForSaveState: async () => ({ ok: true, state: 'verified_saved' }),
     treeOperations: {
-      getProjectId: () => win._ide.project._id, getActiveFilePath: () => selected,
+      getProjectId: identity.getProjectId, getActiveFilePath: () => selected, contentSignature: identity.contentSignature,
       projectPathExists: path => files.has(path),
-      async openFileByPath(path) { selected = path; if (!options.stuckEditor) active = path; options.onOpen?.(api); return { ok: true }; },
+      async openFileByPath(path, openOptions) {
+        selected = path;
+        if (!options.stuckEditor) active = path;
+        return options.onOpen?.(api, path, openOptions) ?? { ok: true, method: 'dom-click' };
+      },
       async waitForActiveEditorText(path) { return { ok: true, path, text: files.get(active) }; }
     }
   });
@@ -128,6 +135,8 @@ function harness(t, initial, options = {}) {
     files: [...files].map(([path, content]) => ({ path, content, source: 'overleaf-zip' })) });
   const api = { router, files, writes, win, views, identity, snapshot,
     setActive: path => { active = selected = path; },
+    select: path => { selected = path; },
+    advance: ms => { clock += ms; },
     refs: () => capture.prepareTrackedChangeCapture(active).refs,
     apply(baseFiles, operations, extra = {}) {
       return router.applyOperations({ runProjectId: PROJECT, requireEditing: true, baseFiles, operations, ...extra });
@@ -398,6 +407,523 @@ test('selecting a different file without switching its editor never writes to th
     assert.equal(result.ok, false);
     assert.deepEqual(Object.fromEntries(h.files), initial);
     assert.deepEqual(h.writes, [], 'even matching baseline bytes cannot confirm a document switch');
+  }
+});
+
+function pendingNavigation(context, options = {}) {
+  const target = 'nested/target.tex', opens = [], receipts = [];
+  const editor = harness(context, { 'main.tex': 'same', [target]: 'same' }, {
+    ...options, stuckEditor: true,
+    onOpen(api, path, openOptions) { opens.push(path); return options.onOpen?.(api, opens.length, openOptions); }
+  });
+  editor.views.get('main.tex').state.values = [];
+  const apply = extra => editor.apply(editor.snapshot().files, [{ type: 'edit', path: target, replaceAll: 'updated' }],
+    { onOperationResult: entry => receipts.push(entry), ...extra });
+  return { ...editor, apply, target, opens, receipts };
+}
+
+test('a guarded reopen waits for the pinned ranges after a late mount and records one write', async context => {
+  for (const inactive of [false, true]) {
+    let rangesAt;
+    const editor = pendingNavigation(context, {
+      onOpen(api, attempt) {
+        if (attempt === 1 && inactive) api.setActive('main.tex');
+        if (attempt === 2) rangesAt = Date.now() + 2000;
+      },
+      onDelay(api, ms) {
+        if (ms === 1200 && !inactive) api.setActive(editor.target);
+        if (Date.now() === rangesAt) {
+          if (inactive) api.setActive(editor.target);
+          api.views.get(editor.target).state.values = values;
+        }
+      }
+    });
+    const values = editor.views.get(editor.target).state.values;
+    editor.views.get(editor.target).state.values = [];
+    const result = await editor.apply();
+    assert.deepEqual(editor.opens, [editor.target, editor.target]);
+    assert.deepEqual(editor.writes, [editor.target]);
+    assert.equal(editor.files.get('main.tex'), 'same');
+    assert.equal(editor.files.get(editor.target), 'updated');
+    assert.equal(result.ok, true);
+    assert.deepEqual(editor.receipts, result.applied);
+  }
+});
+
+test('queued edits share one reopen delay and do not overwrite a file changed during it', async context => {
+  const paths = ['first.tex', 'second.tex'], opens = [];
+  let delays = 0;
+  const editor = harness(context, { 'main.tex': 'same', 'first.tex': 'same', 'second.tex': 'same' }, {
+    stuckEditor: true,
+    onOpen(api, path) { opens.push(path); if (opens.length > paths.length) api.setActive(path); },
+    onDelay(api, ms) {
+      if (ms !== 1200) return;
+      delays++;
+      api.files.set('second.tex', 'collaborator');
+    }
+  });
+  editor.views.get('main.tex').state.values = [];
+  const result = await editor.apply(editor.snapshot().files, paths.map(path => ({ type: 'edit', path, replaceAll: 'updated' })));
+  assert.equal(delays, 1);
+  assert.deepEqual(opens, [...paths, ...paths]);
+  assert.deepEqual(editor.writes, ['first.tex']);
+  assert.equal(editor.files.get('second.tex'), 'collaborator');
+  assert.equal(result.skipped[0].result.failure.code, 'stale_source_changed');
+});
+
+test('a tree selection left by a failed switch cannot prove readiness on reopen', async context => {
+  const editor = pendingNavigation(context);
+  const started = Date.now();
+  const result = await editor.apply();
+  assert.deepEqual(editor.opens, [editor.target, editor.target]);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(Date.now() - started, 9000 + 1200 + 9000);
+  assert.equal(result.skipped.length, 1);
+  assert.deepEqual(editor.receipts, result.skipped);
+  const skipped = result.skipped[0].result;
+  assert.equal(skipped.code, 'editor_document_not_switched');
+  assert.equal(skipped.failure.code, 'target_editor_not_ready');
+  assert.equal(skipped.failure.stage, 'navigation');
+  assert.equal(skipped.failure.changedDocument, false);
+  assert.deepEqual(skipped.failure.evidence, { initialActivePath: editor.target, lastActivePath: editor.target,
+    openedMethod: 'dom-click', elapsedMs: 9000, writeStarted: false });
+});
+
+test('a late tree selection after a failed opener cannot authorize a write to the old document', async context => {
+  const editor = pendingNavigation(context, {
+    onOpen(api, attempt) {
+      if (attempt === 1) {
+        api.select('main.tex');
+        return { ok: false, reason: 'click timed out' };
+      }
+    },
+    onDelay(api, ms) { if (ms === 1200) api.select(editor.target); }
+  });
+  const result = await editor.apply();
+  assert.equal(editor.opens.length, 2);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+});
+
+test('neither navigation attempt mistakes CodeMirror state or view churn for a new document', async context => {
+  for (const replaceView of [false, true]) {
+    const editor = pendingNavigation(context, { onOpen(api) {
+      const view = api.views.get('main.tex');
+      if (replaceView) api.views.set('main.tex', { ...view });
+      else view.state = { ...view.state };
+    } });
+    const result = await editor.apply();
+    assert.equal(editor.opens.length, 2);
+    assert.deepEqual(editor.writes, []);
+    assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+  }
+});
+
+test('without range IDs a new equal-byte document is switch evidence only on the first attempt', async context => {
+  for (const mount of ['first', 'recreated', 'delayed']) {
+    const editor = pendingNavigation(context, {
+      onOpen(api) { if (mount === 'first') api.setActive(editor.target); },
+      onDelay(api, ms) {
+        if (ms !== 1200) return;
+        if (mount === 'delayed') api.setActive(editor.target);
+        else {
+          const state = api.views.get('main.tex').state;
+          state.doc = Object.create(state.doc);
+        }
+      }
+    });
+    editor.views.get(editor.target).state.values = [];
+    const result = await editor.apply();
+    assert.deepEqual(editor.writes, mount === 'first' ? [editor.target] : [], mount);
+    assert.equal(editor.opens.length, mount === 'first' ? 1 : 2);
+    if (mount !== 'first') assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+  }
+});
+
+test('even a distinct target signature on reopen cannot substitute for range IDs', async context => {
+  for (const targetText of ['original', 'intervening', 'distinct']) {
+    const target = 'target.tex';
+    let attempts = 0;
+    const editor = harness(context, { 'main.tex': 'original', 'other.tex': 'intervening', [target]: targetText }, {
+      stuckEditor: true,
+      onOpen(api) {
+        if (++attempts === 1) return { ok: false, reason: 'click timed out' };
+        api.setActive(target);
+      },
+      onDelay(api, ms) { if (ms === 1200) api.setActive('other.tex'); }
+    });
+    editor.views.get(target).state.values = [];
+    const result = await editor.apply(editor.snapshot().files, [{ type: 'edit', path: target, replaceAll: 'updated' }]);
+    assert.equal(attempts, 2);
+    assert.deepEqual(editor.writes, [], targetText);
+    assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+    assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+  }
+});
+
+test('a collaborator prefix on the stuck source cannot authorize a rebased patch on reopen', async context => {
+  const editor = pendingNavigation(context, { onDelay(api, ms) {
+    if (ms === 1200) api.files.set('main.tex', '% collaborator\nsame');
+  } });
+  editor.views.get(editor.target).state.values = [];
+  const result = await editor.apply({ operations: [{ type: 'edit', path: editor.target,
+    patches: [{ from: 2, to: 4, expected: 'me', insert: 'fe' }] }] });
+  assert.equal(editor.opens.length, 2);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(editor.files.get('main.tex'), '% collaborator\nsame');
+  assert.equal(editor.files.get(editor.target), 'same');
+  const { failure } = result.skipped[0].result;
+  assert.equal(failure.code, 'target_editor_not_ready');
+  assert.equal(failure.changedDocument, false);
+  assert.equal(failure.evidence.writeStarted, false);
+});
+
+test('a late target label cannot authorize a write to an equal-byte intervening document on reopen', async context => {
+  const target = 'target.tex', initial = { 'main.tex': 'original', 'other.tex': 'same', [target]: 'same' };
+  let attempts = 0;
+  const editor = harness(context, initial, {
+    stuckEditor: true,
+    onOpen(api) { if (++attempts === 1) api.setActive('other.tex'); },
+    onDelay(api, ms) { if (ms === 1200) api.select(target); }
+  });
+  for (const view of editor.views.values()) view.state.values = [];
+  const result = await editor.apply(editor.snapshot().files, [{ type: 'edit', path: target, replaceAll: 'updated' }]);
+  assert.equal(attempts, 2);
+  assert.deepEqual(editor.writes, []);
+  assert.deepEqual(Object.fromEntries(editor.files), initial);
+  const { failure } = result.skipped[0].result;
+  assert.equal(failure.code, 'target_file_not_active');
+  assert.equal(failure.changedDocument, false);
+  assert.equal(failure.evidence.lastActivePath, 'other.tex');
+  assert.equal(failure.evidence.writeStarted, false);
+});
+
+test('a positive readiness capture cannot downgrade to equal-byte fallback during Undo confirmation', async context => {
+  for (const mount of ['immediate', 'final', 'retry']) {
+    let openedAt, mounted = false;
+    const editor = pendingNavigation(context, {
+      onOpen(api, attempt) {
+        openedAt = Date.now();
+        mounted = mount === 'immediate' || (mount === 'retry' && attempt === 2);
+        if (mounted) api.setActive(editor.target);
+      },
+      onDelay(api, ms) {
+        if (mount === 'final' && Date.now() - openedAt === 9000) {
+          mounted = true;
+          api.setActive(editor.target);
+        } else if (mounted && ms === 180) {
+          api.setActive('main.tex');
+          api.select(editor.target);
+        }
+      }
+    });
+    const result = await editor.apply({ reviewingPolicy: 'no-trace-undo' });
+    assert.deepEqual(editor.writes, [], mount);
+    assert.equal(editor.opens.length, mount === 'retry' ? 2 : 1);
+    assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+    assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+  }
+});
+
+test('a positive reopen cannot lose its range binding during freshness and provenance waits', async context => {
+  let restored = false;
+  const editor = pendingNavigation(context, {
+    onOpen(api, attempt) {
+      if (attempt !== 2) return;
+      api.setActive(editor.target);
+      api.files.set(editor.target, 'loading');
+    },
+    onDelay(api, ms) {
+      if (ms === 60) {
+        api.files.set(editor.target, 'same');
+        api.views.get(editor.target).state.values = [];
+      }
+      if (ms === 50) {
+        restored = true;
+        api.setActive('main.tex');
+        api.select(editor.target);
+      }
+    }
+  });
+  const result = await editor.apply();
+  assert.equal(restored, true);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+  assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+});
+
+test('a replacement at the same path during the delay cannot replace the pinned target ID', async context => {
+  const editor = pendingNavigation(context, { onDelay(api, ms) {
+    if (ms !== 1200) return;
+    const replacementId = idFor('replacement.tex');
+    api.win._ide.project.rootFolder.folders[0].docs[0]._id = replacementId;
+    api.views.get(editor.target).state.values[0].ranges.docId = replacementId;
+    api.setActive(editor.target);
+  } });
+  const result = await editor.apply();
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+  assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+});
+
+test('edits on one path wait behind a failed navigation and write in original order', async context => {
+  let reopened = false;
+  const editor = pendingNavigation(context, {
+    onDelay(_api, ms) { if (ms === 1200) reopened = true; },
+    onOpen(api, attempt) { if (attempt > 1) api.setActive(editor.target); }
+  });
+  const operations = ['first', 'second'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations });
+  assert.equal(reopened, true);
+  assert.equal(result.ok, true);
+  assert.deepEqual(editor.receipts.map(entry => entry.operation.replaceAll), ['first', 'second']);
+  assert.deepEqual(editor.writes, [editor.target, editor.target]);
+  assert.equal(editor.files.get(editor.target), 'second');
+});
+
+test('a queued successor shares the head’s reopen allowance and gets no independent retry', async context => {
+  let delays = 0;
+  const editor = pendingNavigation(context, {
+    onDelay(_api, ms) { if (ms === 1200) delays++; },
+    onOpen(api, attempt) {
+      if (attempt === 2) api.setActive(editor.target);
+      if (attempt === 3) return { ok: false, reason: 'second edit could not open' };
+    }
+  });
+  const operations = ['first', 'second', 'third'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations });
+  assert.equal(delays, 1);
+  assert.equal(editor.opens.length, 3);
+  assert.deepEqual(editor.writes, [editor.target]);
+  assert.equal(editor.files.get(editor.target), 'first');
+  assert.deepEqual(result.skipped.map(entry => entry.result.failure.code), ['target_file_open_failed', 'prior_edit_failed']);
+  assert.deepEqual(editor.receipts, [...result.applied, ...result.skipped]);
+});
+
+test('when a reopen fails, dependent edits are skipped without opening or writing', async context => {
+  const FailureReasons = require('../extension/src/shared/failureReasons');
+  const I18n = require('../extension/src/shared/i18n');
+  const editor = pendingNavigation(context);
+  const operations = ['first', 'second', 'third'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations });
+  assert.equal(editor.opens.length, 2);
+  assert.deepEqual(editor.writes, []);
+  assert.deepEqual(editor.receipts, result.skipped);
+  assert.deepEqual(result.skipped.map(entry => entry.operation.replaceAll), ['first', 'second', 'third']);
+  for (const { result: skipped } of result.skipped.slice(1)) {
+    assert.equal(skipped.failure.code, 'prior_edit_failed');
+    assert.equal(skipped.failure.changedDocument, false);
+    assert.deepEqual(skipped.failure.evidence, { writeStarted: false, predecessorPath: editor.target,
+      predecessorCode: 'target_editor_not_ready' });
+  }
+  const failure = result.skipped[1].result.failure;
+  assert.equal(FailureReasons.validateFailureReason(failure).ok, true);
+  for (const locale of ['en', 'zh']) {
+    const display = FailureReasons.formatFailureReasonForDisplay(failure, locale, key => I18n.t(locale, key));
+    assert.equal(display.localized, true);
+    assert.ok(display.message.includes(editor.target));
+    assert.ok(display.nextAction);
+  }
+});
+
+test('a later file operation on either endpoint prevents retrying earlier edits across it', async context => {
+  for (const type of ['move', 'rename', 'create', 'delete']) {
+    let delays = 0;
+    const editor = pendingNavigation(context, { onDelay(_api, ms) { if (ms === 1200) delays++; } });
+    const edit = { type: 'edit', path: editor.target, replaceAll: 'first' };
+    const structural = type === 'move' ? { type, path: 'main.tex', to: editor.target }
+      : type === 'rename' ? { type, path: editor.target, to: 'other.tex' } : { type, path: editor.target };
+    const result = await editor.apply({ operations: [edit, { ...edit, replaceAll: 'second' }, structural] });
+    assert.equal(delays, 0, type);
+    assert.deepEqual(editor.writes, []);
+    assert.deepEqual(result.skipped.filter(entry => entry.operation.type === 'edit').map(entry => entry.result.failure.code),
+      ['target_editor_not_ready', 'prior_edit_failed']);
+  }
+});
+
+test('cancellation or an IDE or URL project switch during the reopen delay preserves the untouched failure', async context => {
+  for (const stop of ['cancel', 'ide', 'url']) {
+    let sequence = 0;
+    const editor = pendingNavigation(context, { readWriteCancellationSequence: () => sequence,
+      onDelay(api) {
+        if (Date.now() - started <= 9000) return;
+        if (stop === 'cancel') sequence++;
+        else if (stop === 'ide') api.win._ide.project._id = 'different-project';
+        else api.win.location.pathname = '/project/different-project';
+      } });
+    const started = Date.now();
+    const result = await editor.apply();
+    assert.equal(Date.now() - started, 9000 + 1200);
+    assert.deepEqual(editor.opens, [editor.target]);
+    assert.deepEqual(editor.writes, []);
+    assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+    assert.deepEqual(editor.receipts, result.skipped);
+  }
+});
+
+test('a URL switch after the retried head prevents opening the queued successor even if the IDE lags', async context => {
+  const editor = pendingNavigation(context, { onOpen(api, attempt) {
+    if (attempt === 2) api.setActive(editor.target);
+  } });
+  const operations = ['first', 'second'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations, onOperationResult({ result }) {
+    if (result.ok) editor.win.location.pathname = '/project/different-project';
+  } });
+  assert.equal(editor.opens.length, 2);
+  assert.deepEqual(editor.writes, [editor.target]);
+  assert.equal(result.skipped[0].result.code, 'aborted_project_changed');
+});
+
+test('cancellation or deadline at the first navigation records the queued path in order before tail skips', async context => {
+  for (const cancel of [true, false]) {
+    let sequence = 0;
+    const editor = pendingNavigation(context, { readWriteCancellationSequence: () => sequence,
+      onDelay() { if (cancel && Date.now() - started === 9000) sequence++; } });
+    const started = Date.now();
+    const operations = ['first', 'second', 'third'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+    operations.push({ type: 'edit', path: 'main.tex', replaceAll: 'tail' });
+    const result = await editor.apply({ operations, deadlineAt: started + (cancel ? 30000 : 9000) });
+    assert.deepEqual(editor.writes, []);
+    assert.equal(editor.opens.length, 1);
+    assert.deepEqual(result.skipped.map(entry => entry.operation.replaceAll), ['first', 'second', 'third', 'tail']);
+    assert.deepEqual(editor.receipts, result.skipped.slice(0, 3));
+    assert.deepEqual(editor.receipts.map(entry => entry.result.failure.code),
+      ['target_editor_not_ready', 'prior_edit_failed', 'prior_edit_failed']);
+    assert.equal(result.skipped[3].result.code, cancel ? 'codex_cancelled' : 'writeback_deadline_exceeded');
+  }
+});
+
+test('the batch deadline bounds both the reopen delay and the second readiness wait', async context => {
+  for (const budget of [9400, 10500]) {
+    const editor = pendingNavigation(context);
+    const deadlineAt = Date.now() + budget;
+    const result = await editor.apply({ deadlineAt });
+    assert.ok(Date.now() <= deadlineAt);
+    assert.equal(editor.opens.length, budget === 9400 ? 1 : 2);
+    assert.deepEqual(editor.writes, []);
+    assert.equal(result.skipped[0].result.failure.evidence.elapsedMs, budget === 9400 ? 9000 : 300);
+  }
+});
+
+test('the last readiness sample after a late timer accepts a mounted target but never retries conflicting identity', async context => {
+  for (const switched of [true, false]) {
+    const editor = pendingNavigation(context, { onDelay(api) {
+      if (Date.now() - started !== 9000) return;
+      api.advance(573);
+      if (switched) api.setActive(editor.target);
+      else api.win._ide.editor = { open_doc_id: idFor('main.tex') };
+    } });
+    const started = Date.now();
+    const result = await editor.apply();
+    assert.deepEqual(editor.opens, [editor.target]);
+    assert.equal(result.ok, switched);
+    assert.deepEqual(editor.writes, switched ? [editor.target] : []);
+    if (!switched) assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+  }
+});
+
+test('a single late wake cannot confirm a switch from fallback evidence alone', async context => {
+  const editor = pendingNavigation(context, { onDelay(api) {
+    if (Date.now() - started !== 9000) return;
+    api.advance(573);
+    api.setActive(editor.target);
+  } });
+  editor.views.get(editor.target).state.values = [];
+  const started = Date.now();
+  const result = await editor.apply({ deadlineAt: started + 10000 });
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
+});
+
+test('an inconclusive last sample preserves the preceding identity mismatch and stops reopening', async context => {
+  const editor = pendingNavigation(context, { onDelay(api) {
+    if (Date.now() - started === 8900) api.win._ide.editor = { open_doc_id: idFor('main.tex') };
+    if (Date.now() - started === 9000) delete api.win._ide.editor;
+  } });
+  const started = Date.now();
+  const result = await editor.apply();
+  assert.deepEqual(editor.opens, [editor.target]);
+  assert.deepEqual(editor.writes, []);
+  assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+});
+
+test('the retry shares a bounded navigation deadline between the tree opener and editor wait', async context => {
+  for (const remaining of [Infinity, 750]) {
+    const editor = pendingNavigation(context, { onOpen(api, attempt, options) {
+      if (attempt !== 2) return;
+      assert.equal(options.deadlineAt - Date.now(), Math.min(19000, remaining));
+      api.advance(options.deadlineAt - Date.now() - 150);
+    } });
+    const result = await editor.apply({ deadlineAt: Date.now() + 9000 + 1200 + remaining });
+    assert.equal(editor.opens.length, 2);
+    assert.equal(result.skipped[0].result.failure.evidence.elapsedMs, 150);
+    assert.deepEqual(editor.writes, []);
+  }
+});
+
+test('a deadline stops follow-up tree activations and manager attempts without changing ordinary opens', async context => {
+  let clock = 1000, activations = 0, managerAttempts = 0;
+  context.mock.method(Date, 'now', () => clock);
+  const row = { getAttribute: key => ({ 'data-path': 'nested/target.tex', role: 'treeitem' })[key],
+    focus() { activations++; } };
+  const tree = Tree.create({ window: { CodexOverleafProjectFiles: Files,
+    setTimeout(callback, ms) { clock += ms; callback(); },
+    _ide: { fileTreeManager: { openDoc() { managerAttempts++; }, openFile() { managerAttempts++; } } } },
+    document: { querySelectorAll: selector => selector.includes('.file-tree *') ? [row] : [] },
+    normalizePath: Files.normalizeSafeProjectPath, getActiveFilePathFromEditorStore: () => 'main.tex' });
+  const target = 'nested/target.tex';
+  for (const budget of [0, 275, 9400]) {
+    const deadlineAt = clock + budget;
+    const result = await tree.openFileByPath(target, { deadlineAt });
+    assert.equal(result.ok, false);
+    assert.equal(clock, deadlineAt);
+    assert.equal(activations, budget === 0 ? 0 : budget === 275 ? 1 : 2);
+    assert.equal(managerAttempts, budget === 9400 ? 1 : 0);
+    activations = managerAttempts = 0;
+  }
+  await tree.openFileByPath(target);
+  assert.equal(activations, 2);
+  assert.equal(managerAttempts, 2);
+});
+
+test('an unsettled tree manager cannot hold the retry receipt past its deadline or resume a late write', async context => {
+  for (const settlement of ['resolve', 'reject', 'never']) {
+    let finish, calls = 0;
+    const timers = new Map();
+    const editor = pendingNavigation(context, { onOpen(api, attempt, options) {
+      if (attempt === 2) return api.identity.openFileByPath(editor.target, options);
+    } });
+    editor.win.setTimeout = (callback, ms) => { timers.set(callback, Date.now() + ms); return callback; };
+    editor.win.clearTimeout = callback => timers.delete(callback);
+    editor.win._ide.fileTreeManager = { openDoc() {
+      calls++;
+      return new Promise((resolve, reject) => { finish = settlement === 'reject' ? reject : resolve; });
+    } };
+    const journal = Journal.create({ getProjectId: editor.identity.getProjectId, applyOperations: editor.router.applyOperations });
+    const deadlineAt = Date.now() + 10500;
+    const request = { writebackRequestId: 'slow', runProjectId: PROJECT, requireEditing: true, deadlineAt,
+      baseFiles: editor.snapshot().files, operations: [{ type: 'edit', path: editor.target, replaceAll: 'updated' }] };
+    const pending = journal.apply(request);
+    await new Promise(setImmediate);
+    assert.equal(calls, 1);
+    editor.advance(deadlineAt - Date.now());
+    for (const [callback, until] of timers) if (until <= deadlineAt) callback();
+    await new Promise(setImmediate);
+    const receipt = () => journal.get({ requestId: 'slow', runProjectId: PROJECT });
+    assert.equal(receipt().state, 'completed');
+    const result = await pending;
+    assert.equal(result.skipped[0].result.failure.code, 'target_file_open_failed');
+    assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+    const next = await journal.apply({ writebackRequestId: 'next', runProjectId: PROJECT, operations: [] });
+    assert.equal(next.ok, true);
+    if (settlement !== 'never') {
+      editor.setActive(editor.target);
+      finish(new Error('late settlement'));
+      await new Promise(setImmediate);
+    }
+    assert.equal(calls, 1);
+    assert.deepEqual(editor.writes, []);
+    assert.deepEqual(receipt().result, result);
   }
 });
 

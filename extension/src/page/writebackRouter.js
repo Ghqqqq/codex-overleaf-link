@@ -7,6 +7,8 @@
 })(typeof window !== 'undefined' ? window : globalThis, function writebackRouterFactory(TreeOperations) {
   'use strict';
   const { fileTreeMethodNames } = TreeOperations;
+  const EDITOR_READY_MS = 9000;
+  const REOPEN_ALLOWANCE_MS = 10000;
 
   function create(deps = {}) {
     const window = deps.window || (typeof globalThis !== 'undefined' ? globalThis : {});
@@ -261,6 +263,11 @@
         fallbackUserMessage: 'Target file is active but the editor was not ready before timeout.',
         fallbackNextAction: 'Wait for Overleaf to finish loading, then retry.'
       },
+      prior_edit_failed: {
+        stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+        fallbackUserMessage: 'Codex skipped this edit because an earlier edit to the same file failed.',
+        fallbackNextAction: 'Check the earlier failure and the current file before retrying.'
+      },
       stale_source_changed: {
         stage: 'preflight', severity: 'blocked', defaultRetryable: true,
         fallbackUserMessage: 'The file changed while Codex was working.',
@@ -486,28 +493,31 @@
         changedDocument: false
       }
     };
-    const createCandidates = operations.map(normalizeOperationPaths).filter(operation => operation.type === 'create'
+    const plan = operations.map(normalizeOperationPaths);
+    const createCandidates = plan.filter(operation => operation.type === 'create'
       && operations.filter(other => [other.path, other.to].includes(operation.path)).length === 1);
     const createBatch = createCandidates.length && typeof deps.beginTextCreateBatch === 'function'
       ? await deps.beginTextCreateBatch(createCandidates, { isCurrent: () =>
         treeOperations.getProjectId?.() === runProjectId && readWriteCancellationSequence() === cancelBaselineSequence }) : null;
     const deferredCreates = [];
     let haltRemainingOperations = false;
-    const skipTail = (operation, result) => operations.slice(operations.indexOf(operation) + 1)
-      .forEach(tail => skipped.push({ operation: normalizeOperationPaths(tail), result }));
-    const reopenQueue = [];
+    const reopenQueue = new Map();
+    const failedNavigations = new Map();
+    let reopenBlock = null;
     const deadlineFailure = () => Number.isFinite(options.deadlineAt) && now() >= options.deadlineAt
       ? { ok: false, code: 'writeback_deadline_exceeded', changedDocument: false,
         reason: 'The undo time budget expired before this operation could start.' } : null;
-    const editOptions = () => ({ baseFileLookup, provenanceReferences, runProjectId, deadlineAt: options.deadlineAt,
+    const projectBlock = projectId => {
+      if (!writeGuardSurface) return { ok: false, code: 'editor_project_id_unavailable', changedDocument: false };
+      const code = !runProjectId || !projectId ? 'editor_project_id_unavailable'
+        : projectId !== runProjectId ? 'aborted_project_changed' : '';
+      return code ? writeGuardSurface.abortDispatchResult(code, runProjectId || null, projectId).skipped[0].result : null;
+    };
+    const editOptions = navigation => ({ navigation, baseFileLookup, provenanceReferences, runProjectId, deadlineAt: options.deadlineAt,
       reviewGuard: options.reviewGuard, reviewAwait: options.reviewAwait,
       recheckEditDispatch: () => {
         if (readWriteCancellationSequence() !== cancelBaselineSequence) return cancelledSkipResult;
-        if (!writeGuardSurface) return { ok: false, code: 'editor_project_id_unavailable', changedDocument: false };
-        const editorProjectId = writeGuardSurface.getEditorProjectIdPageSide(runProjectId);
-        const code = !runProjectId || !editorProjectId ? 'editor_project_id_unavailable'
-          : editorProjectId !== runProjectId ? 'aborted_project_changed' : '';
-        return code ? writeGuardSurface.abortDispatchResult(code, runProjectId || null, editorProjectId).skipped[0].result : null;
+        return projectBlock(writeGuardSurface?.getEditorProjectIdPageSide(runProjectId));
       },
       recheckWriteProject: writeGuardSurface ? () => {
         const expired = options.reviewGuard?.() || deadlineFailure();
@@ -524,41 +534,59 @@
       options.onOperationResult?.({ operation, result });
     };
 
-    for (const rawOperation of operations) {
-      const reviewBlock = options.reviewGuard?.();
-      if (reviewBlock) {
-        skipped.push({ operation: normalizeOperationPaths(rawOperation), result: reviewBlock });
-        skipTail(rawOperation, reviewBlock); break;
+    const skipRemaining = (from, result) => {
+      for (const [index, operation] of plan.entries()) {
+        const pending = operation.type === 'edit' && reopenQueue.get(operation.path);
+        if (pending && (index >= from || pending.operations.has(operation))) {
+          record(operation, operation === pending.head ? pending.result : priorEditFailed(operation.path, pending.result));
+        } else if (index >= from) skipped.push({ operation, result });
       }
-      // Stop undispatched work when cancellation arrives during an awaited operation.
-      if (readWriteCancellationSequence() !== cancelBaselineSequence) {
-        skipped.push({ operation: normalizeOperationPaths(rawOperation), result: cancelledSkipResult });
-        skipTail(rawOperation, cancelledSkipResult);
+      reopenQueue.clear();
+    };
+    const stopReason = () => options.reviewGuard?.()
+      || (readWriteCancellationSequence() !== cancelBaselineSequence && cancelledSkipResult) || deadlineFailure();
+    for (const [index, operation] of plan.entries()) {
+      let blocked = stopReason();
+      if (!blocked && runProjectId && writeGuardSurface) {
+        const guardBlock = await writeGuardSurface.runWriteGuard({ runProjectId });
+        blocked = guardBlock?.skipped[0].result || stopReason();
+      }
+      if (blocked) {
+        skipRemaining(index, blocked);
         break;
       }
-      // Re-check project ownership before this operation and preserve every skipped tail entry.
-      if (runProjectId && writeGuardSurface) {
-        const guardBlock = await writeGuardSurface.runWriteGuard({ runProjectId });
-        if (guardBlock) {
-          // Keep the current path and the remaining operations attributable.
-          const guardFailure = guardBlock.skipped[0].result;
-          skipped.push({ operation: normalizeOperationPaths(rawOperation), result: guardFailure });
-          skipTail(rawOperation, guardFailure);
-          break;
+      if (operation.type !== 'edit') {
+        for (const path of [operation.path, operation.to]) {
+          const pending = reopenQueue.get(path);
+          if (pending) pending.conflict = true;
         }
       }
-      const operation = normalizeOperationPaths(rawOperation);
-      const pathSafety = deadlineFailure() || validateOperationProjectPaths(operation);
+      const pathSafety = validateOperationProjectPaths(operation);
       if (!pathSafety.ok) {
         skipped.push({ operation, result: pathSafety });
         continue;
       }
       let result;
       if (operation.type === 'edit') {
-        result = await applyEditOperation(operation, editOptions());
-        if (isUntouchedOpenFailure(result)) {
-          reopenQueue.push({ operation, result });
+        const failed = failedNavigations.get(operation.path);
+        if (failed) {
+          record(operation, priorEditFailed(operation.path, failed));
           continue;
+        }
+        const pending = reopenQueue.get(operation.path);
+        if (pending) {
+          pending.operations.add(operation);
+          continue;
+        }
+        const navigation = { identityContext: documentIdentityContext(operation.path, runProjectId) };
+        result = await applyEditOperation(operation, editOptions(navigation));
+        if (isUntouchedNavigationFailure(result)) {
+          navigation.reopening = true;
+          reopenQueue.set(operation.path, { head: operation, operations: new Set([operation]), navigation, result });
+          continue;
+        }
+        if (result.failure?.stage === 'navigation' || result.failure?.code === 'document_identity_mismatch') {
+          failedNavigations.set(operation.path, result);
         }
       } else if (['binary-create', 'overwrite-binary'].includes(operation.type)) {
         result = await applyBinaryAssetOperation(operation, { baseFileLookup, baseBinaryFileLookup });
@@ -584,23 +612,43 @@
       record(operation, result);
       if (operation.type === 'move' && operation.moveProof && !result.ok) {
         haltRemainingOperations = true;
-        skipTail(rawOperation, { ok: false, code: 'file_plan_not_completed', changedDocument: false,
+        skipRemaining(index + 1, { ok: false, code: 'file_plan_not_completed', changedDocument: false,
           reason: 'The file move did not finish; the remaining file plan was not started.' }); break;
       }
     }
 
-    // A file that could not be opened mid-batch usually opens once the
-    // previous document has settled: give untouched open failures one pass.
-    if (!haltRemainingOperations && reopenQueue.length && readWriteCancellationSequence() === cancelBaselineSequence
-      && !skipped.some(entry => entry.result?.code === 'aborted_project_changed')) {
-      await delay(deps.reopenRetryDelayMs ?? 1200);
-    }
-    for (const entry of reopenQueue) {
-      const blocked = options.reviewGuard?.() || haltRemainingOperations || readWriteCancellationSequence() !== cancelBaselineSequence
-        || skipped.some(item => item.result?.code === 'aborted_project_changed')
-        || Boolean(runProjectId && writeGuardSurface && await writeGuardSurface.runWriteGuard({ runProjectId }));
-      const result = blocked ? entry.result : await applyEditOperation(entry.operation, editOptions());
-      record(entry.operation, result);
+    const checkReopenBlock = () => stopReason() || projectBlock(treeOperations.getProjectId?.())
+      || skipped.find(({ result }) => result?.code === 'aborted_project_changed' || result?.code === 'editor_project_id_unavailable')?.result;
+    const reopenDelayMs = deps.reopenRetryDelayMs ?? 1200;
+    const retry = [...reopenQueue.values()].some(entry => !entry.conflict)
+      && !haltRemainingOperations && !checkReopenBlock()
+      && (!Number.isFinite(options.deadlineAt) || now() + reopenDelayMs < options.deadlineAt);
+    if (retry) await delay(reopenDelayMs);
+    for (const entry of reopenQueue.values()) {
+      let failed = null;
+      for (const operation of entry.operations) {
+        if (failed) {
+          record(operation, priorEditFailed(operation.path, failed));
+          continue;
+        }
+        let result = entry.result;
+        if (retry && !entry.conflict) {
+          reopenBlock ||= checkReopenBlock();
+          if (!reopenBlock && runProjectId && writeGuardSurface) {
+            const blocked = await writeGuardSurface.runWriteGuard({ runProjectId });
+            reopenBlock = blocked?.skipped[0].result || checkReopenBlock();
+          }
+          if (!reopenBlock) {
+            result = await applyEditOperation(operation, editOptions(entry.navigation));
+            if (operation === entry.head && entry.result.code === 'editor_document_not_switched'
+              && result.code === entry.result.code && result.failure.code !== entry.result.failure.code) {
+              result = entry.result;
+            }
+          } else if (operation !== entry.head) result = reopenBlock;
+        }
+        if (!result.ok) failed = result;
+        record(operation, result);
+      }
     }
 
     if (deferredCreates.length) {
@@ -625,8 +673,16 @@
     };
   }
 
-  const isUntouchedOpenFailure = result => result?.ok === false && result.failure?.code === 'target_file_open_failed'
-    && result.failure.changedDocument === false;
+  const isUntouchedNavigationFailure = result => result?.ok === false && result.failure?.stage === 'navigation'
+    && ['target_file_open_failed', 'target_file_not_active', 'target_editor_not_ready'].includes(result.failure.code)
+    && result.failure.changedDocument === false && result.failure.evidence?.writeStarted === false;
+
+  function priorEditFailed(filePath, predecessor) {
+    const failure = buildPageFailure('prior_edit_failed', { file: filePath, operationType: 'edit', changedDocument: false,
+      evidence: { writeStarted: false, predecessorPath: filePath,
+        predecessorCode: predecessor.failure?.code || predecessor.code || 'unknown_legacy_failure' } });
+    return { ok: false, code: failure.code, reason: failure.userMessage, changedDocument: false, failure };
+  }
 
   function documentIdentityContext(filePath, projectId = treeOperations.getProjectId?.()) {
     const target = (deps.resolveTargetDocument || treeOperations.resolveTargetDocument)?.(filePath, { projectId });
@@ -663,7 +719,7 @@
     return result;
   }
 
-  function documentMismatchResult(filePath, provenance) {
+  function documentMismatchResult(filePath, provenance = { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch' }) {
     const failure = buildPageFailure('document_identity_mismatch', { file: filePath,
       operationType: 'edit', changedDocument: false,
       evidence: { matchedPath: provenance.matchedPath, writeStarted: false } });
@@ -674,8 +730,8 @@
     const reviewBlock = options.reviewGuard?.();
     if (reviewBlock) return reviewBlock;
     const currentPath = getActiveFilePath();
-    const identityContext = documentIdentityContext(operation.path, options.runProjectId);
-    const editorReady = await awaitReview(options, () => ensureEditorReadyForOperation(operation, options.baseFileLookup, currentPath, options.provenanceReferences, identityContext, options.deadlineAt));
+    const identityContext = options.navigation.identityContext;
+    const editorReady = await awaitReview(options, () => ensureEditorReadyForOperation(operation, currentPath, identityContext, options));
     if (!editorReady.ok) {
       return editorReady;
     }
@@ -821,6 +877,8 @@
     const provenance = documentProvenance(operation.path, observedText, options.provenanceReferences, identityContext);
     const dispatchText = provenance.capture?.text ?? observedText;
     if (!provenance.ok) return documentMismatchResult(operation.path, provenance);
+    if (editorReady.documentId && (provenance.identityState !== 'match'
+      || provenance.capture?.documentIdentity.documentId !== editorReady.documentId)) return documentMismatchResult(operation.path);
     if (getActiveFilePath() !== operation.path || dispatchText !== current) {
       const reason = 'The editor changed before the edit could be applied; the document was not overwritten.';
       return { ok: false, code: 'stale_source_changed', reason,
@@ -977,8 +1035,14 @@
     return hash.toString(16).padStart(8, '0');
   }
 
-  async function ensureEditorReadyForOperation(operation, baseFileLookup, initialActivePath, provenanceReferences,
-    identityContext = documentIdentityContext(operation.path), deadlineAt = Infinity) {
+  function editorDocumentChanged(previous) {
+    if (previous.type !== 'codemirror-view') return activeEditorIdentityChanged(previous);
+    const current = getActiveEditorIdentity();
+    return current?.type === 'codemirror-view' && previous.doc && current.doc && previous.doc !== current.doc;
+  }
+
+  async function ensureEditorReadyForOperation(operation, initialActivePath, identityContext,
+    { baseFileLookup, provenanceReferences, deadlineAt = Infinity, navigation }) {
     if (!operation?.path) {
       return {
         ok: true,
@@ -990,12 +1054,21 @@
       return invalidProjectPathResult('operation path');
     }
 
+    const { reopening } = navigation;
+    const navigationDeadline = reopening ? Math.min(deadlineAt, now() + REOPEN_ALLOWANCE_MS + EDITOR_READY_MS) : deadlineAt;
+    if (reopening) {
+      const { targetDocumentId } = documentIdentityContext(filePath, identityContext.projectId);
+      if (targetDocumentId && identityContext.targetDocumentId && targetDocumentId !== identityContext.targetDocumentId)
+        return documentMismatchResult(filePath);
+      identityContext.targetDocumentId ||= targetDocumentId;
+    }
     const currentText = readActiveEditorText();
-    const previousEditorIdentity = getActiveEditorIdentity();
+    const previousEditorIdentity = reopening ? null : getActiveEditorIdentity();
     const previousSignature = contentSignature(currentText);
     const initialProvenance = documentProvenance(filePath, currentText, provenanceReferences, identityContext);
 
-    const opened = await openFileByPath(filePath, { force: initialActivePath === filePath });
+    const opened = await openFileByPath(filePath, { force: initialActivePath === filePath,
+      ...(reopening ? { deadlineAt: navigationDeadline } : {}) });
     if (!opened.ok) {
       // A collapsed folder can make a real nested file temporarily invisible
       // to projectPathExists(). openFileByPath() owns the side-effecting
@@ -1037,11 +1110,12 @@
       };
     }
 
-    return waitForEditorContentForPath(filePath, previousEditorIdentity, baseFileLookup, 9000, {
+    return waitForEditorContentForPath(filePath, previousEditorIdentity, baseFileLookup, EDITOR_READY_MS, {
       identityContext,
-      deadlineAt,
+      deadlineAt: navigationDeadline,
       initialActivePath,
       initialProvenance,
+      reopening,
       provenanceReferences,
       previousSignature,
       forceSettledOpen: true,
@@ -1049,43 +1123,44 @@
     });
   }
 
+  function fallbackSwitchConfirmed(filePath, text, previousEditorIdentity, options) {
+    return (previousEditorIdentity && (editorDocumentChanged(previousEditorIdentity)
+      || (options.initialActivePath === filePath && options.initialProvenance?.ok === true)))
+      || !options.previousSignature || contentSignature(text) !== options.previousSignature;
+  }
+
   async function waitForEditorContentForPath(filePath, previousEditorIdentity, baseFileLookup, timeoutMs, options = {}) {
-    const deadline = Math.min(options.deadlineAt ?? Infinity, Date.now() + timeoutMs);
-    const startedAt = Date.now();
+    const startedAt = now();
+    const deadline = Math.min(options.deadlineAt ?? Infinity, startedAt + timeoutMs);
     const identityDeadline = Math.min(deadline, startedAt + Math.min(1500, writebackOpenSettleMs || TreeOperations.ACTIVE_EDITOR_STABILITY_MS));
     const minSettleMs = options.forceSettledOpen ? writebackOpenSettleMs : 0;
-    let lastText = readActiveEditorText();
-    let lastActivePath = getActiveFilePath();
-    let mismatch = null;
-    while (Date.now() < deadline) {
+    let lastText, lastActivePath, mismatch, sampledAt;
+    do {
+      sampledAt = now();
       lastActivePath = getActiveFilePath();
       lastText = readActiveEditorText();
       const activeFileMatches = lastActivePath === filePath;
-      const identityChanged = Boolean(previousEditorIdentity) && activeEditorIdentityChanged(previousEditorIdentity);
-      const settledLongEnough = Date.now() - startedAt >= minSettleMs;
-      const contentChangedFromPrevious = !options.previousSignature
-        || contentSignature(lastText) !== options.previousSignature;
+      const finalSample = sampledAt >= deadline;
+      const settledLongEnough = sampledAt - startedAt >= minSettleMs;
       const provenance = documentProvenance(filePath, lastText, options.provenanceReferences, options.identityContext);
       lastText = provenance.capture?.text ?? lastText;
-      mismatch = provenance.ok ? null : provenance;
+      if (!provenance.ok || !finalSample) mismatch = provenance.ok ? null : provenance;
       // Confirm navigation independently of source freshness. A stale target
       // can be correctly open; identical baseline bytes alone cannot prove a
-      // switch. Content movement remains the fallback for editor lifecycles
-      // whose document identity cannot be observed reliably.
-      const switchConfirmed = provenance.identityState === 'match' || identityChanged
-        || (options.initialActivePath === filePath && Boolean(previousEditorIdentity)
-          && options.initialProvenance?.ok === true && provenance.ok)
-        || (contentChangedFromPrevious && settledLongEnough);
-      if (activeFileMatches && switchConfirmed && settledLongEnough && provenance.ok
-        && (provenance.identityState === 'match' || Date.now() >= identityDeadline)) {
+      // switch.
+      const switchConfirmed = provenance.identityState === 'match'
+        || (!options.reopening && !finalSample && sampledAt >= identityDeadline
+          && fallbackSwitchConfirmed(filePath, lastText, previousEditorIdentity, options));
+      if (activeFileMatches && switchConfirmed && settledLongEnough && provenance.ok) {
         return {
           ok: true,
           text: lastText,
-          capture: provenance.capture
+          documentId: provenance.capture?.documentIdentity.documentId
         };
       }
-      await delay(Math.max(0, Math.min(100, deadline - Date.now())));
-    }
+      const remaining = deadline - now();
+      if (remaining > 0) await delay(Math.min(100, remaining));
+    } while (sampledAt < deadline);
     if (mismatch) return documentMismatchResult(filePath, mismatch);
     // §9.1: if the active file ended up on a different document, this is
     // target_file_not_active; if the file did become active but the editor
@@ -1104,7 +1179,7 @@
         previous: options.previousSignature || '',
         currentSignature: contentSignature(lastText),
         openedMethod: options.openedMethod || '',
-        elapsedMs: Date.now() - startedAt
+        elapsedMs: now() - startedAt
       }),
       failure: buildPageFailure(canonicalCode, {
         file: filePath,
@@ -1118,7 +1193,7 @@
           initialActivePath: options.initialActivePath || '',
           lastActivePath: lastActivePath || '',
           openedMethod: options.openedMethod || '',
-          elapsedMs: Date.now() - startedAt,
+          elapsedMs: now() - startedAt,
           writeStarted: false
         }
       })
