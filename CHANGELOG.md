@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.8.1 - 2026-12-24
+
+### Added
+
+- Clicking a single-line citation such as `main.tex:12` selects just the quoted text when the answer puts an exact quotation next to it (“…”, "…" or 「…」) and that text appears once on the line. Otherwise the whole line is selected as before. Codex is asked to add such a quotation when it cites a line with several sentences. Idea from #14 by tangniing.
+
+### Changed
+
+- Downloading the project to start a run or to list files now waits up to 60 seconds instead of 30, so projects with large figures sync instead of timing out. Thanks to tangniing (#13).
+- A run waits for a background project refresh already in progress instead of downloading the project again. The background refresh starts when you type a request rather than when the panel opens, and skips the download while the local copy is current, the Native Host needs an update, or the last download was incomplete.
+- Refreshing the local copy after writing to Overleaf keeps its 30-second limit, so Undo and the next run are not held up.
+- A project archive with a truncated file entry is rejected instead of partially read.
+
 ## v2.8.0 - 2026-12-17
 
 ### Fixed
