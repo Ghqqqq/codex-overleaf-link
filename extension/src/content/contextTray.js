@@ -204,12 +204,15 @@
       if (!list) {
         return;
       }
+      // The automatic prefetch stops at the page tree. Only explicit use (opening the
+      // tray, typing @, refresh) requests the exact list, which downloads the source ZIP.
+      const exact = options.background !== true;
       if (isContextFileListProject(contextProject) && !options.force) {
         renderContextFiles(contextProject);
         if (isExactContextFileListProject(contextProject)) {
           setContextSyncState('exact-ready');
           onProjectFilesReady(contextProject);
-        } else if (contextSyncState !== 'partial') {
+        } else if (exact && contextSyncState !== 'partial') {
           setContextSyncState('exact-loading');
           void enhanceContextFilesFromExactSnapshot({ loadId: contextLoadId });
         }
@@ -222,7 +225,7 @@
       list.textContent = '';
 
       try {
-        const project = await requestContextFiles({ force: Boolean(options.force) });
+        const project = await requestContextFiles({ force: Boolean(options.force), treeOnly: !exact });
         if (!project?.ok) {
           throw new Error(project?.error || project?.reason || tr('unknownReason'));
         }
@@ -230,10 +233,11 @@
           return;
         }
         contextProject = project;
-        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : 'exact-loading');
+        // A tree-only prefetch stays idle, not partial, so explicit use still completes it.
+        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : exact ? 'exact-loading' : 'idle');
         renderContextFiles(project);
         if (isExactContextFileListProject(project)) onProjectFilesReady(project);
-        if (!isExactContextFileListProject(project)) {
+        if (exact && !isExactContextFileListProject(project)) {
           void enhanceContextFilesFromExactSnapshot({
             force: Boolean(options.force),
             loadId
@@ -248,7 +252,7 @@
       }
     }
 
-    async function requestContextFiles({ force = false } = {}) {
+    async function requestContextFiles({ force = false, treeOnly = false } = {}) {
       const project = await callPageBridge('getProjectFileList', {
         force,
         preferExact: false
@@ -261,7 +265,7 @@
       ) {
         return project;
       }
-      return requestExactContextFiles({ force });
+      return treeOnly ? project : requestExactContextFiles({ force });
     }
 
     async function requestExactContextFiles({ force = false } = {}) {
@@ -308,6 +312,16 @@
           setContextSyncState('partial');
         }
       }
+    }
+
+    // Explicit use of a loaded tree list (for example typing @) starts the one exact
+    // enhancement for this list. Returns its promise, or null when none starts.
+    function ensureExactContextFiles() {
+      if (!isContextFileListProject(contextProject) || isExactContextFileListProject(contextProject)
+        || contextExactEnhancementAttempted) {
+        return null;
+      }
+      return enhanceContextFilesFromExactSnapshot({ loadId: contextLoadId });
     }
 
     function isExactContextFileListProject(project) {
@@ -814,6 +828,7 @@
       requestContextFiles,
       requestExactContextFiles,
       enhanceContextFilesFromExactSnapshot,
+      ensureExactContextFiles,
       isExactContextFileListProject,
       isContextFileListProject,
       normalizeContextFileListFromZipSnapshot,

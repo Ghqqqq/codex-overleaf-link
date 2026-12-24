@@ -41,6 +41,8 @@
       if (!findings.length) {
         return { blocked: false, findings: [] };
       }
+      // The scan can outlive a stopped run; its findings must not reach the
+      // run view or confirm dialog of a later run.
       options.assertCurrent?.();
       appendRunEvent({
         title: tx(
@@ -60,7 +62,10 @@
           message: formatSensitiveConfirmMessage(findings),
           confirmLabel: guidance ? tx('Send guidance', '发送指导') : tr('sensitiveConfirmRun'),
           cancelLabel: tr('confirmDefaultCancel'),
-          destructive: true
+          destructive: true,
+          // Stop or a change of owner closes the dialog as a rejection.
+          signal: options.signal,
+          isCurrent: options.isCurrent
         });
         options.assertCurrent?.();
         return { blocked: !approved, findings };

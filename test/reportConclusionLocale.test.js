@@ -340,6 +340,43 @@ test('sensitive blocks retain only bounded detector evidence and localize the fi
   }
 });
 
+test('a sensitive preflight outliving its stopped run reports nothing and cannot open or keep a confirm', async () => {
+  const cancelled = Object.assign(new Error('cancelled'), { code: 'codex_cancelled' });
+  for (const [sensitiveConfirmAllowed, stopDuring] of [[false, 'scan'], [true, 'scan'], [true, 'confirm']]) {
+    const controller = new AbortController(), writes = [], confirms = [];
+    let releaseScan;
+    const scan = new Promise(resolve => { releaseScan = resolve; });
+    const isCurrent = () => !controller.signal.aborted;
+    const preflight = require('../extension/src/content/sensitivePreflight').create({
+      normalizeGovernanceRules: rules => rules, isTextSnapshotFile: () => true, getCurrentProjectId: () => 'p',
+      sendBackgroundNative: () => scan.then(() => ({ ok: true, result: { findings: [{ detectorId: 'api-token', path: 'main.tex' }] } })),
+      appendRunEvent: event => writes.push(event.status), appendCompletionReport: report => writes.push(report.conclusionKey),
+      // Like the panel confirm controller, an aborted signal settles the dialog as a rejection.
+      showPluginConfirm: options => new Promise(resolve => {
+        confirms.push(options);
+        options.signal?.addEventListener('abort', () => resolve(false), { once: true });
+      }),
+      tr: key => key, tx: en => en
+    });
+    const run = preflight.run({ task: 'fixture', project: { files: [] }, rules: { sensitiveConfirmAllowed },
+      useExistingMirror: true, signal: controller.signal, isCurrent,
+      assertCurrent: () => { if (!isCurrent()) throw cancelled; } });
+    if (stopDuring === 'scan') controller.abort();
+    releaseScan();
+    if (stopDuring === 'confirm') {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(confirms.length, 1);
+      assert.equal(confirms[0].signal, controller.signal);
+      assert.equal(confirms[0].isCurrent, isCurrent);
+      controller.abort();
+    }
+    await assert.rejects(run, error => error === cancelled);
+    // Only the run that was still current when the scan returned received its findings event.
+    assert.deepEqual(writes, stopDuring === 'scan' ? [] : ['failed']);
+    assert.equal(confirms.length, stopDuring === 'scan' ? 0 : 1);
+  }
+});
+
 test('quiet zero-write failures retain the durable report used by retry replacement', () => {
   for (const locale of ['en', 'zh']) {
     const failure = Failures.normalizeFailureReason({ ok: false, code: 'codex_context_limit' });

@@ -128,7 +128,7 @@ async function warmFixture(context, bridge = {}) {
   const recent = { ...status(), lastFullSyncAt: previousSync, fullSnapshotStartedAt: previousSync };
   let currentProject = projectId, elapsed = 0, freshnessCalls = 0, freshness = () => recent;
   let state = { mode: 'ask', experimentalOtByProject: { [projectId]: true } };
-  const timers = new Set(), events = [], receipts = [], prefetches = [];
+  const timers = new Set(), events = [], receipts = [], prefetches = [], syncs = [];
   const window = {
     setTimeout(callback, delay) {
       const timer = { callback, delay };
@@ -151,7 +151,7 @@ async function warmFixture(context, bridge = {}) {
     otWarmMirrorController: otController, mirrorHealth, getCurrentProjectId: () => currentProject,
     getState: () => state, setState: next => { state = next; },
     getPanel: () => null, getCurrentRunView: () => null, updateProbeStatusOtSuffix() {},
-    getMirrorFreshness: async () => { freshnessCalls++; return freshness(); }, buildSnapshotFileOverlays: project => project.files,
+    getMirrorFreshness: async options => { freshnessCalls++; return freshness(options); }, buildSnapshotFileOverlays: project => project.files,
     normalizeSnapshotPath: value => value, syncCustomInstructionsEditorForProject() {},
     sanitizeRunProjectSnapshot: project => project,
     async callPageBridge(method, params) {
@@ -165,7 +165,10 @@ async function warmFixture(context, bridge = {}) {
       return { ok: true, status: 'observing' };
     },
     async sendBackgroundNative({ method, params }) {
-      if (method === 'mirror.sync') return { ok: true, result: await Mirror.syncOverleafToMirror({ ...location, ...params }) };
+      if (method === 'mirror.sync') {
+        syncs.push(params);
+        return { ok: true, result: await Mirror.syncOverleafToMirror({ ...location, ...params }) };
+      }
       assert.equal(method, 'mirror.patchFiles');
       const result = await Mirror.patchMirrorFiles({ ...location, ...params });
       receipts.push(result);
@@ -178,7 +181,7 @@ async function warmFixture(context, bridge = {}) {
     await tick(receipts.length ? otController.OT_POLL_INTERVAL_MS : 0);
     assert.equal(warm.getOtWarmMirrorState().patchQueue.length, 1);
   }
-  return { location, warm, files, full, status, recent, receipts, capture, tick, prefetches,
+  return { location, warm, files, full, status, recent, receipts, capture, tick, prefetches, syncs,
     navigate: next => { currentProject = next; },
     advance: ms => { elapsed += ms; }, freshnessCalls: () => freshnessCalls, setFreshness: next => { freshness = next; },
     flush: () => tick(otController.OT_PATCH_DEBOUNCE_MS) };
@@ -404,20 +407,21 @@ test('v2.7.7 Native reads a baseline with fullSnapshotStartedAt without modifyin
   assert.equal(fs.readFileSync(baselinePath, 'utf8'), baseline);
 });
 
-test('the runtime snapshot fallback refuses an otherwise reusable mirror while resync is required', async context => {
-  const { warm, full, recent, files, capture } = await warmFixture(context);
+// The real content runtime around a warm fixture. Only composition-root collaborators are
+// stubbed; the runtime's own callbacks are captured where they enter OtWarmMirror.
+function runtimeFixture({ warm, full, recent }, getFence = () => null) {
   const document = { addEventListener() {}, querySelector: () => null };
   const window = { document, location: { pathname: '/project/' + full.id }, addEventListener() {} };
-  let inert;
+  let inert, mirrorDeps;
   inert = new Proxy(() => inert, { get: (_target, key) => key === 'then' ? undefined : inert });
   window.CodexOverleafModuleRegistry = { resolve: () => inert };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/diagnosticsPanel'), 'utf8'), { window });
   const modules = new Proxy({
     DiagnosticsPanel: window.CodexOverleafDiagnosticsPanel,
     ProjectFiles: require('../extension/src/shared/projectFiles'), MirrorHealth: mirrorHealth,
-    OtWarmMirror: { create: () => warm },
+    OtWarmMirror: { create: deps => { mirrorDeps = deps; return warm; } },
     GlobalPreferencesController: { create: () => ({ initialize: () => new Promise(() => {}) }) },
-    WritebackOrchestrator: { create: () => ({ refreshMirrorReuseFence: async () => null }) },
+    WritebackOrchestrator: { create: () => ({ refreshMirrorReuseFence: async () => getFence() }) },
     NativeCompatibilityController: { create: () => ({ sendBackgroundNative: async () => ({ ok: true, result: recent }) }) }
   }, { get: (target, key) => target[key] || inert });
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/contentRuntime'), 'utf8'), {
@@ -425,7 +429,14 @@ test('the runtime snapshot fallback refuses an otherwise reusable mirror while r
     crypto: require('node:crypto').webcrypto, navigator: {}, Blob, URL, TextEncoder, AbortController, setTimeout: () => 1
   });
   window.CodexOverleafContentRuntime.init({ modules });
-  const fallback = () => window.__codexOverleafLifecycle.resolveWarmMirrorReuse(full, { mode: 'auto', focusFiles: ['b.tex'] });
+  return { lifecycle: window.__codexOverleafLifecycle, getMirrorFreshness: mirrorDeps.getMirrorFreshness };
+}
+
+test('the runtime snapshot fallback refuses an otherwise reusable mirror while resync is required', async context => {
+  const fixture = await warmFixture(context);
+  const { warm, full, files, capture } = fixture;
+  const { lifecycle } = runtimeFixture(fixture);
+  const fallback = () => lifecycle.resolveWarmMirrorReuse(full, { mode: 'auto', focusFiles: ['b.tex'] });
   assert.equal((await fallback()).useExistingMirror, true);
   await capture(files[0], '10%', '30%');
   await warm.pauseOtWarmMirror('run-start');
@@ -475,8 +486,12 @@ test('a skipped OT hash mismatch blocks ordinary and focused reuse through unrel
   assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
 });
 
-test('normal composer prefetch avoids a full ZIP while a complete mirror remains reusable', async context => {
-  const { warm, files, recent, tick, prefetches, capture, advance, freshnessCalls } = await warmFixture(context);
+test('normal composer prefetch avoids a full ZIP while a complete mirror remains reusable or reuse is fenced', async context => {
+  const fixture = await warmFixture(context);
+  const { warm, files, recent, tick, prefetches, syncs, capture, advance, freshnessCalls, setFreshness } = fixture;
+  let fence = { generations: ['cancelled-writeback'] };
+  const runtime = runtimeFixture(fixture, () => fence);
+  setFreshness(options => runtime.getMirrorFreshness(options));
   assert.equal(mirrorHealth.classifyMirrorHealth(recent).reusable, true);
   const prefetch = async () => {
     advance(mirrorHealth.PREFETCH_DEBOUNCE_MS);
@@ -484,7 +499,19 @@ test('normal composer prefetch avoids a full ZIP while a complete mirror remains
     await tick(1);
     await warm.settleMirrorPrefetchBeforeRun();
   };
-  const statusReads = freshnessCalls();
+  // A fenced run never reuses the mirror and a plain prefetch sync cannot clear the fence.
+  // The skip is neither a retained error nor a current mirror: each attempt reads again.
+  let statusReads = freshnessCalls();
+  await prefetch();
+  await prefetch();
+  assert.equal(freshnessCalls(), statusReads + 2);
+  assert.deepEqual([prefetches.length, syncs.length], [0, 0]);
+  // Run start and other status readers still see an unknown status while fenced.
+  assert.equal(await runtime.getMirrorFreshness(), null);
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, false);
+  fence = null;
+  assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+  statusReads = freshnessCalls();
   await prefetch();
   assert.equal(prefetches.length, 0);
   assert.equal(freshnessCalls(), statusReads + 1);
