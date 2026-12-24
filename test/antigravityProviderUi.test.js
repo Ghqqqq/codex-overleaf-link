@@ -20,6 +20,7 @@ const RunController = require('../extension/src/content/runController');
 const RunPresence = require('../extension/src/content/runPresence');
 const RunCompletionMeta = require('../extension/src/content/runCompletionMeta');
 const RunFailureNotice = require('../extension/src/content/runFailureNotice');
+const RunRecoveryActions = require('../extension/src/content/runRecoveryActions');
 const RunTimelineView = require('../extension/src/content/runTimelineView');
 const NativeCompatibilityController = require('../extension/src/content/nativeCompatibilityController');
 const RunQueueScheduler = require('../extension/src/content/runQueueScheduler');
@@ -819,6 +820,20 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
   assert.equal(evalResult.status, 'native_unhealthy');
   assert.equal(evalResult.classification, 'incompatible');
 
+  // Transient Antigravity and provider failures offer Edit & resend; sign-in and key failures do not.
+  const refilled = [];
+  const recovery = RunRecoveryActions.create({ document: createFakeDocument(), tx: en => en, refillComposerForRetry: run => refilled.push(run) });
+  const failedRun = { id: 'run-agy-failed', task: 'Tighten the abstract.' };
+  for (const [code, offersResend] of [['antigravity_rate_limited', true], ['provider_connection_timeout', true],
+    ['antigravity_auth_required', false], ['provider_auth_rejected', false]]) {
+    const report = createFakeDocument().createElement('section');
+    recovery.appendRecoveryActionForFailure(report, { failure: { code } }, failedRun);
+    const resend = report.querySelector('[data-recovery-action="edit-resend"]');
+    assert.equal(Boolean(resend), offersResend, code);
+    resend?.dispatchEvent({ type: 'click', stopPropagation() {} });
+  }
+  assert.deepEqual(refilled, [failedRun, failedRun]);
+
   for (const type of ['antigravity.thread.fresh', 'codex.thread.fresh', 'antigravity.turn.continued']) {
     const en = AgentTranscript.mapAgentEventToActivity({ type }, { locale: 'en' });
     const zh = AgentTranscript.mapAgentEventToActivity({ type }, { locale: 'zh' });
@@ -999,6 +1014,30 @@ test('AgentBrand protects product and Codex-only phrases while twin-form panel a
     'Codex 本地技能'
   ]) {
     assert.equal(AgentBrand.brandText(`Keep ${phrase} and ask Codex.`, 'antigravity'), `Keep ${phrase} and ask Antigravity.`);
+  }
+  // The local Codex CLI check keeps naming Codex under the Antigravity brand,
+  // while copy about running the active agent still rebrands.
+  const diagnosticsWin = loadBrowserModule('extension/src/content/diagnosticsController.js');
+  for (const locale of ['en', 'zh']) {
+    const agyTr = key => AgentBrand.brandText(I18n.t(locale, key), 'antigravity');
+    const inspect = response => diagnosticsWin.CodexOverleafDiagnosticsController.create({
+      tr: agyTr,
+      tx: (en, zh) => AgentBrand.brandText(locale === 'zh' ? zh : en, 'antigravity'),
+      sendBackgroundNative: async () => response
+    }).inspectNativeEnvironment({ collectOnly: true });
+    const latexTools = available => ({ available });
+    for (const [response, field] of [
+      [{ ok: true, result: { environment: { codex: { ok: false }, latex: latexTools([]) } } }, 'summary'],
+      [{ ok: true, result: { environment: { codex: { ok: true }, latex: latexTools([]) } } }, 'subtitle'],
+      [{ ok: true, result: { environment: { codex: { ok: true }, latex: latexTools(['latexmk']) } } }, 'subtitle'],
+      [{ ok: true, result: {} }, 'summary']
+    ]) {
+      const result = await inspect(response);
+      assert.match(result[field], /\bCodex\b/);
+      assert.doesNotMatch(`${result.title} ${result[field]}`, /Antigravity/);
+    }
+    assert.doesNotMatch(agyTr('nativeCompatibilityBlockedUnhealthy'), /Antigravity/);
+    assert.match((await inspect({ ok: false })).summary, /Antigravity/);
   }
   assert.ok(AgentBrand.iconUrl('antigravity', 'empty').startsWith('data:image/png;base64,'));
   assert.ok(AgentBrand.iconUrl('antigravity', 'dialog').startsWith('data:image/png;base64,'));

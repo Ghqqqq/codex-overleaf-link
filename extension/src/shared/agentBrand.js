@@ -38,7 +38,14 @@
     'Codex Overleaf Link', 'Codex Overleaf skills', 'Codex Overleaf skill', 'Codex Overleaf 技能',
     'Local Codex skills', 'Local Codex skill', 'local Codex skills', 'local Codex skill',
     'Codex local skills', 'Codex local skill', 'Codex skills', 'Codex skill', 'Codex 本地技能', 'Codex 技能',
-    'Built-in Codex', 'Codex CLI', 'Codex-only'
+    'Built-in Codex', 'Codex CLI', 'Codex-only',
+    // The Native environment check (`environment.codex`) reports the local
+    // Codex CLI, which stays required while Antigravity is selected.
+    'Codex Unavailable', 'Codex 不可用', 'Local Codex was not found', 'local Codex was not found', '没有找到本机 Codex',
+    'Local Codex can run', '本机 Codex 可以运行', 'Local Codex is not ready', '本机 Codex 还不能执行',
+    'Codex is available, but compile tools', 'Codex 可用，但编译工具',
+    'Codex is connected and local LaTeX', 'Codex 已连接，本机 LaTeX',
+    'Codex and LaTeX', 'Codex 和 LaTeX', 'Codex or LaTeX', 'Codex 或 LaTeX'
   ]);
   const HOLD = '\u0000';
 
