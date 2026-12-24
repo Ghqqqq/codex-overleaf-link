@@ -74,6 +74,7 @@
   let mirrorPrefetchState = {
     inFlight: null,
     lastSuccessAt: 0,
+    lastCurrentAt: 0,
     lastErrorAt: 0,
     lastError: null,
     timer: null,
@@ -823,11 +824,40 @@
       return { ok: false, skipped: true, reason: readiness.reason };
     }
 
+    const force = otResyncRequiredAt.has(projectId);
+    // A recent current-mirror confirmation stands in for another workspace verification.
+    // A required OT resync bypasses this cooldown.
+    if (!force && now - mirrorPrefetchState.lastCurrentAt < mirrorHealth.PREFETCH_SUCCESS_COOLDOWN_MS) {
+      return { ok: false, skipped: true, reason: 'mirror_recently_current' };
+    }
     mirrorPrefetchState.projectId = projectId;
     mirrorPrefetchState.lastAttemptAt = now;
-    const force = otResyncRequiredAt.has(projectId);
     const inFlight = (async () => {
+      if (!force) {
+        // Skip only on positive evidence of a current mirror. A null status (reuse fence
+        // or failed status read) proves nothing, so the prefetch still runs.
+        const mirrorStatus = await getMirrorFreshness({ reportBlocked: true });
+        if (mirrorStatus?.blocked) {
+          // The compatibility gate already showed its guidance; retain the error instead of
+          // downloading a ZIP that mirror.sync would reject with the same guidance.
+          mirrorPrefetchState.lastErrorAt = Date.now();
+          mirrorPrefetchState.lastError = mirrorStatus.error?.message || 'native_update_required';
+          return { ok: false, skipped: true, reason: 'native_update_required' };
+        }
+        if (getCurrentProjectId() !== projectId || getCurrentRunView()) {
+          return { ok: false, skipped: true, reason: 'superseded' };
+        }
+        if (otResyncRequiredAt.get(projectId) === Infinity) {
+          return { ok: false, skipped: true, reason: 'ot_resync_required' };
+        }
+        if (mirrorStatus && !mirrorStatus.dirty && isMirrorReusable(mirrorStatus)
+          && !requiresMirrorResync(projectId, mirrorStatus)) {
+          mirrorPrefetchState.lastCurrentAt = Date.now();
+          return { ok: false, skipped: true, reason: 'mirror_current' };
+        }
+      }
       const project = sanitizeRunProjectSnapshot(await callPageBridge('getProjectSnapshot', {
+        projectId,
         force,
         maxAgeMs: force ? 0 : 30000,
         preferLightweight: false,
@@ -842,6 +872,9 @@
         return { ok: false, skipped: true, reason: 'project_changed' };
       }
       if (project?.capabilities?.fullProjectSnapshot !== true) {
+        // A failed or incomplete ZIP read waits out the error retention window.
+        mirrorPrefetchState.lastErrorAt = Date.now();
+        mirrorPrefetchState.lastError = 'not_full_project';
         return { ok: false, skipped: true, reason: 'not_full_project' };
       }
       if (otResyncRequiredAt.get(projectId) === Infinity) {
@@ -1031,6 +1064,7 @@
     mirrorPrefetchState = {
       inFlight: mirrorPrefetchState.inFlight,
       lastSuccessAt: 0,
+      lastCurrentAt: 0,
       lastErrorAt: 0,
       lastError: null,
       timer: null,

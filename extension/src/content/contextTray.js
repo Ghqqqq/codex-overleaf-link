@@ -7,7 +7,7 @@
 })(typeof window !== 'undefined' ? window : globalThis, function contextTrayFactory(ProjectFiles) {
   'use strict';
 
-  const DEFAULT_CONTEXT_EXACT_FILE_LIST_ZIP_TIMEOUT_MS = 30000;
+  const DEFAULT_CONTEXT_EXACT_FILE_LIST_ZIP_TIMEOUT_MS = 60000;
 
   // Destructuring defaults handle the "dep omitted" case. Production callers
   // always pass real functions; tests that exercise partial wiring can rely

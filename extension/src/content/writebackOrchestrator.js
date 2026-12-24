@@ -64,7 +64,7 @@
   let compileAdapter;
   let filterSyncChangesByOperations;
   let writebackController;
-  let RUN_SNAPSHOT_ZIP_TIMEOUT_MS;
+  let POST_WRITE_REFRESH_ZIP_TIMEOUT_MS;
   let getState;
   let getCurrentRunView;
   let onMirrorRefreshSettled;
@@ -881,7 +881,7 @@
       requireFullProject: true,
       includeBinaryFiles: true,
       zipOnly: true,
-      zipTimeoutMs: RUN_SNAPSHOT_ZIP_TIMEOUT_MS,
+      zipTimeoutMs: POST_WRITE_REFRESH_ZIP_TIMEOUT_MS,
       focusFiles: getAppliedOperationPaths(applied)
     }));
     if (getCurrentProjectId() !== target.runProjectId || freshProject?.id !== target.runProjectId
@@ -1123,7 +1123,7 @@
       confirmBinaryOperations,
       filterSyncChangesByOperations,
       writebackController,
-      RUN_SNAPSHOT_ZIP_TIMEOUT_MS,
+      POST_WRITE_REFRESH_ZIP_TIMEOUT_MS,
       getState,
       getCurrentRunView,
     } = deps);

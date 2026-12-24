@@ -867,7 +867,7 @@
   function normalizeZipFetchTimeout(value) {
     const parsed = Number(value);
     if (Number.isFinite(parsed) && parsed >= 100) {
-      return Math.min(parsed, 30000);
+      return Math.min(parsed, 60000);
     }
     if (Number.isFinite(parsed) && parsed > 0) {
       return parsed;
@@ -952,7 +952,7 @@
               continue;
             }
           }
-          const contentBytes = await readZipEntryBytes(view, bytes, localHeaderOffset, compressedSize, compressionMethod);
+          const contentBytes = await readZipEntryBytes(zipEntryBytes(view, bytes, localHeaderOffset, compressedSize), compressionMethod);
           if (!isText) {
             // Count the bytes actually extracted; the declared ZIP size is untrusted.
             const actualSize = contentBytes.byteLength;
@@ -985,6 +985,9 @@
   }
 
   function uint8ArrayToBase64(bytes) {
+    if (typeof bytes.toBase64 === 'function') {
+      return bytes.toBase64();
+    }
     let binary = '';
     const chunkSize = 0x8000;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
@@ -1003,15 +1006,21 @@
     return -1;
   }
 
-  async function readZipEntryBytes(view, bytes, localHeaderOffset, compressedSize, compressionMethod) {
+  function zipEntryBytes(view, bytes, localHeaderOffset, compressedSize) {
     if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
       throw new Error('Invalid ZIP local-file header');
     }
     const localFileNameLength = view.getUint16(localHeaderOffset + 26, true);
     const localExtraLength = view.getUint16(localHeaderOffset + 28, true);
     const dataOffset = localHeaderOffset + 30 + localFileNameLength + localExtraLength;
-    const compressed = bytes.slice(dataOffset, dataOffset + compressedSize);
+    if (dataOffset + compressedSize > bytes.length) {
+      throw new Error('Truncated ZIP entry');
+    }
+    // A view into the downloaded ZIP: callers decode, encode or inflate it and never retain it.
+    return bytes.subarray(dataOffset, dataOffset + compressedSize);
+  }
 
+  async function readZipEntryBytes(compressed, compressionMethod) {
     if (compressionMethod === 0) {
       return compressed;
     }

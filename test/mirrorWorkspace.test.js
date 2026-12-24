@@ -53,7 +53,7 @@ async function warmFixture(context, bridge = {}) {
   const observedAt = Date.now() - 1000;
   const previousSync = new Date(observedAt - 1000).toISOString();
   const recent = { ...status(), lastFullSyncAt: previousSync, fullSnapshotStartedAt: previousSync };
-  let currentProject = projectId;
+  let currentProject = projectId, elapsed = 0, freshnessCalls = 0, freshness = () => recent;
   let state = { mode: 'ask', experimentalOtByProject: { [projectId]: true } };
   const timers = new Set(), events = [], receipts = [], prefetches = [];
   const window = {
@@ -72,13 +72,13 @@ async function warmFixture(context, bridge = {}) {
     await new Promise(resolve => setImmediate(resolve));
   }
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/otWarmMirror'), 'utf8'), {
-    window, Date: class extends Date { static now() { return observedAt; } }
+    window, Date: class extends Date { static now() { return observedAt + elapsed; } }
   });
   const warm = window.CodexOverleafOtWarmMirror.create({
     otWarmMirrorController: otController, mirrorHealth, getCurrentProjectId: () => currentProject,
     getState: () => state, setState: next => { state = next; },
     getPanel: () => null, getCurrentRunView: () => null, updateProbeStatusOtSuffix() {},
-    getMirrorFreshness: async () => recent, buildSnapshotFileOverlays: project => project.files,
+    getMirrorFreshness: async () => { freshnessCalls++; return freshness(); }, buildSnapshotFileOverlays: project => project.files,
     normalizeSnapshotPath: value => value, syncCustomInstructionsEditorForProject() {},
     sanitizeRunProjectSnapshot: project => project,
     async callPageBridge(method, params) {
@@ -107,6 +107,7 @@ async function warmFixture(context, bridge = {}) {
   }
   return { location, warm, files, full, status, recent, receipts, capture, tick, prefetches,
     navigate: next => { currentProject = next; },
+    advance: ms => { elapsed += ms; }, freshnessCalls: () => freshnessCalls, setFreshness: next => { freshness = next; },
     flush: () => tick(otController.OT_PATCH_DEBOUNCE_MS) };
 }
 
@@ -257,6 +258,8 @@ test('edit then send before debounce: a full run sync restores observing and nor
   await Mirror.syncOverleafToMirror({ ...location, project: full });
   Object.assign(recent, status());
   await warm.resumeOtWarmMirror('run-settled');
+  assert.equal(warm.requiresMirrorResync(full.id), false);
+  recent.ageMs = mirrorHealth.MIRROR_REUSE_MAX_AGE_MS;
   assert.equal(warm.getCurrentOtStatus(), 'observing');
   warm.scheduleMirrorPrefetch({ delayMs: 1 });
   await tick(1);
@@ -397,4 +400,55 @@ test('a skipped OT hash mismatch blocks ordinary and focused reuse through unrel
   await Mirror.syncOverleafToMirror({ ...location, project: full });
   Object.assign(recent, status());
   assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+});
+
+test('normal composer prefetch avoids a full ZIP while a complete mirror remains reusable', async context => {
+  const { warm, files, recent, tick, prefetches, capture, advance, freshnessCalls } = await warmFixture(context);
+  assert.equal(mirrorHealth.classifyMirrorHealth(recent).reusable, true);
+  const prefetch = async () => {
+    advance(mirrorHealth.PREFETCH_DEBOUNCE_MS);
+    warm.scheduleMirrorPrefetch({ reason: 'composer-input', delayMs: 1 });
+    await tick(1);
+    await warm.settleMirrorPrefetchBeforeRun();
+  };
+  const statusReads = freshnessCalls();
+  await prefetch();
+  assert.equal(prefetches.length, 0);
+  assert.equal(freshnessCalls(), statusReads + 1);
+  // A confirmed current mirror skips the next ordinary prefetch without another workspace verification.
+  await prefetch();
+  assert.equal(freshnessCalls(), statusReads + 1);
+  assert.equal(prefetches.length, 0);
+  // A required OT resync still prefetches inside that cooldown.
+  await capture(files[0], '10%', '30%');
+  await warm.pauseOtWarmMirror('run-start');
+  await prefetch();
+  assert.equal(prefetches.length, 1);
+  assert.equal(prefetches[0].force, true);
+});
+
+test('a blocked Native status or an incomplete prefetch ZIP is retained as a prefetch error', async context => {
+  for (const blocked of [true, false]) {
+    let zipReads = 0;
+    const { warm, tick, advance, freshnessCalls, setFreshness } = await warmFixture(context, {
+      getProjectSnapshot: params => {
+        zipReads += params.zipOnly ? 1 : 0;
+        return { id: params.projectId, files: [], capabilities: { fullProjectSnapshot: false } };
+      }
+    });
+    setFreshness(() => blocked ? { blocked: true, error: { code: 'native_update_required', message: 'Update required' } } : null);
+    const prefetch = async () => {
+      advance(mirrorHealth.PREFETCH_DEBOUNCE_MS);
+      warm.scheduleMirrorPrefetch({ reason: 'composer-input', delayMs: 1 });
+      await tick(1);
+      await warm.settleMirrorPrefetchBeforeRun();
+    };
+    const statusReads = freshnessCalls();
+    await prefetch();
+    assert.equal(zipReads, blocked ? 0 : 1);
+    // The retained error suppresses the next attempt before another status read or ZIP.
+    await prefetch();
+    assert.equal(freshnessCalls(), statusReads + 1);
+    assert.equal(zipReads, blocked ? 0 : 1);
+  }
 });
