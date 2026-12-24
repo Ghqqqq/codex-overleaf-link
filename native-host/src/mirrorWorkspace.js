@@ -245,11 +245,20 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
   const currentPaths = new Set(workspace.files);
   const currentByPath = new Map();
   const unsupportedChanges = [];
-  const isLinkedPath = filePath => workspace.links.some(link => filePath === link || filePath.startsWith(link + '/'));
+  // macOS and Windows resolve names case-insensitively, so a link named
+  // `Sections` can replace a baseline `sections/` directory. Matching without
+  // case can only withhold more baseline paths, never report a deletion.
+  const linkKeys = workspace.links.map(link => link.toLowerCase());
+  const isLinkedPath = filePath => {
+    const key = filePath.toLowerCase();
+    return linkKeys.some(link => key === link || key.startsWith(link + '/'));
+  };
 
   // A link is never followed. Paths at or below it are withheld, not deleted.
   for (const linkPath of workspace.links) {
-    const previous = baselineByPath.get(linkPath);
+    const linkKey = linkPath.toLowerCase();
+    const previous = baselineByPath.get(linkPath)
+      || (baseline.files || []).find(file => typeof file?.path === 'string' && file.path.toLowerCase() === linkKey);
     unsupportedChanges.push({ type: 'unsupported-local-file', path: linkPath, reason: 'mirror_symlink_unsupported',
       previousExists: Boolean(previous), previousKind: previous?.kind || '' });
   }

@@ -820,9 +820,10 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
   assert.equal(evalResult.status, 'native_unhealthy');
   assert.equal(evalResult.classification, 'incompatible');
 
-  // Transient Antigravity and provider failures offer Edit & resend; sign-in and key failures do not.
-  const refilled = [];
-  const recovery = RunRecoveryActions.create({ document: createFakeDocument(), tx: en => en, refillComposerForRetry: run => refilled.push(run) });
+  // Transient Antigravity and provider failures offer Edit & resend; sign-in and key failures open provider settings.
+  const refilled = [], settingsOpened = [];
+  const recovery = RunRecoveryActions.create({ document: createFakeDocument(), tx: en => en, refillComposerForRetry: run => refilled.push(run),
+    openProviderSettings: () => settingsOpened.push(true) });
   const failedRun = { id: 'run-agy-failed', task: 'Tighten the abstract.' };
   for (const [code, offersResend] of [['antigravity_rate_limited', true], ['provider_connection_timeout', true],
     ['antigravity_auth_required', false], ['provider_auth_rejected', false]]) {
@@ -831,8 +832,12 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
     const resend = report.querySelector('[data-recovery-action="edit-resend"]');
     assert.equal(Boolean(resend), offersResend, code);
     resend?.dispatchEvent({ type: 'click', stopPropagation() {} });
+    const settings = report.querySelector('[data-recovery-action="provider-settings"]');
+    assert.equal(Boolean(settings), !offersResend, code);
+    if (code === 'provider_auth_rejected') settings.dispatchEvent({ type: 'click', stopPropagation() {} });
   }
   assert.deepEqual(refilled, [failedRun, failedRun]);
+  assert.equal(settingsOpened.length, 1, 'the provider-settings action opens Models & connections');
 
   for (const type of ['antigravity.thread.fresh', 'codex.thread.fresh', 'antigravity.turn.continued']) {
     const en = AgentTranscript.mapAgentEventToActivity({ type }, { locale: 'en' });

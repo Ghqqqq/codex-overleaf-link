@@ -522,6 +522,8 @@
     showNativeSetupGuidance: () => showNativeUpdateGuidanceModal({}),
     openProjectFileForFailure,
     openStorageSettings,
+    // providerSettingsCoordinator is composed below; recovery buttons call this only after startup.
+    openProviderSettings: () => providerSettingsCoordinator.open(),
     trackedChangeInFlight,
     projectRunSettlement: run => WritebackSettlement.projectRunSettlement(run)
   });

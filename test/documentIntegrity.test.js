@@ -703,6 +703,13 @@ test('two-file write, server save verification and persisted Undo restore and sa
     readSnapshot: async () => { lateReads++; return { ok: false }; } });
   assert.equal(lateReads, 0, 'no export starts with under 1 s left');
   assert.deepEqual(expired.skipped.map(entry => entry.trackedChange.path), Object.keys(initial), 'no read reports every file');
+  let guarded = false, guardedReads = 0;
+  const guardStarted = Date.now();
+  const stopped = await SaveState.confirmReviewWriteback({ result: undone, getProjectId: () => PROJECT,
+    delay: async ms => h.advance(ms), params: { runProjectId: PROJECT, expectedFiles: preImages, reviewGuard: () => guarded },
+    readSnapshot: async () => { guardedReads++; guarded = true; throw new Error('Overleaf ZIP download failed'); } });
+  assert.deepEqual([guardedReads, Date.now() - guardStarted, stopped.saveVerification.state], [1, 0, 'unknown_timeout'],
+    'a tripped review guard ends the check without waiting for a read that cannot start');
 });
 
 test('line-ending conversion still writes and undoes the exact editor bytes', async t => {

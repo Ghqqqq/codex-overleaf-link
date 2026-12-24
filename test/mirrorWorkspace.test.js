@@ -75,6 +75,13 @@ test('an agent-created link is withheld, never followed, and unlinked by the nex
   assert.equal(fs.readFileSync(path.join(workspacePath, 'sections/intro.tex'), 'utf8'), 'b');
   assert.deepEqual(fs.readdirSync(outside), ['secret.tex']);
   assert.equal(status().exists, true);
+  if (process.platform === 'win32') return;
+  // A differently cased link still withholds the baseline paths beneath it.
+  fs.rmSync(path.join(workspacePath, 'sections'), { recursive: true });
+  fs.symlinkSync(outside, path.join(workspacePath, 'Sections'), DIRECTORY_LINK);
+  const cased = await collect();
+  assert.deepEqual([cased.changes, cased.unsupportedChanges.map(change => [change.path, change.reason])],
+    [[], [['Sections', 'mirror_symlink_unsupported']]]);
 });
 
 test('the subagent broker never writes or reads through links planted in its queue', async context => {

@@ -16,7 +16,7 @@
 
   function create(deps = {}) {
     const { tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
-      openStorageSettings, forceCancelStuckTaskForCurrentProject } = deps;
+      openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject } = deps;
     const document = deps.document || globalThis.document;
     const window = deps.window || globalThis.window;
 
@@ -39,6 +39,12 @@
   ]);
   const STORAGE_FAILURE_CODES = new Set([
     'storage_quota_exceeded', 'run_state_persist_failed'
+  ]);
+  // Sign-in, key, model ID and protocol fixes happen in Settings > Models & connections.
+  const PROVIDER_SETTINGS_FAILURE_CODES = new Set([
+    'antigravity_auth_required', 'provider_auth_rejected', 'provider_model_not_found',
+    'provider_model_not_configured', 'provider_protocol_unverified', 'provider_protocol_incompatible',
+    'provider_request_rejected', 'provider_not_found'
   ]);
   // A missing `codex` binary is fixed in the terminal, not the panel — the
   // action opens the README troubleshooting section (PATH / login checks).
@@ -108,6 +114,17 @@
         openStorageSettings();
       });
       report.append(clean);
+      return;
+    }
+    if (PROVIDER_SETTINGS_FAILURE_CODES.has(failureCode) && typeof openProviderSettings === 'function') {
+      const settings = buildRecoveryButton(failureCode, tx('Models & connections', '模型与连接'), '');
+      settings.dataset.recoveryAction = 'provider-settings';
+      settings.addEventListener('click', clickEvent => {
+        clickEvent.stopPropagation();
+        // The settings pane shows its own load errors.
+        Promise.resolve(openProviderSettings()).catch(() => {});
+      });
+      report.append(settings);
       return;
     }
     if (CODEX_INSTALL_FAILURE_CODES.has(failureCode)) {

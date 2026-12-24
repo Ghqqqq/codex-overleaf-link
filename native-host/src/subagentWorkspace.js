@@ -8,6 +8,7 @@ const { safeWorkspaceRelativePath } = require('./subagentWorkspacePath');
 const { formatOverleafWorkspaceRules } = require('./overleafWorkspaceRules');
 
 const NO_FOLLOW = fs.constants.O_NOFOLLOW || 0;
+const NON_BLOCK = fs.constants.O_NONBLOCK || 0;
 
 function isInside(root, target) {
   const relative = path.relative(root, target);
@@ -71,13 +72,13 @@ function createSubagentWorkspace({ workspacePath, logsDir }) {
   function atomicWrite(target, text) {
     const tmp = path.join(path.dirname(target), `.tmp-${crypto.randomUUID()}`);
     assertQueueFile(target);
-    fs.writeFileSync(tmp, text, { flag: 'wx' });
     try {
+      fs.writeFileSync(tmp, text, { flag: 'wx' });
       // Recheck before publishing so a directory swapped mid-write is refused.
       assertQueueFile(target);
       fs.renameSync(tmp, target);
     } catch (error) {
-      fs.rmSync(tmp, { force: true });
+      try { fs.rmSync(tmp, { force: true }); } catch (_cleanupError) { /* the original error is reported */ }
       throw error;
     }
   }
@@ -146,11 +147,22 @@ function createSubagentWorkspace({ workspacePath, logsDir }) {
     return hashes;
   }
 
+  // A worker can plant a link, FIFO or device in place of an owned file, and
+  // reading one could follow it or stall the host. Only a regular file is
+  // hashed; anything else gets a fresh sentinel that never equals another
+  // result, so it always reads as changed. An absent path stays 'missing'.
   function hashFile(absolute) {
+    let fd = null;
     try {
-      return crypto.createHash('sha1').update(fs.readFileSync(absolute)).digest('hex');
-    } catch (_error) {
-      return 'missing';
+      if (!fs.lstatSync(absolute).isFile()) return `unsafe:${crypto.randomUUID()}`;
+      // A swap after lstat can neither be followed nor block on a FIFO.
+      fd = fs.openSync(absolute, fs.constants.O_RDONLY | NO_FOLLOW | NON_BLOCK);
+      if (!fs.fstatSync(fd).isFile()) return `unsafe:${crypto.randomUUID()}`;
+      return crypto.createHash('sha1').update(fs.readFileSync(fd)).digest('hex');
+    } catch (error) {
+      return ['ENOENT', 'ENOTDIR'].includes(error?.code) ? 'missing' : `unsafe:${crypto.randomUUID()}`;
+    } finally {
+      if (fd !== null) try { fs.closeSync(fd); } catch (_error) { /* read-only descriptor */ }
     }
   }
 

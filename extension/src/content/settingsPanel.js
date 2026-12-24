@@ -203,7 +203,7 @@
                 <span class="codex-project-settings-row-label" data-i18n="preloadProjectContextTitle">Preload project context</span>
                 <input type="checkbox" class="codex-switch" data-preload-project-context>
               </label>
-              <p class="codex-set-row-help" data-i18n="preloadProjectContextDescription">Fetch the exact project file list in the background after an Overleaf project becomes idle.</p>
+              <p class="codex-set-row-help" data-i18n="preloadProjectContextDescription">Load the project file tree in the background after an Overleaf project becomes idle. The exact file list loads when you open the @ file menu.</p>
             </div>
           </details>
           <details class="codex-set-group" data-set-group="updates" open>

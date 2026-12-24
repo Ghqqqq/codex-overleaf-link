@@ -348,8 +348,12 @@
           }
         } catch (_error) { /* A transient download failure grants no save proof. */ }
         if (reads >= SAVE_CHECK_MAX_READS || now() >= deadline) break;
-        // Give Overleaf time to persist before the next export.
-        await delay(Math.min(SAVE_CHECK_RETRY_DELAYS_MS[reads - 1], deadline - now()));
+        // Give Overleaf time to persist before the next export, unless that
+        // export could no longer start once the wait ends.
+        const wait = Math.min(SAVE_CHECK_RETRY_DELAYS_MS[reads - 1], deadline - now());
+        if (params.reviewGuard?.() || getProjectId() !== params.runProjectId
+          || deadline - now() - wait < SAVE_CHECK_MIN_READ_MS) break;
+        await delay(wait);
       }
     }
     const reason = 'Undo changed the editor, but its saved server content could not be confirmed. Keep this page open and check Overleaf before retrying.';

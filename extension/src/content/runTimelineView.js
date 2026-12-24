@@ -59,6 +59,7 @@
       showNativeSetupGuidance,
       openProjectFileForFailure,
       openStorageSettings,
+      openProviderSettings,
       trackedChangeInFlight,
       projectRunSettlement,
       getCurrentProjectId,
@@ -115,7 +116,7 @@
     document: typeof document === 'undefined' ? undefined : document,
     window: typeof window === 'undefined' ? undefined : window,
     tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
-    openStorageSettings, forceCancelStuckTaskForCurrentProject
+    openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject
   });
   const presence = RunPresence?.create({ tx: baseTx, getLocale, formatElapsed });
   const getNotStartedRun = run => RunResultActions.projectNotStartedRun?.(run, getLocale());
