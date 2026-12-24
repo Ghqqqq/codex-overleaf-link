@@ -87,6 +87,35 @@ test('failed same-version reinstall retains the previous executable bytes', asyn
   assert.equal((await pingInstalled(f)).result.version, targetVersion);
 });
 
+test('the Managed bridge Node path prefers stable links and skips ephemeral PATH entries', {
+  skip: process.platform === 'win32' && 'Symlinked Node layouts are a macOS and Linux concern'
+}, t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'col-node-path-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const at = relative => path.join(root, relative);
+  const place = (relative, target) => {
+    fs.mkdirSync(path.dirname(at(relative)), { recursive: true });
+    if (target) fs.symlinkSync(target, at(relative)); else fs.writeFileSync(at(relative), '');
+    return at(relative);
+  };
+  const brewNode = place('brew/Cellar/node/1.0.0/bin/node'), fnmNode = place('fnm/node-versions/v1/installation/bin/node');
+  place('other/node');
+  place('stale/node', at('brew/Cellar/node/0.9.0/bin/node'));
+  place('brew/bin/node', brewNode);
+  place('brew/opt/node', at('brew/Cellar/node/1.0.0'));
+  place('fnm_multishells/1_2/bin/node', fnmNode);
+  const { resolveStableNodePath } = require('../../native-host/src/managedInstall');
+  // This fixture sits in the temporary folder, so most cases clear that rule to isolate the others.
+  const resolve = (execPath, entries, options = { ephemeralRoots: [] }) => resolveStableNodePath({
+    execPath, env: { PATH: entries.map(at).join(path.delimiter) }, platform: process.platform, ...options });
+  assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin']), at('brew/opt/node/bin/node'), 'the Homebrew opt link precedes PATH');
+  assert.equal(resolve(fnmNode, ['fnm_multishells/1_2/bin', 'other']), fnmNode, 'a per-shell fnm link is skipped');
+  fs.rmSync(at('brew/opt/node'));
+  assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin']), at('brew/bin/node'), 'a lasting PATH link to the same binary is used');
+  assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin'], {}), brewNode, 'temporary-folder PATH entries are skipped');
+  assert.equal(resolve(brewNode, ['stale', 'other']), brewNode, 'without a stable link the resolved binary is kept');
+});
+
 test('signed update activates the paired runtimes and the installed Native confirms health', async t => {
   const f = managedFixture(t);
   f.install(sourceVersion);

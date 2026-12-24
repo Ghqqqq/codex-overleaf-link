@@ -267,7 +267,7 @@ function installManagedNativeRegistration({ browser, env, extensionId, managedRo
   const bootstrapEntry = platformPath.join(nativeRoot, 'bootstrap', 'launcher.js');
   const bridge = buildLauncher({
     platform,
-    nodePath: process.execPath,
+    nodePath: resolveStableNodePath({ execPath: process.execPath, env, platform }),
     bridgeEntryPath: bootstrapEntry,
     agentPath: bootstrapEntry
   });
@@ -292,6 +292,47 @@ function installManagedNativeRegistration({ browser, env, extensionId, managedRo
     bridgePath,
     manifestPath: target.manifestPath
   }, null, 2) + '\n');
+}
+
+// Node reports process.execPath with symlinks resolved. For Homebrew that is a
+// versioned Cellar folder which `brew upgrade` plus cleanup deletes, and only a
+// full installation rewrites the bridge. Prefer a stable unresolved path to the
+// same binary: Homebrew's opt link first, then a PATH entry. PATH entries that
+// look ephemeral are skipped: fnm's per-shell `fnm_multishells` links are
+// deleted later, while execPath is already fnm's stable versioned install, and
+// temporary directories do not persist. Anything else keeps execPath, so the
+// result is always a path that existed at install time.
+function resolveStableNodePath({ execPath = process.execPath, env = process.env, platform = process.platform,
+  fsImpl = fs, ephemeralRoots = defaultEphemeralNodeRoots(platform) } = {}) {
+  const platformPath = platform === 'win32' ? path.win32 : path.posix;
+  const realpath = candidate => {
+    try { return fsImpl.realpathSync(candidate); } catch (_) { return ''; }
+  };
+  const target = realpath(execPath);
+  if (!target) return execPath;
+  const candidates = [];
+  const cellar = platform === 'win32' ? null : /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(execPath);
+  if (cellar) candidates.push(platformPath.join(cellar[1], 'opt', cellar[2], 'bin', 'node'));
+  // Compare real paths too: macOS reports the temporary folder under /var,
+  // which is a link to /private/var.
+  const roots = ephemeralRoots.flatMap(root => [root, realpath(root)]).filter(Boolean);
+  const isEphemeral = entry => entry.split(/[\\/]/).includes('fnm_multishells')
+    || [entry, realpath(entry)].some(form => form && roots.some(root => isSameOrDescendant(form, root, platformPath)));
+  const pathKey = platform === 'win32'
+    ? Object.keys(env || {}).find(key => key.toUpperCase() === 'PATH')
+    : 'PATH';
+  for (const entry of String((pathKey && env?.[pathKey]) || '').split(platformPath.delimiter)) {
+    if (platformPath.isAbsolute(entry) && !isEphemeral(entry)) {
+      candidates.push(platformPath.join(entry, platform === 'win32' ? 'node.exe' : 'node'));
+    }
+  }
+  return candidates.find(candidate => realpath(candidate) === target) || execPath;
+}
+
+function defaultEphemeralNodeRoots(platform) {
+  return platform === 'win32'
+    ? [os.tmpdir()]
+    : [os.tmpdir(), '/tmp', '/private/tmp', '/var/folders', '/private/var/folders'];
 }
 
 function uninstallManagedDistribution(options = {}) {
@@ -598,5 +639,6 @@ module.exports = {
   assertSafeManagedRoot,
   buildManagedExtensionTree,
   installManagedDistribution,
+  resolveStableNodePath,
   uninstallManagedDistribution
 };
