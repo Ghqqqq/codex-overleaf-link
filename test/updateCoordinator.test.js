@@ -59,7 +59,22 @@ function worker(data, requestNative) {
   load('bootstrap/updateStatus.js');
   load('src/background.js');
   assert.ok(context.CodexOverleafUpdateCoordinator);
-  return { chrome, data, writes, imports, safety: context.CodexOverleafBackgroundUpdateSafety };
+  return { chrome, data, writes, imports, safety: context.CodexOverleafBackgroundUpdateSafety,
+    bridge: context.CodexOverleafNativeBridge };
+}
+
+const projectListTab = { id: 7, url: 'https://www.overleaf.com/project', status: 'complete' };
+const editorTab = { id: 5, url: 'https://www.overleaf.com/project/test', status: 'complete' };
+
+// Every open page answers as saved and idle; only editor pages are probed.
+function openIdleTabs(chrome, tabs) {
+  chrome.tabs.query = async () => structuredClone(tabs);
+  chrome.tabs.sendMessage = async () => ({ idle: true, saved: true, blockers: [] });
+}
+
+async function until(predicate) {
+  for (let turn = 0; turn < 400 && !predicate(); turn++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(predicate());
 }
 
 test('Managed update assets include the background imports and the standalone migration receiver', async () => {
@@ -157,9 +172,39 @@ test('Update now publishes authorized consent and the recoverable download toget
   assert.equal((await send('cancel')).ok, true);
 });
 
+test('activation waits for an open Overleaf page and applies once the project list is open', async scenario => {
+  const { send, data, calls, chrome, bridge } = await coordinator(scenario, { simulate({ method, params }) {
+    if (method === 'update.canApply') return { ok: true, result: { idle: true } };
+    if (method === 'update.apply') return { ok: true, result: { state: 'awaiting_health',
+      transactionId: params.transactionId, targetVersion } };
+  } });
+  let reloads = 0;
+  chrome.runtime.reload = () => { reloads += 1; };
+  openIdleTabs(chrome, []);
+  const installed = await send('install');
+  assert.equal(installed.result?.state.state, 'waiting_for_idle', installed.error?.message);
+  assert.deepEqual(data[updateKey].blockers, ['overleaf_tab_required']);
+  const direct = await bridge.requestInternal({ id: crypto.randomUUID(), method: 'update.apply',
+    params: { operationId: data[updateKey].operationId, transactionId: data[updateKey].transactionId } });
+  assert.equal(direct.error?.code, 'update_not_idle');
+  assert.deepEqual([...direct.error.blockers], ['overleaf_tab_required']);
+  assert.equal(calls.some(call => call.method === 'update.apply'), false);
+  assert.equal(reloads, 0);
+  assert.deepEqual(data[tabsKey], [4]);
+
+  openIdleTabs(chrome, [projectListTab]);
+  chrome.alarms.onAlarm.emit({ name: 'codex-overleaf-consent-update-idle' });
+  await until(() => reloads > 0);
+  assert.equal(reloads, 1);
+  assert.deepEqual(calls.filter(call => call.method === 'update.apply').map(call => call.params.transactionId),
+    [data[updateKey].transactionId]);
+  assert.equal(data[updateKey].state, 'awaiting_health');
+  assert.deepEqual(data[tabsKey], [projectListTab.id]);
+});
+
 test('a lost apply response settles the pending revocation with the verified rollback and reopens Check', async scenario => {
   let transaction;
-  const { send, data, writes, calls } = await coordinator(scenario, { simulate({ method, params }) {
+  const { send, data, writes, calls, chrome } = await coordinator(scenario, { simulate({ method, params }) {
     if (method === 'update.canApply') return { ok: true, result: { idle: true } };
     if (method === 'update.apply') {
       transaction = { id: params.transactionId, state: 'awaiting_health', sourceVersion: currentVersion,
@@ -177,6 +222,7 @@ test('a lost apply response settles the pending revocation with the verified rol
         authorization: applied ? { state: 'bound', transactionId: transaction.id, targetVersion } : null } };
     }
   } });
+  openIdleTabs(chrome, [editorTab]);
   assert.equal((await send('install')).error?.code, 'native_connection_failed');
   assert.equal(data[updateKey].state, 'failed');
   assert.equal(data[updateKey].recoveryPending, true);
