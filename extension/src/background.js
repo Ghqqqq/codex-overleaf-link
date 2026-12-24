@@ -513,7 +513,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     }
     if (managedBootstrapRuntime && (payload?.method === 'update.apply'
       || (payload?.method === 'update.rollback' && payload?.params?.reasonCode === 'update_user_rollback'))) {
-      const gate = await verifyManagedUpdateSafety();
+      const gate = await verifyManagedUpdateSafety(undefined, { requireHealthTab: payload.method === 'update.apply' });
       if (!gate.ok) {
         return gate;
       }
@@ -536,7 +536,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     return response;
   }
 
-  async function verifyManagedUpdateSafety(migrationOwner) {
+  async function verifyManagedUpdateSafety(migrationOwner, { requireHealthTab = false } = {}) {
     const tabs = await chrome.tabs.query({ url: MANAGED_OVERLEAF_MATCHES }).catch(() => null);
     const editorTabs = (Array.isArray(tabs) ? tabs : []).filter(tab => (
       isManagedEditorTab(tab) && !tab.discarded && tab.status !== 'unloaded'
@@ -548,6 +548,11 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     }));
     // An unknown inventory cannot establish an idle safe point, even when Native is idle.
     if (!Array.isArray(tabs)) probes.push({ idle: false, blockers: ['tab_inventory_unavailable'] });
+    // Apply also needs a loaded Overleaf page, project list included, for the
+    // post-reload health check.
+    else if (requireHealthTab && !tabs.some(tab => Number.isInteger(tab?.id) && !tab.discarded && tab.status !== 'unloaded')) {
+      probes.push({ idle: false, blockers: ['overleaf_tab_required'] });
+    }
     const nativeGate = await sendNativeRequest({
       id: crypto.randomUUID(),
       method: 'update.canApply',

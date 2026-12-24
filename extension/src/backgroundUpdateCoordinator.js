@@ -431,6 +431,9 @@
     const editorTabs = surfaceTabs.filter(isUsableEditorTab);
     const reloadTabs = surfaceTabs.filter(tab => Number.isInteger(tab?.id) && !tab.discarded && tab.status !== 'unloaded').map(tab => tab.id);
     const probes = await Promise.all(editorTabs.map(tab => probeTabIdle(tab.id)));
+    // Health confirmation after reload needs a stored Overleaf page to report
+    // the new version; without one it rolls back and Native cools it down.
+    if (!reloadTabs.length) probes.push({ idle: false, blockers: ['overleaf_tab_required'] });
     const nativeGate = await requestNative('update.canApply')
       .then(result => ({ ok: true, result })).catch(error => ({ ok: false, error: safeError(error) }));
     assertOperation(operation);

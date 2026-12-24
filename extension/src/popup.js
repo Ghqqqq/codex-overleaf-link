@@ -727,7 +727,8 @@ async function sendConsentAction(action) {
       review_action: utx('Accept or Undo is still running.', '接受或撤销操作仍在进行。'),
       dialog_open: utx('A confirmation dialog is open.', '确认对话框仍处于打开状态。'),
       native_project_locked: utx('Native Host still holds a project lock.', 'Native Host 仍持有项目锁。'),
-      native_run_active: utx('Native Host is still processing a task.', 'Native Host 仍在处理任务。')
+      native_run_active: utx('Native Host is still processing a task.', 'Native Host 仍在处理任务。'),
+      overleaf_tab_required: utx('Open Overleaf (the project list or a project). The update installs once every open project is saved and idle.', '请打开 Overleaf（项目列表或任一项目）。所有已打开的项目都保存并空闲后，即会安装更新。')
     };
     return labels[blocker] || utx('Waiting until every Overleaf tab is saved and idle.', '正在等待所有 Overleaf 标签页完成保存并进入空闲状态。');
   }
