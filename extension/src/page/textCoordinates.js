@@ -9,12 +9,20 @@
   function resolveJumpToPositionRange(params, text, filePath) {
     const base = resolveOriginalRange(params, text, filePath);
     if (!base.ok || !params.sentenceJump || !/\.(?:tex|latex|txt|md)$/i.test(filePath)) return base;
-    const source = String(text || '');
+    const result = resolveSentenceRange(params, String(text || ''), base);
+    // A column can point outside prose. Keep a visible selection for single-line citations.
+    if (params.line !== undefined && params.endLine === undefined && result.from === result.to) {
+      return resolveOriginalRange({ ...params, selectLine: true }, text, filePath);
+    }
+    return result;
+  }
+
+  function resolveSentenceRange(params, source, base) {
     const isHunk = params.line === undefined;
     const start = isHunk ? Number(params.sentenceAnchor) : base.from;
     if (!Number.isInteger(start) || start < 0 || start > source.length) return base;
     if (isHunk && (start < base.from || start > base.to || base.to > source.length)) return base;
-    const at = (from, to = from) => ({ ok: true, from, to });
+    const at = (from, to) => ({ ok: true, from, to });
     // Limit scanning to local prose, never cross a blank line or a structural command.
     const left = Math.max(0, start - 8192);
     const right = Math.min(source.length, Math.max(start, base.to) + 8192);
@@ -111,7 +119,7 @@
       return usable(s) ? at(s.from,s.to) : base;
     }
     if (candidates.length === 1) return at(candidates[0].from,candidates[0].to);
-    return at(base.from);
+    return base;
   }
 
   function resolveOriginalRange(params, text, filePath) {

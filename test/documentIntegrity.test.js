@@ -2382,7 +2382,7 @@ test('sentence navigation respects quoted targets, raw line selection and review
   };
   assert.equal(jump({ line: 1, column: source.indexOf('Eq.') + 1 }), target);
   assert.equal(jump({ line: 1, selectLine: true, sentenceQuotes: ['for details'] }), target);
-  assert.equal(jump({ line: 1, selectLine: true }), '');
+  assert.equal(jump({ line: 1, selectLine: true }), source);
   assert.equal(jump({ line: 1, selectLine: true, sentenceJump: false }), source);
 
   const patch = { from: 0, to: source.length, expected: source, insert: source.replace('0.1', '0.2') };
@@ -2391,4 +2391,22 @@ test('sentence navigation respects quoted targets, raw line selection and review
   assert.equal(jump({ ...hunk, from: hunk.startOffset, to: hunk.endOffset }), target);
   const [accepted] = buildAcceptedSyncChanges(changes, { [hunk.decisionKey]: 'accepted' });
   assert.deepEqual(accepted.patches, [patch]);
+});
+
+test('unresolved sentence citations select just the cited source line', () => {
+  const { resolveJumpToPositionRange } = require('../extension/src/page/textCoordinates');
+  const line = '  Same phrase here. Same phrase there.  ';
+  const source = ['Before.', line, '% Comment.', 'After.'].join('\r\n');
+  const jump = options => {
+    const range = resolveJumpToPositionRange({ sentenceJump: true, line: 2, ...options }, source, 'paper.tex');
+    assert.equal(range.ok, true);
+    return source.slice(range.from, range.to);
+  };
+  assert.equal(jump({ selectLine: true, sentenceQuotes: ['Same phrase'] }), line);
+  assert.equal(jump({ selectLine: true, sentenceQuotes: ['missing'] }), line);
+  assert.equal(jump({ selectLine: true, sentenceQuotes: ['phrase here.', 'phrase there.'] }), line);
+  assert.equal(jump({ column: line.length + 1 }), line);
+  assert.equal(jump({ line: 3, column: 3 }), '% Comment.');
+  assert.equal(jump({ endLine: 3 }), line + '\r\n% Comment.');
+  assert.equal(jump({ column: 5, sentenceJump: false }), '');
 });
