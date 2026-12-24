@@ -1,6 +1,23 @@
 (function initCodexOverleafMarkdownText() {
   'use strict';
 
+  // Source-quote hints for single-line citations. Only explicit quotation
+  // marks count; code, bold, and emphasis are not evidence of a quotation.
+  const SOURCE_QUOTE_PATTERNS = [/“([^“”]*)”/g, /"([^"]*)"/g, /「([^「」]*)」/g];
+  const SOURCE_QUOTE_BLOCK_SELECTOR = 'p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6';
+  const SOURCE_QUOTE_INLINE_TAGS = new Set(['SPAN', 'STRONG', 'EM', 'S']);
+  const SOURCE_QUOTE_BOUNDARY_SELECTOR = [
+    '.codex-line-reference', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'ul', 'ol', 'pre', 'table', 'blockquote', 'div', 'hr'
+  ].join(', ');
+  // A quote right after a citation belongs to it (see the Native citation rule).
+  const SOURCE_QUOTE_ATTACHED_PREFIX = /^[\s:,()\-—–：，（）]*$/;
+  const SOURCE_QUOTE_MATH_MASK = '\uFFFC';
+  const SOURCE_QUOTE_WINDOW = 240;
+  const SOURCE_QUOTE_LIMIT = 4;
+  const SOURCE_QUOTE_MIN_LENGTH = 6;
+  const SOURCE_QUOTE_MAX_LENGTH = 300;
+
   // Assistant-text rendering, sanitizers, and line-reference controls.
   // Runtime collaborators are factory-injected.
   function create(deps = {}) {
@@ -322,6 +339,12 @@
         params.column = reference.column;
         params.selectLine = false;
       }
+      if (!reference.endLine) {
+        const sourceQuotes = collectSourceQuotes(button);
+        if (sourceQuotes.length) {
+          params.sourceQuotes = sourceQuotes;
+        }
+      }
       button.disabled = true;
       button.dataset.status = 'pending';
       try {
@@ -347,6 +370,151 @@
       }
     });
     return button;
+  }
+
+  // Quotations near a single-line citation in its own block: those after the
+  // button in reading order, then those before it nearest-first. Neighboring
+  // citations and nested blocks bound the search so another citation's quote
+  // is not borrowed. Collection failures leave the jump unchanged.
+  function collectSourceQuotes(button) {
+    try {
+      const block = findSourceQuoteBlock(button);
+      return block ? collectSourceQuotesInBlock(block, button) : [];
+    } catch (_error) {
+      return [];
+    }
+  }
+
+  function findSourceQuoteBlock(button) {
+    let node = button.parentElement;
+    while (node && SOURCE_QUOTE_INLINE_TAGS.has(node.tagName)) {
+      node = node.parentElement;
+    }
+    return node?.matches(SOURCE_QUOTE_BLOCK_SELECTOR) ? node : null;
+  }
+
+  function collectSourceQuotesInBlock(block, button) {
+    const { before, after, beforeFollowsCitation } = readSourceQuoteSegments(block, button);
+    const quotesAfter = findQuotedSpans(after)
+      .filter(quote => quote.start <= SOURCE_QUOTE_WINDOW)
+      .sort((left, right) => left.start - right.start);
+    const quotesBefore = findQuotedSpans(before)
+      .filter(quote => before.text.length - quote.end <= SOURCE_QUOTE_WINDOW)
+      .filter(quote => !beforeFollowsCitation || !isQuoteAttachedToSegmentStart(before, quote))
+      .sort((left, right) => right.end - left.end);
+    const unique = new Set([...quotesAfter, ...quotesBefore].map(quote => quote.text));
+    return Array.from(unique).slice(0, SOURCE_QUOTE_LIMIT);
+  }
+
+  // After a citation, a quote preceded only by whitespace or light punctuation
+  // is that citation's quote.
+  function isQuoteAttachedToSegmentStart(segment, quote) {
+    return SOURCE_QUOTE_ATTACHED_PREFIX.test(segment.text.slice(0, quote.start));
+  }
+
+  // Walks the block in reading order and keeps two segments: from the previous
+  // boundary to the button, and from the button to the next boundary. Text
+  // nodes contribute their text, <br> a line break, and formulas their TeX as
+  // $...$ or $$...$$ (as RunResultActions extracts them) instead of KaTeX's
+  // rendered copies. Masked copies hide TeX so its quote marks never pair.
+  function readSourceQuoteSegments(block, button) {
+    const state = {
+      before: createSourceQuoteSegment(),
+      after: null,
+      beforeFollowsCitation: false,
+      done: false
+    };
+    const visit = node => {
+      if (state.done) {
+        return;
+      }
+      const segment = state.after || state.before;
+      if (node === button) {
+        state.after = createSourceQuoteSegment();
+        return;
+      }
+      if (node.nodeType === 3) {
+        appendSourceQuoteText(segment, node.data, node.data);
+        return;
+      }
+      if (node.nodeType !== 1) {
+        return;
+      }
+      if (node.matches(SOURCE_QUOTE_BOUNDARY_SELECTOR) && !node.contains(button)) {
+        if (state.after) {
+          state.done = true;
+        } else {
+          state.before = createSourceQuoteSegment();
+          state.beforeFollowsCitation = node.matches('.codex-line-reference');
+        }
+        return;
+      }
+      if (node.tagName === 'BR') {
+        appendSourceQuoteText(segment, '\n', '\n');
+        return;
+      }
+      if (node.classList.contains('run-math')) {
+        const tex = readMathSourceText(node);
+        appendSourceQuoteText(segment, tex, SOURCE_QUOTE_MATH_MASK.repeat(tex.length));
+        return;
+      }
+      Array.from(node.childNodes).forEach(visit);
+    };
+    Array.from(block.childNodes).forEach(visit);
+    return {
+      before: state.before,
+      after: state.after || createSourceQuoteSegment(),
+      beforeFollowsCitation: state.beforeFollowsCitation
+    };
+  }
+
+  function createSourceQuoteSegment() {
+    return {
+      text: '',
+      masked: ''
+    };
+  }
+
+  function appendSourceQuoteText(segment, text, masked) {
+    segment.text += text;
+    segment.masked += masked;
+  }
+
+  function readMathSourceText(node) {
+    const source = node.dataset.mathRendered === 'false'
+      ? node.textContent || ''
+      : node.querySelector('annotation[encoding="application/x-tex"]')?.textContent || '';
+    // Promoted inline formulas render as blocks but were written as $...$.
+    const writtenAsDisplay = node.dataset.mathDisplay === 'block' && !node.classList.contains('run-math--promoted');
+    const delimiter = writtenAsDisplay ? '$$' : '$';
+    return source ? `${delimiter}${source}${delimiter}` : '';
+  }
+
+  // Pairs quote marks within one segment only, so stray marks elsewhere in the
+  // block cannot invert pairing. Offsets index both segment strings. Quoted
+  // text must hug its marks: edge whitespace means the pair closes one
+  // quotation and opens the next, as when the citation sits inside a quote.
+  function findQuotedSpans(segment) {
+    const spans = [];
+    for (const pattern of SOURCE_QUOTE_PATTERNS) {
+      for (const match of segment.masked.matchAll(pattern)) {
+        const start = match.index;
+        const end = start + match[0].length;
+        const content = segment.text.slice(start + 1, end - 1);
+        const usable = content === content.trim()
+          && !/[\r\n]/.test(content)
+          && content.length >= SOURCE_QUOTE_MIN_LENGTH
+          && content.length <= SOURCE_QUOTE_MAX_LENGTH;
+        if (usable) {
+          spans.push({
+            start,
+            end,
+            text: content
+          });
+        }
+      }
+    }
+    return spans;
   }
 
   function formatLineReferenceText(reference) {

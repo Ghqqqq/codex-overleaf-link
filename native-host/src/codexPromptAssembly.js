@@ -257,6 +257,7 @@ function formatProjectLocationCitationRules() {
     '- In any user-visible output, cite project locations using only Overleaf project-relative paths of files in this workspace.',
     '- Use path:LINE[:COLUMN] for a position and path:START-END for a span (for example, path/to/file.tex:12:3 or main.tex:12-20).',
     '- Do not wrap project location citations in backticks or inline code; write main.tex:28 as normal text so the browser can turn it into a jump button.',
+    '- When a cited line contains several sentences, put a short exact fragment of it (a few words copied verbatim) in double quotes right after the citation, for example main.tex:12 "we train for 20 epochs", so the browser can select it.',
     '- Do not cite local absolute paths, temporary workspace paths, file:// URLs, or markdown links to local files.',
     '- If a line number is uncertain, cite only the project-relative file path.'
   ].join('\n');
