@@ -32,6 +32,8 @@
   const LEGACY_STORAGE_KEY = 'codexOverleafPanelState';
   const RUN_PROJECT_SYNC_MAX_AGE_MS = 30000;
   const RUN_SNAPSHOT_ZIP_TIMEOUT_MS = 60000;
+  // Undo and the next run await the post-write mirror refresh without cancellation, so it keeps a shorter ZIP budget.
+  const POST_WRITE_REFRESH_ZIP_TIMEOUT_MS = 30000;
   const STREAM_RENDER_FLUSH_MS = 80;
   const REVIEWING_CONFIRM_TIMEOUT_MS = 120000;
   const STREAM_SAVE_DELAY_MS = 1000;
@@ -773,7 +775,7 @@
     settleWritebackRecovery,
     writebackSettlement: WritebackSettlement,
     compileAdapter: Modules.CompileAdapter,
-    RUN_SNAPSHOT_ZIP_TIMEOUT_MS,
+    POST_WRITE_REFRESH_ZIP_TIMEOUT_MS,
     getState: () => state,
     getCurrentRunView: () => currentRunView,
     appendRunRecordEvent,
@@ -1537,7 +1539,7 @@
       renderSessionList();
       renderRunHistory();
       renderContextSelection();
-      // Defer ZIP prefetch until task input. The editor file tree still warms on idle.
+      // Mirror prefetch waits for composer input (handleTaskInput).
       primeCodexOverleafSkillsCatalog().catch(() => { /* non-blocking */ });
       primeCodexLocalSkillsCatalog().catch(() => { /* retry through settings, slash, or submission */ });
     }
@@ -2361,8 +2363,7 @@
           title: tx('Syncing the Overleaf project to the local workspace.', '正在同步 Overleaf 项目到本地工作区。'),
           status: 'running'
         });
-        const ordinaryRead = !mirrorFence && !otWarmMirror.requiresMirrorResync(mirrorOwner.runProjectId, warmStart.mirrorStatus);
-        project = await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles, ordinaryRead));
+        project = await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles));
         if (mirrorFence) {
           const assertCurrent = () => {
             throwIfRunCancellationRequested();
@@ -2522,7 +2523,6 @@
         runAuditDraft = await updateAuditSensitiveFindings(runAuditDraft, sensitiveFindings.findings);
       }
 
-      await awaitRunStep(settleMirrorPrefetchBeforeRun());
       await awaitRunStep(providerSettingsCoordinator.ensureLoaded());
       appendRunEvent({ title: tx('Local Codex session is starting.', '本地 Codex session 开始运行。'), status: 'running' });
       let response = await awaitRunStep(sendTrackedCodexRun(buildCodexRunParams({
@@ -2548,7 +2548,7 @@
       if (!response.ok && ['mirror_stale', 'document_identity_mismatch'].includes(response.error?.code) && useExistingMirror) {
         appendRunEvent({ title: tr('warmMirrorStaleRetryTitle'), status: 'running' });
         const staleRetry = await awaitRunStep(prepareMirrorStaleRetry({
-          project: await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles, false)),
+          project: await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles)),
           focusFiles
         }));
         if (!staleRetry.ok) {
@@ -5932,12 +5932,11 @@
     };
   }
 
-  async function getRunProjectSnapshot(expectedProjectId, focusFiles, ordinaryRead) {
+  async function getRunProjectSnapshot(expectedProjectId, focusFiles) {
     return runController.readProjectSnapshot({
       projectId: expectedProjectId,
       zipTimeoutMs: RUN_SNAPSHOT_ZIP_TIMEOUT_MS,
       focusFiles,
-      ordinaryRead,
       callPageBridge,
       sanitizeProject: sanitizeRunProjectSnapshot
     });
@@ -5992,7 +5991,7 @@
 
   // --- Warm Mirror Controller ---
 
-  async function getMirrorFreshness() {
+  async function getMirrorFreshness(options = {}) {
     const projectId = getCurrentProjectId(), accountScopeId = cachedAccountScopeId;
     if (await writebackOrchestrator.refreshMirrorReuseFence(projectId, accountScopeId)) return null;
     if (getCurrentProjectId() !== projectId || cachedAccountScopeId !== accountScopeId) return null;
@@ -6001,6 +6000,10 @@
         method: 'mirror.status',
         params: { projectId }
       });
+      // Prefetch distinguishes a compatibility block from an unknown status.
+      if (options.reportBlocked && response?.error?.code === 'native_update_required') {
+        return { blocked: true, error: response.error };
+      }
       const fence = await writebackOrchestrator.refreshMirrorReuseFence(projectId, accountScopeId);
       if (response?.ok && !fence && getCurrentProjectId() === projectId && cachedAccountScopeId === accountScopeId) {
         return response.result;

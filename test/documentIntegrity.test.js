@@ -2068,6 +2068,42 @@ test('full snapshot admission preserves the mirror on contradictions and retains
   assert.deepEqual(await Mirror.collectMirrorChanges({ projectId, rootDir }), []);
 });
 
+test('a stored ZIP entry whose declared size runs past the archive fails closed without clamped bytes', async t => {
+  const Snapshot = require('../extension/src/page/snapshotRouter');
+  // One stored (method 0) entry; its local and central sizes claim bytes beyond the end of the archive.
+  const name = Buffer.from('main.tex'), data = Buffer.from('Partial manuscript text.\n');
+  const claimed = data.length + 4096;
+  const local = Buffer.alloc(30), central = Buffer.alloc(46), end = Buffer.alloc(22);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt32LE(claimed, 18);
+  local.writeUInt32LE(claimed, 22);
+  local.writeUInt16LE(name.length, 26);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt32LE(claimed, 20);
+  central.writeUInt32LE(claimed, 24);
+  central.writeUInt16LE(name.length, 28);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + name.length, 12);
+  end.writeUInt32LE(local.length + name.length + data.length, 16);
+  const zip = Buffer.concat([local, name, data, central, name, end]);
+  t.mock.method(globalThis, 'fetch', async () => new Response(zip, { headers: { 'content-type': 'application/zip' } }));
+  const router = Snapshot.create({
+    window: { location: { origin: 'https://fixture.invalid', href: 'https://fixture.invalid/project/' + PROJECT },
+      setTimeout, clearTimeout, CodexOverleafProjectFiles: Files },
+    treeOperations: { getProjectId: () => PROJECT, getEditorStoreFilePath: () => '' }
+  });
+  const read = await router.fetchProjectZipSnapshot({ includeBinaryFiles: true, zipTimeoutMs: 1000 });
+  assert.equal(read.ok, false);
+  assert.ok(read.diagnostics.attempts.length > 0);
+  assert.ok(read.diagnostics.attempts.every(attempt => attempt.error === 'Truncated ZIP entry'));
+  const snapshot = await router.buildProjectSnapshot({ zipOnly: true, includeBinaryFiles: true,
+    allowEditorNavigation: false, requireFullProject: true });
+  assert.equal(snapshot.capabilities.fullProjectSnapshot, false);
+  assert.deepEqual(snapshot.files, []);
+});
+
 test('legacy page mirrors remain unverified through partial updates until a full ZIP restores reuse', async t => {
   const Mirror = require('../native-host/src/mirrorWorkspace'), path = require('node:path');
   const rootDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'snapshot-legacy-page-'));
@@ -2367,33 +2403,4 @@ test('Native patches do not trim a shared low surrogate from the suffix', () => 
     const [patch] = patches;
     assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
   }
-});
-
-test('focused source reads stay partial and missing targets require the ZIP fallback', async () => {
-  const run = require('../extension/src/content/runController');
-  const focusFiles = ['sections/intro.tex'];
-  const calls = [];
-  const page = { id: PROJECT, files: [
-    { path: 'main.tex', source: 'active-editor', content: 'Unrelated text' },
-    { path: focusFiles[0], source: 'overleaf-doc-fetch', content: 'Selected text' }
-  ], capabilities: { fullProjectSnapshot: false, skipped: [] } };
-  const full = { id: PROJECT, files: [], capabilities: { fullProjectSnapshot: true } };
-  const read = ordinaryRead => run.readProjectSnapshot({
-    projectId: PROJECT, focusFiles, ordinaryRead, sanitizeProject: value => value,
-    callPageBridge: async (method, params) => {
-      calls.push(params);
-      return params.zipOnly ? full : page;
-    }
-  });
-  const selected = await read(true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].allowZipFallback, false);
-  assert.deepEqual(selected.files.map(file => file.path), focusFiles);
-  assert.equal(selected.capabilities.fullProjectSnapshot, false);
-  assert.equal(run.shouldRestrictWritebackToFocus({ focusFiles, focusedPartialSnapshot: true }), true);
-  assert.equal(await read(false), full);
-  assert.equal(calls.length, 2);
-  page.files.pop();
-  assert.equal(await read(true), full);
-  assert.equal(calls.length, 4);
 });

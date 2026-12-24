@@ -209,8 +209,9 @@
         if (isExactContextFileListProject(contextProject)) {
           setContextSyncState('exact-ready');
           onProjectFilesReady(contextProject);
-        } else if (contextSyncState !== 'partial' && contextSyncState !== 'exact-loading') {
-          setContextSyncState('tree-ready');
+        } else if (contextSyncState !== 'partial') {
+          setContextSyncState('exact-loading');
+          void enhanceContextFilesFromExactSnapshot({ loadId: contextLoadId });
         }
         return;
       }
@@ -221,7 +222,7 @@
       list.textContent = '';
 
       try {
-        const project = await requestContextFiles({ force: Boolean(options.force), background: options.background });
+        const project = await requestContextFiles({ force: Boolean(options.force) });
         if (!project?.ok) {
           throw new Error(project?.error || project?.reason || tr('unknownReason'));
         }
@@ -229,10 +230,10 @@
           return;
         }
         contextProject = project;
-        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : options.force ? 'exact-loading' : 'tree-ready');
+        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : 'exact-loading');
         renderContextFiles(project);
         if (isExactContextFileListProject(project)) onProjectFilesReady(project);
-        if (options.force && !isExactContextFileListProject(project)) {
+        if (!isExactContextFileListProject(project)) {
           void enhanceContextFilesFromExactSnapshot({
             force: Boolean(options.force),
             loadId
@@ -247,7 +248,7 @@
       }
     }
 
-    async function requestContextFiles({ force = false, background = false } = {}) {
+    async function requestContextFiles({ force = false } = {}) {
       const project = await callPageBridge('getProjectFileList', {
         force,
         preferExact: false
@@ -260,7 +261,6 @@
       ) {
         return project;
       }
-      if (background && !force) return { ok: false, reason: tr('contextNoFiles') };
       return requestExactContextFiles({ force });
     }
 
@@ -271,7 +271,6 @@
         exactOnly: true,
         includeBinaryFiles: true,
         includeContent: false,
-        interactiveZip: !force,
         zipTimeoutMs: exactFileListZipTimeoutMs
       });
     }
@@ -749,7 +748,6 @@
       const copy = indicator?.querySelector('[data-context-sync-copy]');
       const stateKeys = {
         'tree-loading': 'contextSyncTreeLoading',
-        'tree-ready': 'contextSyncTreeReady',
         'exact-loading': 'contextSyncExactLoading',
         'exact-ready': 'contextSyncExactReady',
         partial: 'contextSyncPartial'

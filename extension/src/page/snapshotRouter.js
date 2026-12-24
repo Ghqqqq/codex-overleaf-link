@@ -21,9 +21,6 @@
       : fallbackNormalizeSafeProjectPath;
     let invalidatedAt = 0;
     let preferredZipEndpoint = '';
-    // Per-tab state. Never coalesce server verification, retries, cross-project or cancellable reads.
-    const pendingZips = new Map();
-    let imageCache = { project: '', entries: new Map() };
     const writebackReads = new Set();
     const editorCaptures = new WeakMap();
 
@@ -342,7 +339,7 @@
       ? getActiveFilePath()
       : activePath;
     const requestedPaths = [
-      ...(params.focusedTextRead && params.restrictToRequestedPathsOnly ? [] : [snapshotActivePath]),
+      snapshotActivePath,
       ...(Array.isArray(params.focusFiles) ? params.focusFiles : [])
     ];
     const enumeratedPaths = params.restrictToRequestedPathsOnly === true
@@ -683,28 +680,6 @@
   }
 
   async function fetchProjectZipSnapshot(params = {}, reference = null) {
-    const id = getProjectId();
-    const interactive = params.interactiveZip === true && id && (!params.projectId || params.projectId === id)
-      && !reference && !params.signal && !params.writebackVerification && !params.serverOnly && !params.runProjectId;
-    if (!interactive) return downloadProjectZip(params, reference);
-    const scope = window.location.origin + '/' + id;
-    const key = JSON.stringify([scope, normalizeZipFetchTimeout(params.zipTimeoutMs),
-      !!params.includeBinaryFiles, params.includeContent !== false]);
-    let pending = pendingZips.get(key);
-    if (!pending) {
-      if (imageCache.project !== scope) imageCache = { project: scope, entries: new Map() };
-      pending = downloadProjectZip(params, null, imageCache).finally(() => {
-        if (pendingZips.get(key) === pending) pendingZips.delete(key);
-      });
-      pendingZips.set(key, pending);
-    }
-    const result = await pending;
-    // Every caller captures its own live editor overlay after the shared ZIP.
-    if (id !== getProjectId()) return { ok: false, reason: 'project_changed' };
-    return { ...result, files: result.files?.map(file => ({ ...file })), skipped: result.skipped?.slice() };
-  }
-
-  async function downloadProjectZip(params, reference, cache = null) {
     // Cross-project reads use a separate internal argument. Normal snapshot
     // RPC parameters cannot change the active project's snapshot identity.
     const projectId = reference ? String(reference.projectId || '') : getProjectId();
@@ -742,7 +717,7 @@
       const attemptStartedAt = Date.now();
       try {
         const { response, contentType, buffer, timing } = await fetchZipEndpoint(endpoint, remainingMs,
-          reference?.signal || params.signal, !reference && (params.writebackVerification === true || params.serverOnly === true), !!cache);
+          reference?.signal || params.signal, !reference && (params.writebackVerification === true || params.serverOnly === true));
         if (reference?.signal?.aborted) throw new Error('Reference reading was cancelled');
         if (!response.ok) {
           attempts.push({
@@ -756,8 +731,7 @@
         const extractStartedAt = Date.now();
         const extracted = await extractFilesFromZip(buffer, {
           includeBinaryFiles: Boolean(params.includeBinaryFiles),
-          includeContent: params.includeContent !== false,
-          cache: cache && params.includeBinaryFiles && params.includeContent !== false ? cache : null
+          includeContent: params.includeContent !== false
         });
         const extractMs = Date.now() - extractStartedAt;
         const files = extracted.files || [];
@@ -780,8 +754,7 @@
           timeToHeadersMs: timing.timeToHeadersMs,
           downloadMs: timing.totalMs,
           extractMs,
-          bytes: buffer?.byteLength || 0,
-          reusedImages: extracted.reusedImages
+          bytes: buffer?.byteLength || 0
         });
         return {
           ok: true,
@@ -825,7 +798,7 @@
     };
   }
 
-  function fetchZipEndpoint(endpoint, timeoutMs, parentSignal, writeback = false, interactive = false) {
+  function fetchZipEndpoint(endpoint, timeoutMs, parentSignal, writeback = false) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     if (writeback && controller) writebackReads.add(controller);
     const started = Date.now(), observedTiming = {};
@@ -837,8 +810,6 @@
     const request = (async () => {
       const startedAt = Date.now();
       const response = await fetch(endpoint, {
-        // Ask the HTTP cache to revalidate the ZIP when the origin provides validators.
-        ...(interactive ? { cache: 'no-cache' } : {}),
         credentials: 'include',
         headers: {
           accept: 'application/zip,application/octet-stream,*/*'
@@ -920,8 +891,6 @@
     let pathIdentityComplete = true;
     const files = [];
     const skipped = [];
-    const nextImages = new Map();
-    let reusedImages = 0;
     let binaryBytes = 0;
     let offset = centralDirectoryOffset;
 
@@ -983,25 +952,7 @@
               continue;
             }
           }
-          const compressed = zipEntryBytes(view, bytes, localHeaderOffset, compressedSize);
-          let fingerprint;
-          if (options.cache && !isText && compressed.length >= 16384 && window.crypto?.subtle) {
-            // Match actual compressed content and method, never the filename, ZIP timestamp, or CRC alone.
-            try {
-              const hash = await window.crypto.subtle.digest('SHA-256', compressed);
-              fingerprint = compressionMethod + ':' + new Uint8Array(hash).join('.');
-            } catch (_) { /* Browser without WebCrypto: decode normally. */ }
-          }
-          const cached = fingerprint && options.cache.entries.get(path);
-          if (cached && cached.fingerprint === fingerprint && cached.size === uncompressedSize) {
-            binaryBytes += cached.size;
-            nextImages.set(path, cached);
-            reusedImages++;
-            files.push({ ...file, contentBase64: cached.data, kind: 'binary' });
-            offset += 46 + fileNameLength + extraLength + commentLength;
-            continue;
-          }
-          const contentBytes = await readZipEntryBytes(compressed, compressionMethod);
+          const contentBytes = await readZipEntryBytes(zipEntryBytes(view, bytes, localHeaderOffset, compressedSize), compressionMethod);
           if (!isText) {
             // Count the bytes actually extracted; the declared ZIP size is untrusted.
             const actualSize = contentBytes.byteLength;
@@ -1019,7 +970,6 @@
           } else {
             file.contentBase64 = uint8ArrayToBase64(contentBytes);
             file.size = contentBytes.byteLength;
-            if (fingerprint) nextImages.set(path, { fingerprint, size: file.size, data: file.contentBase64 });
           }
         }
         files.push({
@@ -1031,12 +981,13 @@
       offset += 46 + fileNameLength + extraLength + commentLength;
     }
 
-    if (options.cache && pathIdentityComplete) options.cache.entries = nextImages;
-    return { files, skipped, pathIdentityComplete, reusedImages };
+    return { files, skipped, pathIdentityComplete };
   }
 
   function uint8ArrayToBase64(bytes) {
-    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+    if (typeof bytes.toBase64 === 'function') {
+      return bytes.toBase64();
+    }
     let binary = '';
     const chunkSize = 0x8000;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
@@ -1062,12 +1013,14 @@
     const localFileNameLength = view.getUint16(localHeaderOffset + 26, true);
     const localExtraLength = view.getUint16(localHeaderOffset + 28, true);
     const dataOffset = localHeaderOffset + 30 + localFileNameLength + localExtraLength;
-    if (dataOffset + compressedSize > bytes.length) throw new Error('Truncated ZIP entry');
+    if (dataOffset + compressedSize > bytes.length) {
+      throw new Error('Truncated ZIP entry');
+    }
+    // A view into the downloaded ZIP: callers decode, encode or inflate it and never retain it.
     return bytes.subarray(dataOffset, dataOffset + compressedSize);
   }
 
   async function readZipEntryBytes(compressed, compressionMethod) {
-
     if (compressionMethod === 0) {
       return compressed;
     }
@@ -1147,8 +1100,6 @@
     }
 
     function invalidateCache() {
-      pendingZips.clear();
-      imageCache = { project: '', entries: new Map() };
       invalidatedAt = Date.now();
     }
 
