@@ -65,8 +65,8 @@ function createSubagentBroker(options = {}) {
   const jobsDir = path.join(queueRoot, 'jobs');
   const resultsDir = path.join(queueRoot, 'results');
   const logsDir = path.join(queueRoot, 'logs');
-  const { atomicWrite, appendLog, adoptionHash, hashWorkspace, hashPaths, buildWorkerPrompt } =
-    createSubagentWorkspace({ workspacePath, logsDir });
+  const { atomicWrite, appendLog, hasQueueDirectory, readQueueFile, adoptionHash, hashWorkspace, hashPaths,
+    buildWorkerPrompt } = createSubagentWorkspace({ workspacePath, logsDir });
   const adoptionsDir = path.join(queueRoot, 'adoptions');
   const adoptionResultsDir = path.join(queueRoot, 'adoption-results');
   const quarantined = new Map();
@@ -152,7 +152,8 @@ function createSubagentBroker(options = {}) {
   }
 
   function intakeJobs() {
-    if (!accepting || !fs.existsSync(jobsDir)) {
+    // A linked or replaced jobs/ directory throws into recordFailure.
+    if (!accepting || !hasQueueDirectory(jobsDir)) {
       return;
     }
     for (const name of fs.readdirSync(jobsDir).sort()) {
@@ -166,18 +167,20 @@ function createSubagentBroker(options = {}) {
 
   function admitJobFile(name) {
     const filePath = path.join(jobsDir, name);
-    let stat;
+    let text;
     try {
-      stat = fs.statSync(filePath);
-    } catch (_error) {
-      return;
+      text = readQueueFile(filePath, MAX_JOB_FILE_BYTES);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      // A linked job file is refused without reading its target.
+      return writeRejection({ id: idFromFileName(name), reason: 'unsafe_job_file' });
     }
-    if (stat.size > MAX_JOB_FILE_BYTES) {
+    if (text === null) {
       return writeRejection({ id: idFromFileName(name), reason: 'job_too_large' });
     }
     let job;
     try {
-      job = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      job = JSON.parse(text);
     } catch (_error) {
       return writeRejection({ id: idFromFileName(name), reason: 'invalid_json' });
     }
@@ -483,15 +486,16 @@ function createSubagentBroker(options = {}) {
 
 
   function processAdoptions() {
-    if (closed || cancelled || running.size || !adoptionToken || !fs.existsSync(adoptionsDir)) return;
+    if (closed || cancelled || running.size || !adoptionToken || !hasQueueDirectory(adoptionsDir)) return;
     for (const name of fs.readdirSync(adoptionsDir).filter(name => /^[a-z0-9-]{1,32}\.json$/.test(name)).slice(0, 64)) {
       if (seenAdoptions.has(name)) continue;
       seenAdoptions.add(name);
       let result = { ok: false, reason: 'invalid_adoption' };
       try {
-        const requestPath = path.join(adoptionsDir, name), stat = fs.lstatSync(requestPath);
-        if (!stat.isFile() || stat.size > MAX_JOB_FILE_BYTES) throw new Error('invalid_adoption_file');
-        const request = JSON.parse(fs.readFileSync(requestPath, 'utf8'));
+        let text = null;
+        try { text = readQueueFile(path.join(adoptionsDir, name), MAX_JOB_FILE_BYTES); } catch (_error) { /* refused below */ }
+        if (text === null) throw new Error('invalid_adoption_file');
+        const request = JSON.parse(text);
         if (request.token !== adoptionToken || request.reviewed !== true || !Array.isArray(request.files)
           || !request.files.length || request.files.length > 100) throw new Error('adoption_not_authorized');
         const approved = [];

@@ -43,6 +43,79 @@ test('invalid UTF-8 in a mirror is unsupported, never a replacement write or del
   assert.deepEqual(fs.readFileSync(target), Buffer.from('caf�'));
 });
 
+// Directory junctions need no privilege on Windows; file links are POSIX-only here.
+const DIRECTORY_LINK = process.platform === 'win32' ? 'junction' : 'dir';
+
+function outsideDirectory(context) {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'overleaf-outside-'));
+  context.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  return outside;
+}
+
+test('an agent-created link is withheld, never followed, and unlinked by the next full sync', async context => {
+  const location = workspace(context);
+  const outside = outsideDirectory(context);
+  fs.writeFileSync(path.join(outside, 'secret.tex'), 'outside');
+  const project = { files: [{ path: 'main.tex', content: 'a' }, { path: 'sections/intro.tex', content: 'b' }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const status = () => Mirror.getMirrorStatus(location.projectId, location);
+  const collect = () => Mirror.collectMirrorChangesDetailed({ ...location, markDirtyReason: 'codex_run_local_changes' });
+  assert.deepEqual(await collect(), { changes: [], unsupportedChanges: [] });
+  assert.equal(status().exists, true);
+  fs.writeFileSync(path.join(workspacePath, 'main.tex'), 'edited');
+  fs.rmSync(path.join(workspacePath, 'sections'), { recursive: true });
+  fs.symlinkSync(outside, path.join(workspacePath, 'sections'), DIRECTORY_LINK);
+  assert.equal(status().exists, false);
+  const { changes, unsupportedChanges } = await collect();
+  assert.deepEqual(changes.map(change => [change.type, change.path, change.content]), [['write', 'main.tex', 'edited']]);
+  assert.deepEqual(unsupportedChanges.map(change => [change.path, change.reason]), [['sections', 'mirror_symlink_unsupported']]);
+  assert.equal(status().dirty, true);
+  await Mirror.syncOverleafToMirror({ ...location, project });
+  assert.equal(fs.lstatSync(path.join(workspacePath, 'sections')).isDirectory(), true);
+  assert.equal(fs.readFileSync(path.join(workspacePath, 'sections/intro.tex'), 'utf8'), 'b');
+  assert.deepEqual(fs.readdirSync(outside), ['secret.tex']);
+  assert.equal(status().exists, true);
+});
+
+test('the subagent broker never writes or reads through links planted in its queue', async context => {
+  const { createSubagentBroker, SUBAGENT_QUEUE_DIR } = require('../native-host/src/subagentBroker');
+  const outside = outsideDirectory(context);
+  const job = id => JSON.stringify({ id, task: 'Edit main.tex', files: ['main.tex'] });
+  let workerCalls = 0;
+  const startBroker = runWorkerTask => {
+    const workspacePath = workspace(context).rootDir;
+    fs.writeFileSync(path.join(workspacePath, 'main.tex'), 'x');
+    const broker = createSubagentBroker({ workspacePath, limits: { pollIntervalMs: 3600000 },
+      runWorkerTask: () => { workerCalls++; return runWorkerTask(); } });
+    broker.start();
+    return { broker, queue: path.join(workspacePath, SUBAGENT_QUEUE_DIR) };
+  };
+  for (const [linked, runWorkerTask] of [
+    ['results', async () => ({ assistantMessage: 'done' })],
+    ['logs', async () => { throw new Error('worker failed'); }]
+  ]) {
+    const { broker, queue } = startBroker(runWorkerTask);
+    fs.rmSync(path.join(queue, linked), { recursive: true });
+    fs.symlinkSync(outside, path.join(queue, linked), DIRECTORY_LINK);
+    fs.writeFileSync(path.join(queue, 'jobs', 'edit.json'), job('edit'));
+    broker.pollOnce();
+    const stopped = await broker.stop().then(() => 'stopped', error => error.code);
+    assert.equal(stopped, linked === 'results' ? 'subagent_io_failed' : 'stopped');
+    assert.equal(broker.getAuditSummary().jobs[0].status, 'failed');
+    assert.deepEqual(fs.readdirSync(outside), []);
+  }
+  if (process.platform === 'win32') return;
+  workerCalls = 0;
+  const { broker, queue } = startBroker(async () => ({ assistantMessage: 'done' }));
+  fs.writeFileSync(path.join(outside, 'leak.json'), job('leak'));
+  fs.symlinkSync(path.join(outside, 'leak.json'), path.join(queue, 'jobs', 'leak.json'));
+  broker.pollOnce();
+  await broker.stop();
+  assert.equal(workerCalls, 0);
+  const receipt = JSON.parse(fs.readFileSync(path.join(queue, 'results', 'leak.json'), 'utf8'));
+  assert.deepEqual([receipt.status, receipt.reason], ['rejected', 'unsafe_job_file']);
+});
+
 async function warmFixture(context, bridge = {}) {
   const location = workspace(context);
   const { projectId } = location;

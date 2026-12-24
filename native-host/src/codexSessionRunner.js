@@ -328,9 +328,13 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     });
   }
 
+  const localChangesReason = params.mode === 'ask' ? 'ask_mode_local_changes' : 'codex_run_local_changes';
+  // Collection marks the mirror dirty before scanning, so a scan that throws
+  // still forces a full resync; it restores the prior baseline when nothing changed.
   const collected = await collectMirrorChangesDetailed({
     projectId,
-    rootDir
+    rootDir,
+    markDirtyReason: localChangesReason
   });
   const selectionChanges = filterSelectionChanges(collected.changes || [], selectionScope);
   const filteredChanges = filterSyncChangesForFocus({
@@ -363,11 +367,7 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     }
   }
   if (rawSyncChanges.length || unsupportedChanges.length) {
-    markMirrorDirty({
-      projectId,
-      rootDir,
-      reason: params.mode === 'ask' ? 'ask_mode_local_changes' : 'codex_run_local_changes'
-    });
+    markMirrorDirty({ projectId, rootDir, reason: localChangesReason });
   }
   throwIfAborted(signal);
 
