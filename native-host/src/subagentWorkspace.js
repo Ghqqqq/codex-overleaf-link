@@ -7,18 +7,91 @@ const { SUBAGENT_QUEUE_DIR } = require('./mirrorWorkspace');
 const { safeWorkspaceRelativePath } = require('./subagentWorkspacePath');
 const { formatOverleafWorkspaceRules } = require('./overleafWorkspaceRules');
 
+const NO_FOLLOW = fs.constants.O_NOFOLLOW || 0;
+
+function isInside(root, target) {
+  const relative = path.relative(root, target);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
+
 // Filesystem evidence and worker context are separate from scheduling policy.
 function createSubagentWorkspace({ workspacePath, logsDir }) {
+  const queueRoot = path.join(workspacePath, SUBAGENT_QUEUE_DIR);
+
+  // The sandboxed agent can replace any queue entry, but the host is not
+  // sandboxed: its queue I/O follows only real directories inside the real
+  // queue root, and never an existing link or non-file at the final name.
+  function assertQueueDirectory(dir) {
+    if (!isInside(queueRoot, dir)) throw unsafeQueuePath(dir);
+    let current = queueRoot;
+    for (const part of [''].concat(path.relative(queueRoot, dir).split(path.sep).filter(Boolean))) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafeQueuePath(current);
+    }
+    const realRoot = fs.realpathSync(queueRoot);
+    if (!isInside(fs.realpathSync(workspacePath), realRoot) || !isInside(realRoot, fs.realpathSync(dir))) {
+      throw unsafeQueuePath(dir);
+    }
+  }
+
+  function assertQueueFile(target) {
+    assertQueueDirectory(path.dirname(target));
+    let stat = null;
+    try { stat = fs.lstatSync(target); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    if (stat && !stat.isFile()) throw unsafeQueuePath(target);
+  }
+
+  function unsafeQueuePath(target) {
+    return Object.assign(new Error(`Unsafe subagent queue path: ${path.relative(workspacePath, target)}`), {
+      code: 'subagent_queue_unsafe'
+    });
+  }
+
+  // False only when the directory is absent; a linked or replaced one throws.
+  function hasQueueDirectory(dir) {
+    try { fs.lstatSync(dir); } catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error?.code)) return false; throw error; }
+    assertQueueDirectory(dir);
+    return true;
+  }
+
+  // Returns null when the file exceeds maxBytes.
+  function readQueueFile(file, maxBytes) {
+    assertQueueFile(file);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw unsafeQueuePath(file);
+      return stat.size > maxBytes ? null : fs.readFileSync(fd, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   function atomicWrite(target, text) {
     const tmp = path.join(path.dirname(target), `.tmp-${crypto.randomUUID()}`);
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, target);
+    assertQueueFile(target);
+    fs.writeFileSync(tmp, text, { flag: 'wx' });
+    try {
+      // Recheck before publishing so a directory swapped mid-write is refused.
+      assertQueueFile(target);
+      fs.renameSync(tmp, target);
+    } catch (error) {
+      fs.rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 
   function appendLog(jobId, text) {
+    let fd = null;
     try {
-      fs.appendFileSync(path.join(logsDir, `${jobId}.log`), `${new Date().toISOString()} ${text}\n`);
-    } catch (_error) { /* logs are best-effort */ }
+      const target = path.join(logsDir, `${jobId}.log`);
+      assertQueueFile(target);
+      fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | NO_FOLLOW);
+      fs.writeSync(fd, `${new Date().toISOString()} ${text}\n`);
+    } catch (_error) { /* logs are best-effort; unsafe targets are skipped */ } finally {
+      if (fd !== null) try { fs.closeSync(fd); } catch (_error) { /* already reported as best-effort */ }
+    }
   }
 
   function adoptionHash(file) {
@@ -98,6 +171,7 @@ function createSubagentWorkspace({ workspacePath, logsDir }) {
   }
 
 
-  return { atomicWrite, appendLog, adoptionHash, hashWorkspace, hashPaths, hashFile, buildWorkerPrompt };
+  return { atomicWrite, appendLog, hasQueueDirectory, readQueueFile, adoptionHash, hashWorkspace, hashPaths, hashFile,
+    buildWorkerPrompt };
 }
 module.exports = { createSubagentWorkspace };

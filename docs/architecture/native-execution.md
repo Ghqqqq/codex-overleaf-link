@@ -102,7 +102,7 @@ The ordinary project flow in `runCodexSession` is:
 1. Synchronize or obtain the mirror; prepare selection boundaries, project skills, attachments, and writing-style context.
 2. Generate sandbox/approval parameters from the mode and skill type; create the subagent broker according to the official-skill switch.
 3. Build parent `developerInstructions` with `codexPromptAssembly.buildCodexDeveloperInstructions({params})`, and dynamic turn text with `buildCodexTurnPrompt`. Append writing-style context, the captured editor selection, and chat quotes in that order. `validatePromptSize` counts the rules and complete turn text, including the fallback separator. Execute the parent task; stop the broker on parent failure, or drain remaining workers after a normal return.
-4. Collect mirror changes, then apply selection restrictions, focus restrictions, and subagent blocked paths in that order.
+4. Collect mirror changes, then apply selection restrictions, focus restrictions, and subagent blocked paths in that order. The runner passes `markDirtyReason` to `collectMirrorChangesDetailed`, which marks the mirror dirty before scanning, so a collection that throws still forces a full resync; when it finds no changes or unsupported items, it restores the exact prior baseline bytes. Agent-created links in the workspace become `mirror_symlink_unsupported` items rather than collection errors; see [local bytes and deletions](auto-edit-undo.md#3-key-branches-when-a-snapshot-enters-the-mirror).
 5. Mark the mirror dirty when changes or unsupported items exist. Ask returns empty `syncChanges/unsupportedChanges` and retains an event with the ignored count.
 6. Auto prepares binary assets and text diffs/patches, then limits the response budget through `reduceTaskResult`.
 

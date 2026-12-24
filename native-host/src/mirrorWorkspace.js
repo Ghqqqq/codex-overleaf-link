@@ -133,7 +133,13 @@ async function syncOverleafToMirror({ projectId, project, rootDir, evidenceProje
   assertSafeMirrorPathBeforeCreate(mirror.metadataPath, mirrorRoot);
 
   if (fullProjectSnapshot) {
-    for (const filePath of listWorkspaceFiles(mirror.workspacePath)) {
+    const workspace = listWorkspaceEntries(mirror.workspacePath);
+    // Overleaf has no links. A full reset unlinks agent-created ones without
+    // touching their targets, so the writes below land in real directories.
+    for (const linkPath of workspace.links) {
+      unlinkWorkspaceLink(mirror.workspacePath, linkPath);
+    }
+    for (const filePath of workspace.files) {
       if (nextPaths.has(filePath)) {
         continue;
       }
@@ -223,14 +229,30 @@ async function collectMirrorChanges({ projectId, rootDir }) {
   return (await collectMirrorChangesDetailed({ projectId, rootDir })).changes;
 }
 
-async function collectMirrorChangesDetailed({ projectId, rootDir }) {
+async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReason = '' }) {
   const mirror = getProjectMirror(projectId, { rootDir });
+  let baselineBytes = null;
+  if (markDirtyReason) {
+    // Mark before scanning so a collection that throws still forces a full
+    // resync; an unchanged workspace gets its exact prior baseline back below.
+    try { baselineBytes = fs.readFileSync(mirror.baselinePath); } catch { baselineBytes = null; }
+    markMirrorDirty({ projectId, rootDir, reason: markDirtyReason });
+  }
   const baseline = readBaseline(mirror.baselinePath);
   const baselineByPath = new Map((baseline.files || []).map(file => [file.path, file]));
   const unreadPaths = new Set((baseline.unreadFiles || []).map(file => file.path));
-  const currentPaths = new Set(listWorkspaceFiles(mirror.workspacePath));
+  const workspace = listWorkspaceEntries(mirror.workspacePath);
+  const currentPaths = new Set(workspace.files);
   const currentByPath = new Map();
   const unsupportedChanges = [];
+  const isLinkedPath = filePath => workspace.links.some(link => filePath === link || filePath.startsWith(link + '/'));
+
+  // A link is never followed. Paths at or below it are withheld, not deleted.
+  for (const linkPath of workspace.links) {
+    const previous = baselineByPath.get(linkPath);
+    unsupportedChanges.push({ type: 'unsupported-local-file', path: linkPath, reason: 'mirror_symlink_unsupported',
+      previousExists: Boolean(previous), previousKind: previous?.kind || '' });
+  }
 
   for (const filePath of currentPaths) {
     const previous = baselineByPath.get(filePath);
@@ -353,6 +375,9 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
   }
 
   for (const [filePath, previous] of baselineByPath) {
+    if (isLinkedPath(filePath)) {
+      continue;
+    }
     if (unreadPaths.has(filePath)) {
       if (!currentPaths.has(filePath)) {
         unsupportedChanges.push({ type: 'unsupported-local-file', path: filePath,
@@ -389,6 +414,9 @@ async function collectMirrorChangesDetailed({ projectId, rootDir }) {
     mirror
   });
 
+  if (baselineBytes && !budgeted.changes.length && !budgeted.unsupportedChanges.length) {
+    fs.writeFileSync(mirror.baselinePath, baselineBytes);
+  }
   return {
     changes: budgeted.changes.sort(compareSyncChanges),
     unsupportedChanges: budgeted.unsupportedChanges.sort((left, right) => left.path.localeCompare(right.path))
@@ -642,13 +670,15 @@ function resolveWorkspacePath(workspacePath, filePath) {
   return target;
 }
 
-function listWorkspaceFiles(workspacePath) {
-  if (!fs.existsSync(workspacePath)) {
-    return [];
-  }
+// The agent can create links in its writable workspace, but the host is not
+// sandboxed: links are listed separately and never descended into or read.
+function listWorkspaceEntries(workspacePath) {
   const files = [];
-  walk(workspacePath, '');
-  return files.sort();
+  const links = [];
+  if (fs.existsSync(workspacePath)) {
+    walk(workspacePath, '');
+  }
+  return { files: files.sort(), links: links.sort() };
 
   function walk(dir, prefix) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -658,14 +688,31 @@ function listWorkspaceFiles(workspacePath) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
       const absolute = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) {
-        throw new Error(`Unsafe mirror symlink: ${relative}`);
-      }
-      if (entry.isDirectory()) {
+        links.push(normalizeRelativePath(relative));
+      } else if (entry.isDirectory()) {
         walk(absolute, relative);
       } else if (entry.isFile()) {
         files.push(normalizeRelativePath(relative));
       }
     }
+  }
+}
+
+function unlinkWorkspaceLink(workspacePath, linkPath) {
+  const target = resolveWorkspacePath(workspacePath, linkPath);
+  const parent = path.dirname(target);
+  const realRoot = fs.realpathSync(workspacePath);
+  const realParent = fs.realpathSync(parent);
+  if (!fs.lstatSync(target).isSymbolicLink()
+    || (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep))) {
+    throw new Error(`Unsafe mirror path: ${linkPath}`);
+  }
+  try {
+    fs.unlinkSync(target);
+  } catch (error) {
+    // Windows removes directory links and junctions with rmdir; the target is untouched.
+    if (process.platform !== 'win32' || !['EPERM', 'EISDIR', 'EACCES'].includes(error?.code)) throw error;
+    fs.rmdirSync(target);
   }
 }
 
@@ -1304,6 +1351,10 @@ function markMirrorDirty({ projectId, rootDir, reason = 'dirty_mirror' }) {
 }
 
 function verifyWorkspaceMatchesBaseline(workspacePath, baselineFiles = []) {
+  const workspace = listWorkspaceEntries(workspacePath);
+  if (workspace.links.length) {
+    return { ok: false, reason: 'mirror_symlink_unsupported', path: workspace.links[0] };
+  }
   const baselinePaths = new Set();
   for (const file of baselineFiles || []) {
     if (!file?.path) {
@@ -1321,7 +1372,7 @@ function verifyWorkspaceMatchesBaseline(workspacePath, baselineFiles = []) {
       return { ok: false, reason: 'workspace_mismatch', path: file.path };
     }
   }
-  for (const filePath of listWorkspaceFiles(workspacePath)) {
+  for (const filePath of workspace.files) {
     if (baselinePaths.has(filePath)) {
       continue;
     }

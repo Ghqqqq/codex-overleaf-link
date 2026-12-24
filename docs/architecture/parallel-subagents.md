@@ -80,6 +80,11 @@ A job contains `id`, `task`, nonempty `files`, and optional `title/readOnlyConte
 Accepted job IDs match `JOB_ID_PATTERN`: lowercase letters, digits, and hyphens, up to 32 characters.
 The parent first writes a temporary file, then renames it to `.json`; `intakeJobs` ignores `.tmp-` and previously read filenames.
 
+**Queue filesystem boundary.** The sandboxed parent and workers can replace any queue entry, while the Native Host that reads and writes the queue is not sandboxed. [subagentWorkspace](../../native-host/src/subagentWorkspace.js) routes host queue I/O through `assertQueueDirectory/assertQueueFile`: every component from the queue root to the parent directory must be a real directory rather than a link, the queue root's realpath must stay inside the workspace's and the parent's inside the queue root's, and an existing final entry must be a regular file.
+`atomicWrite` checks before writing an exclusive (`wx`) temporary file and again before the rename; a refusal removes the temporary file and throws. `appendLog` skips an unsafe target and opens with `O_NOFOLLOW` where the platform defines it. `readQueueFile` serves job and adoption reads with the same checks plus `O_NOFOLLOW` and `fstat`. `hasQueueDirectory` treats an absent `jobs/` or `adoptions/` directory as empty and throws for a linked or replaced one, which `pollOnce` reports through `recordFailure`.
+A linked job file receives a `rejected` receipt with reason `unsafe_job_file` without being read; a linked adoption request receives `invalid_adoption_file`. Refused result, `last-message.md`, adoption-result and `broker.json` writes follow the existing receipt-failure paths: a completion that cannot be recorded ends as `failed`, and a persistent refusal reaches `recordFailure` and `subagent_io_failed`. Refused log appends are skipped.
+`Known gap.` Each check and the following open or rename are separate system calls, and Node has no directory-handle-relative open, so an agent that swaps a directory for a link inside that window is not excluded; the recheck removes a temporary file that landed elsewhere before it is published under its final name. [mirrorWorkspace contracts](../../test/mirrorWorkspace.test.js) cover linked `results/` and `logs/` directories and a linked job file.
+
 **Rejected-receipt identity rules.** [subagentBroker.jobIdOrFallback](../../native-host/src/subagentBroker.js) reuses the original ID only if it matches `JOB_ID_PATTERN`. An invalid or missing ID falls back to a valid queue filename, without truncating and continuing to use the original value. If the filename is also invalid, `idFromFileName` generates a pattern-compliant random `rejected-` identifier.
 `writeResult` rechecks the same pattern before constructing a path, preventing an invalid identifier from entering a filename through rejection handling. Success, failure, cancellation, and ordinary rejection of a valid job keep the original ID; JSON receipts and events use the selected safe identifier.
 This constraint governs identifier-to-filename conversion. Filesystem identity, such as symlinks in declared files, and shared-directory permissions retain separate boundaries.
@@ -217,7 +222,7 @@ Returning restores input, focus, and scrolling. This navigation does not resume,
 
 ## 8. Change Routes and Verification Definitions
 
-The small release suite has no dedicated broker or child-history contract. A passing core suite does not establish these behaviors. When changing this domain, choose a short scenario that exercises the affected owner and its actual consumer; the following routes are maintenance guidance, not a mandatory release checklist.
+The small release suite keeps only the queue-link contract in [mirrorWorkspace](../../test/mirrorWorkspace.test.js); it has no broker scheduling or child-history contract. A passing core suite does not establish those behaviors. When changing this domain, choose a short scenario that exercises the affected owner and its actual consumer; the following routes are maintenance guidance, not a mandatory release checklist.
 
 | Change | Primary owner and required dependencies | Change-driven verification |
 |---|---|---|
