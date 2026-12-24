@@ -2368,3 +2368,32 @@ test('Native patches do not trim a shared low surrogate from the suffix', () => 
     assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
   }
 });
+
+test('focused source reads stay partial and missing targets require the ZIP fallback', async () => {
+  const run = require('../extension/src/content/runController');
+  const focusFiles = ['sections/intro.tex'];
+  const calls = [];
+  const page = { id: PROJECT, files: [
+    { path: 'main.tex', source: 'active-editor', content: 'Unrelated text' },
+    { path: focusFiles[0], source: 'overleaf-doc-fetch', content: 'Selected text' }
+  ], capabilities: { fullProjectSnapshot: false, skipped: [] } };
+  const full = { id: PROJECT, files: [], capabilities: { fullProjectSnapshot: true } };
+  const read = ordinaryRead => run.readProjectSnapshot({
+    projectId: PROJECT, focusFiles, ordinaryRead, sanitizeProject: value => value,
+    callPageBridge: async (method, params) => {
+      calls.push(params);
+      return params.zipOnly ? full : page;
+    }
+  });
+  const selected = await read(true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].allowZipFallback, false);
+  assert.deepEqual(selected.files.map(file => file.path), focusFiles);
+  assert.equal(selected.capabilities.fullProjectSnapshot, false);
+  assert.equal(run.shouldRestrictWritebackToFocus({ focusFiles, focusedPartialSnapshot: true }), true);
+  assert.equal(await read(false), full);
+  assert.equal(calls.length, 2);
+  page.files.pop();
+  assert.equal(await read(true), full);
+  assert.equal(calls.length, 4);
+});

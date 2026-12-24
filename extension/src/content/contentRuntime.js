@@ -31,7 +31,7 @@
   const PANEL_ID = 'codex-overleaf-panel';
   const LEGACY_STORAGE_KEY = 'codexOverleafPanelState';
   const RUN_PROJECT_SYNC_MAX_AGE_MS = 30000;
-  const RUN_SNAPSHOT_ZIP_TIMEOUT_MS = 30000;
+  const RUN_SNAPSHOT_ZIP_TIMEOUT_MS = 60000;
   const STREAM_RENDER_FLUSH_MS = 80;
   const REVIEWING_CONFIRM_TIMEOUT_MS = 120000;
   const STREAM_SAVE_DELAY_MS = 1000;
@@ -1537,7 +1537,7 @@
       renderSessionList();
       renderRunHistory();
       renderContextSelection();
-      scheduleMirrorPrefetch({ reason: 'cold-start', delayMs: 2500 });
+      // Defer ZIP prefetch until task input. The editor file tree still warms on idle.
       primeCodexOverleafSkillsCatalog().catch(() => { /* non-blocking */ });
       primeCodexLocalSkillsCatalog().catch(() => { /* retry through settings, slash, or submission */ });
     }
@@ -2349,6 +2349,7 @@
 
       let focusFiles = [...executionSnapshot.focusFiles];
       const mirrorOwner = currentRunView, mirrorRouteGeneration = spaRouteGeneration;
+      await awaitRunStep(settleMirrorPrefetchBeforeRun());
       const warmStart = await awaitRunStep(resolveWarmRunStart({ focusFiles, mode: submittedMode }));
       const mirrorFence = await awaitRunStep(writebackOrchestrator.refreshMirrorReuseFence(mirrorOwner.runProjectId, mirrorOwner.runAccountScopeId));
       let project = warmStart.project || null;
@@ -2360,7 +2361,8 @@
           title: tx('Syncing the Overleaf project to the local workspace.', '正在同步 Overleaf 项目到本地工作区。'),
           status: 'running'
         });
-        project = await awaitRunStep(getRunProjectSnapshot());
+        const ordinaryRead = !mirrorFence && !otWarmMirror.requiresMirrorResync(mirrorOwner.runProjectId, warmStart.mirrorStatus);
+        project = await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles, ordinaryRead));
         if (mirrorFence) {
           const assertCurrent = () => {
             throwIfRunCancellationRequested();
@@ -2546,7 +2548,7 @@
       if (!response.ok && ['mirror_stale', 'document_identity_mismatch'].includes(response.error?.code) && useExistingMirror) {
         appendRunEvent({ title: tr('warmMirrorStaleRetryTitle'), status: 'running' });
         const staleRetry = await awaitRunStep(prepareMirrorStaleRetry({
-          project: await awaitRunStep(getRunProjectSnapshot()),
+          project: await awaitRunStep(getRunProjectSnapshot(mirrorOwner.runProjectId, focusFiles, false)),
           focusFiles
         }));
         if (!staleRetry.ok) {
@@ -5930,11 +5932,12 @@
     };
   }
 
-  async function getRunProjectSnapshot(expectedProjectId = getCurrentProjectId()) {
+  async function getRunProjectSnapshot(expectedProjectId, focusFiles, ordinaryRead) {
     return runController.readProjectSnapshot({
       projectId: expectedProjectId,
       zipTimeoutMs: RUN_SNAPSHOT_ZIP_TIMEOUT_MS,
-      focusFiles: getActiveFocusFiles(),
+      focusFiles,
+      ordinaryRead,
       callPageBridge,
       sanitizeProject: sanitizeRunProjectSnapshot
     });

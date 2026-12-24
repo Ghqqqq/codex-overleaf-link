@@ -21,7 +21,7 @@
       && JSON.stringify(submitted.chatQuotes ?? []) === JSON.stringify(current.chatQuotes ?? []);
   }
 
-  async function readProjectSnapshot({ projectId, focusFiles = [], zipTimeoutMs, callPageBridge, sanitizeProject }) {
+  async function readProjectSnapshot({ projectId, focusFiles = [], ordinaryRead = false, zipTimeoutMs, callPageBridge, sanitizeProject }) {
     const read = async params => sanitizeProject(await callPageBridge('getProjectSnapshot', {
       projectId,
       force: true,
@@ -32,7 +32,26 @@
       focusFiles,
       ...params
     }), projectId);
-    const project = await read({ allowZipFallback: true, includeBinaryFiles: true, zipOnly: true, zipTimeoutMs });
+    // Only a literal, explicitly scoped text task may take the partial-snapshot path.
+    // Keep the original native partial sync, document checks and writeback scope.
+    if (ordinaryRead && focusFiles.length && focusFiles.every(path =>
+      ProjectFiles.normalizeSafeProjectPath(path) === path && ProjectFiles.isTextProjectPath(path))) {
+      const partial = await read({ requireFullProject: false, allowZipFallback: false,
+        includeBinaryFiles: false, restrictToRequestedPathsOnly: true, focusedTextRead: true });
+      if (partial?.id != null && partial.id !== projectId) return partial;
+      const caps = partial?.capabilities;
+      if (partial?.id === projectId && partial.ok !== false && caps?.fullProjectSnapshot === false &&
+          caps.pathIdentityComplete !== false && !caps.diagnostics?.enumerationTruncated &&
+          !caps.skipped?.length && Array.isArray(partial.files) &&
+          focusFiles.every(path => partial.files.some(file => file.path === path &&
+            (file.source === 'active-editor' || file.source === 'overleaf-doc-fetch') &&
+            ProjectFiles.isUsableProjectFileContent(file.content)))) {
+        const files = partial.files.filter(file => focusFiles.includes(file.path));
+        return { ...partial, files, activePath: focusFiles.includes(partial.activePath) ? partial.activePath : '',
+          capabilities: { ...caps, fullProjectSnapshot: false, contentComplete: false } };
+      }
+    }
+    const project = await read({ allowZipFallback: true, includeBinaryFiles: true, zipOnly: true, zipTimeoutMs, interactiveZip: ordinaryRead });
     if ((project?.id != null && project.id !== projectId) || project?.capabilities?.fullProjectSnapshot
       || project?.capabilities?.pathIdentityComplete === false) {
       return project;

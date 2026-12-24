@@ -826,8 +826,20 @@
     mirrorPrefetchState.projectId = projectId;
     mirrorPrefetchState.lastAttemptAt = now;
     const force = otResyncRequiredAt.has(projectId);
+    const owner = mirrorPrefetchState;
+    const ticket = { writing: false, retired: false };
+    owner.ticket = ticket;
     const inFlight = (async () => {
+      const hasFocus = () => Boolean(getState()?.session?.focusFiles?.length);
+      if (!force && hasFocus()) return { ok: false, skipped: true, reason: 'focused' };
+      const status = force ? null : await getMirrorFreshness();
+      if (ticket.retired || getCurrentRunView() || getCurrentProjectId() !== projectId || owner !== mirrorPrefetchState)
+        return { ok: false, skipped: true, reason: 'superseded' };
+      if (!force && (hasFocus() || (!status?.dirty && isMirrorReusable(status) && !requiresMirrorResync(projectId, status))))
+        return { ok: false, skipped: true, reason: 'focused_or_current' };
       const project = sanitizeRunProjectSnapshot(await callPageBridge('getProjectSnapshot', {
+        projectId,
+        interactiveZip: !force,
         force,
         maxAgeMs: force ? 0 : 30000,
         preferLightweight: false,
@@ -847,6 +859,10 @@
       if (otResyncRequiredAt.get(projectId) === Infinity) {
         return { ok: false, skipped: true, reason: 'ot_resync_required' };
       }
+      // Never let a speculative read overwrite a foreground run's newer local files.
+      if (ticket.retired || owner !== mirrorPrefetchState || getCurrentRunView() || (!force && hasFocus()))
+        return { ok: false, skipped: true, reason: 'superseded' };
+      ticket.writing = true;
       const response = await sendBackgroundNative({
         method: 'mirror.sync',
         params: {
@@ -896,6 +912,11 @@
       mirrorPrefetchState.timer = null;
     }
     if (!mirrorPrefetchState.inFlight) {
+      return;
+    }
+    const ticket = mirrorPrefetchState.ticket;
+    if (ticket && !ticket.writing) {
+      ticket.retired = true;
       return;
     }
     try {

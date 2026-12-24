@@ -7,7 +7,7 @@
 })(typeof window !== 'undefined' ? window : globalThis, function contextTrayFactory(ProjectFiles) {
   'use strict';
 
-  const DEFAULT_CONTEXT_EXACT_FILE_LIST_ZIP_TIMEOUT_MS = 30000;
+  const DEFAULT_CONTEXT_EXACT_FILE_LIST_ZIP_TIMEOUT_MS = 60000;
 
   // Destructuring defaults handle the "dep omitted" case. Production callers
   // always pass real functions; tests that exercise partial wiring can rely
@@ -209,9 +209,8 @@
         if (isExactContextFileListProject(contextProject)) {
           setContextSyncState('exact-ready');
           onProjectFilesReady(contextProject);
-        } else if (contextSyncState !== 'partial') {
-          setContextSyncState('exact-loading');
-          void enhanceContextFilesFromExactSnapshot({ loadId: contextLoadId });
+        } else if (contextSyncState !== 'partial' && contextSyncState !== 'exact-loading') {
+          setContextSyncState('tree-ready');
         }
         return;
       }
@@ -222,7 +221,7 @@
       list.textContent = '';
 
       try {
-        const project = await requestContextFiles({ force: Boolean(options.force) });
+        const project = await requestContextFiles({ force: Boolean(options.force), background: options.background });
         if (!project?.ok) {
           throw new Error(project?.error || project?.reason || tr('unknownReason'));
         }
@@ -230,10 +229,10 @@
           return;
         }
         contextProject = project;
-        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : 'exact-loading');
+        setContextSyncState(isExactContextFileListProject(project) ? 'exact-ready' : options.force ? 'exact-loading' : 'tree-ready');
         renderContextFiles(project);
         if (isExactContextFileListProject(project)) onProjectFilesReady(project);
-        if (!isExactContextFileListProject(project)) {
+        if (options.force && !isExactContextFileListProject(project)) {
           void enhanceContextFilesFromExactSnapshot({
             force: Boolean(options.force),
             loadId
@@ -248,7 +247,7 @@
       }
     }
 
-    async function requestContextFiles({ force = false } = {}) {
+    async function requestContextFiles({ force = false, background = false } = {}) {
       const project = await callPageBridge('getProjectFileList', {
         force,
         preferExact: false
@@ -261,6 +260,7 @@
       ) {
         return project;
       }
+      if (background && !force) return { ok: false, reason: tr('contextNoFiles') };
       return requestExactContextFiles({ force });
     }
 
@@ -271,6 +271,7 @@
         exactOnly: true,
         includeBinaryFiles: true,
         includeContent: false,
+        interactiveZip: !force,
         zipTimeoutMs: exactFileListZipTimeoutMs
       });
     }
@@ -748,6 +749,7 @@
       const copy = indicator?.querySelector('[data-context-sync-copy]');
       const stateKeys = {
         'tree-loading': 'contextSyncTreeLoading',
+        'tree-ready': 'contextSyncTreeReady',
         'exact-loading': 'contextSyncExactLoading',
         'exact-ready': 'contextSyncExactReady',
         partial: 'contextSyncPartial'

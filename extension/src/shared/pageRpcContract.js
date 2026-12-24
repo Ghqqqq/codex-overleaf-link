@@ -5,7 +5,7 @@
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
   'use strict';
 
-  var REVISION = '2026-12-14-v280-v60';
+  var REVISION = '2026-12-24-v280-zip';
   var METHODS = freezeCatalog({
     initializeCapability: entry('bridge.initialize', 'control', 'none', 'default', false, 'none'),
     probe: entry('bridge.probe', 'read', 'none', 'default', false, 'safe'),
@@ -75,8 +75,8 @@
     var timeoutClass = getMethod(name)?.timeoutClass || 'default';
     var defaults = {
       default: 8000,
-      snapshot: 70000,
-      file_list: 35000,
+      snapshot: 90000,
+      file_list: 75000,
       compile: 75000,
       lifecycle: 120000,
       writeback: 45000

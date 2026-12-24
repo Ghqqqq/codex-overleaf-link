@@ -257,6 +257,8 @@ test('edit then send before debounce: a full run sync restores observing and nor
   await Mirror.syncOverleafToMirror({ ...location, project: full });
   Object.assign(recent, status());
   await warm.resumeOtWarmMirror('run-settled');
+  assert.equal(warm.requiresMirrorResync(full.id), false);
+  recent.ageMs = mirrorHealth.MIRROR_REUSE_MAX_AGE_MS;
   assert.equal(warm.getCurrentOtStatus(), 'observing');
   warm.scheduleMirrorPrefetch({ delayMs: 1 });
   await tick(1);
@@ -397,4 +399,12 @@ test('a skipped OT hash mismatch blocks ordinary and focused reuse through unrel
   await Mirror.syncOverleafToMirror({ ...location, project: full });
   Object.assign(recent, status());
   assert.equal((await warm.resolveWarmRunStart()).useExistingMirror, true);
+});
+
+test('normal composer prefetch avoids a full ZIP while a complete mirror remains reusable', async context => {
+  const { warm, recent, tick, prefetches } = await warmFixture(context);
+  assert.equal(mirrorHealth.classifyMirrorHealth(recent).reusable, true);
+  warm.scheduleMirrorPrefetch({ reason: 'composer-input', delayMs: 1 });
+  await tick(1);
+  assert.equal(prefetches.length, 0);
 });

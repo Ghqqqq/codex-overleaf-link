@@ -249,6 +249,7 @@
     getReferenceProjectSnapshot: params => referenceProjects.readProject(params),
     cancelReferenceRead: params => referenceProjects.cancelRead(params),
     invalidateProjectSnapshot(params) {
+      snapshotRouter.invalidateCache();
       projectSnapshotBridge.invalidateProjectSnapshot(params);
       return { ok: true };
     },
