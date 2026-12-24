@@ -103,6 +103,7 @@ function formatProjectLocationCitationRules() {
     '- In any user-visible output, cite project locations using only Overleaf project-relative paths from the project file inventory below.',
     '- Use path:LINE[:COLUMN] (for example, path/to/file.tex:12:3).',
     '- Do not cite local absolute paths, temporary workspace paths, file:// URLs, or markdown links to local files.',
+    '- For a specific sentence in LaTeX prose, prefer path:LINE:COLUMN at the start of that sentence in the current source. Count lines and UTF-16 columns from 1, including indentation and LaTeX commands. If the column is uncertain, use the line and a short distinctive verbatim quotation beside it. Never guess a position.',
     '- If a line number is uncertain, cite only the project-relative file path.'
   ].join('\n');
 }

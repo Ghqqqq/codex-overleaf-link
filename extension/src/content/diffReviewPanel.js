@@ -120,7 +120,7 @@
         jumpHunkBtn.setAttribute('aria-label', tr('diffHunkJump'));
         acceptHunkBtn.addEventListener('click', () => decideHunkChange(reviewHunk, true));
         rejectHunkBtn.addEventListener('click', () => decideHunkChange(reviewHunk, false));
-        jumpHunkBtn.addEventListener('click', () => jumpToHunk(reviewHunk));
+        jumpHunkBtn.addEventListener('click', event => jumpToHunk(reviewHunk, event.shiftKey));
         actions.replaceChildren(acceptHunkBtn, rejectHunkBtn, jumpHunkBtn);
       }
 
@@ -237,7 +237,7 @@
         };
       }
 
-      async function jumpToHunk(reviewHunk) {
+      async function jumpToHunk(reviewHunk, originalRange = false) {
         if (!reviewHunk) {
           return;
         }
@@ -249,6 +249,9 @@
             path,
             from,
             to,
+            sentenceJump: !originalRange && Number.isInteger(reviewHunk.sentenceAnchor),
+            sentenceAnchor: reviewHunk.sentenceAnchor,
+            sentenceLast: reviewHunk.sentenceLast,
             runProjectId: getCurrentProjectId()
           });
           if (result?.ok === false) {

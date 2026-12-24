@@ -2368,3 +2368,27 @@ test('Native patches do not trim a shared low surrogate from the suffix', () => 
     assert.equal(before.slice(0, patch.from) + patch.insert + before.slice(patch.to), after);
   }
 });
+
+test('sentence navigation respects quoted targets, raw line selection and review patch offsets', () => {
+  const { resolveJumpToPositionRange } = require('../extension/src/page/textCoordinates');
+  const { buildReviewModel, buildAcceptedSyncChanges } = require('../extension/src/content/reviewHunks');
+  const path = 'paper.tex';
+  const target = 'See Eq. (3) and $x = 0.1$ for details.';
+  const source = 'Introductory sentence. ' + target + ' Next sentence.';
+  const jump = options => {
+    const range = resolveJumpToPositionRange({ sentenceJump: true, ...options }, source, path);
+    assert.equal(range.ok, true);
+    return source.slice(range.from, range.to);
+  };
+  assert.equal(jump({ line: 1, column: source.indexOf('Eq.') + 1 }), target);
+  assert.equal(jump({ line: 1, selectLine: true, sentenceQuotes: ['for details'] }), target);
+  assert.equal(jump({ line: 1, selectLine: true }), '');
+  assert.equal(jump({ line: 1, selectLine: true, sentenceJump: false }), source);
+
+  const patch = { from: 0, to: source.length, expected: source, insert: source.replace('0.1', '0.2') };
+  const changes = [{ type: 'write', path, patches: [patch] }];
+  const [hunk] = buildReviewModel(changes).hunks;
+  assert.equal(jump({ ...hunk, from: hunk.startOffset, to: hunk.endOffset }), target);
+  const [accepted] = buildAcceptedSyncChanges(changes, { [hunk.decisionKey]: 'accepted' });
+  assert.deepEqual(accepted.patches, [patch]);
+});

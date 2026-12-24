@@ -7,6 +7,15 @@
 })(typeof window !== 'undefined' ? window : globalThis, function reviewHunksFactory() {
   'use strict';
 
+  function sentenceOffsets({ expected, insert, from, to }) {
+    if (expected.length !== to-from || expected === insert) return {};
+    let prefix = 0, suffix = 0;
+    const n = Math.min(expected.length, insert.length);
+    while (prefix < n && expected[prefix] === insert[prefix]) prefix++;
+    while (suffix < n-prefix && expected[expected.length-1-suffix] === insert[insert.length-1-suffix]) suffix++;
+    return { sentenceAnchor: from + prefix, sentenceLast: to - suffix };
+  }
+
   function buildReviewModel(syncChanges = [], options = {}) {
     const files = [];
     const hunks = [];
@@ -36,6 +45,7 @@
             patchIndexes: [patchIndex],
             startOffset: patch.from,
             endOffset: patch.to,
+            ...sentenceOffsets(patch),
             startLine: getPatchStartLine(change, patchIndex),
             lineCount: getPatchLineCount(patch),
             canApplyIndependently: true,

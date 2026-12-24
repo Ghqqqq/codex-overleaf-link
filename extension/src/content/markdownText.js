@@ -287,6 +287,26 @@
     };
   }
 
+  function nearbySentenceQuotes(button) {
+    // Keep matching local to the clicked citation, including when links are grouped.
+    const link = button.closest?.(".codex-line-reference-group") || button;
+    const out = [];
+    for (const step of ["nextSibling", "previousSibling"]) {
+      let node = link[step], remaining = 480;
+      for (let n = 0; node && n < 6 && remaining > 0; n++, node = node[step]) {
+        if (node.matches?.(".codex-line-reference,.codex-line-reference-group,br,p,li,div") ||
+            node.querySelector?.(".codex-line-reference")) break;
+        const value = String(node.textContent || "");
+        const part = step === "nextSibling" ? value.slice(0, remaining) : value.slice(-remaining);
+        remaining -= value.length;
+        if (node.matches?.("code,q,em,strong") && value.length <= 320) out.push(value.trim());
+        for (const match of part.matchAll(/“([^”\n]{4,320})”|"([^"\n]{4,320})"|「([^」\n]{4,320})」/g))
+          out.push((match[1] || match[2] || match[3]).trim());
+      }
+    }
+    return out.slice(0,6);
+  }
+
   function createLineReferenceButton(reference) {
     const button = document.createElement('button');
     button.className = 'codex-line-reference';
@@ -306,21 +326,24 @@
       ? `Open ${reference.path} line ${reference.line} column ${reference.column}`
       : `Open ${reference.path} line ${reference.line}`;
     button.setAttribute('aria-label', ariaLabel);
-    button.title = ariaLabel;
+    const jumpTitle = ariaLabel + tx(' · Shift-click to select the original line range', ' · 按住 Shift 点击可选中原行范围');
+    button.title = jumpTitle;
     button.addEventListener('click', async event => {
       event?.preventDefault?.();
       event?.stopPropagation?.();
       const params = {
         path: reference.path,
         line: reference.line,
+        sentenceJump: !event?.shiftKey,
+        sentenceQuotes: event?.shiftKey ? [] : nearbySentenceQuotes(button),
         selectLine: !reference.column
       };
       if (reference.endLine) {
         params.endLine = reference.endLine;
         params.selectLine = true;
       } else if (reference.column) {
-        params.column = reference.column;
-        params.selectLine = false;
+        if (!event?.shiftKey) params.column = reference.column;
+        params.selectLine = Boolean(event?.shiftKey);
       }
       button.disabled = true;
       button.dataset.status = 'pending';
@@ -335,7 +358,7 @@
           return;
         }
         delete button.dataset.status;
-        button.title = ariaLabel;
+        button.title = jumpTitle;
       } catch (_error) {
         button.dataset.status = 'failed';
         button.title = tx('Could not open that referenced line.', '无法打开引用的行。');

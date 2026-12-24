@@ -42,6 +42,8 @@ With Track on, each rewritten sentence becomes one tracked change and small fixe
 
 Attach project files with `@` or **＋**, add `@compile-log` for a compile problem, or select lines in the editor and choose **Add to Chat** to reference them as a range such as `main.tex:22-24`. **Edit Selection** limits the edit to the selected text. PDFs and images can be attached for Codex to read; they are never added to the project. The line above the composer shows what Codex will read next: the current file, the selected files, or the whole project.
 
+Click a source citation with a column number to select the surrounding sentence in prose. A unique nearby quote can resolve a line-only citation. Shift-click to select the original line or range.
+
 Up to five project files stay attached across turns. Attachments are limited to 8 per turn, 12 MiB each and 32 MiB in total.
 
 <p align="center">
