@@ -9,7 +9,7 @@ const { setImmediate: nextTick } = require('node:timers/promises');
 const { fakeProcess } = require('./helpers/nativeProcessFixture');
 const {
   MAX_NATIVE_INPUT_MESSAGE_BYTES, MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
-  decodeFrames, encodeMessage
+  createFrameDecoder, decodeFrames, encodeMessage
 } = require('../native-host/src/nativeMessaging');
 const { encodeOutputFrame } = require('../native-host/src/nativeTransportEnvelope');
 
@@ -29,6 +29,49 @@ test('malformed and oversized frames fail before an invalid message reaches its 
   const oversized = Buffer.alloc(4); oversized.writeUInt32LE(MAX_NATIVE_INPUT_MESSAGE_BYTES + 1);
   assert.throws(() => decodeFrames(oversized));
   assert.throws(() => encodeMessage({ value: 'x'.repeat(MAX_NATIVE_OUTPUT_MESSAGE_BYTES + 1) }));
+});
+
+function bootNativeIndex() {
+  const received = [], written = [], host = new EventEmitter();
+  Object.assign(host, { env: {}, stdin: new EventEmitter(), exit() {}, stdout: Object.assign(new EventEmitter(), {
+    write(frame) { written.push(...decodeFrames(frame).messages); return true; } }) });
+  const dependencies = {
+    './nativeMessaging': { createFrameDecoder },
+    './nativeTransportEnvelope': { encodeOutputFrame },
+    './debugLog': { logDebug() {} },
+    './taskRunner': { handleRequest(message) { received.push(message); return new Promise(() => {}); } },
+    './taskRunnerRuntime': {},
+    './updateManager': { isUpdateMethod: () => false, assertBootstrapBusinessAvailable() {} },
+    './nativeEnvironment': { buildNativeRuntimeEnv: () => ({}), summarizeNativeEnvironment: () => ({}) }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../native-host/src/index.js'), 'utf8'),
+    { process: host, require: name => dependencies[name], setTimeout, clearTimeout });
+  return { send: chunk => host.stdin.emit('data', chunk), received, written };
+}
+
+test('Native stdin delivers identical requests for any chunking and recovers after an invalid frame', () => {
+  const requests = [{ id: 'unicode', method: 'bridge.ping', params: { text: '正文🙂' } },
+    { id: 'empty', method: 'bridge.ping', params: { text: '' } },
+    { id: 'large', method: 'bridge.ping', params: { text: 'x'.repeat(70000) } }];
+  const stream = Buffer.concat(requests.map(encodeMessage));
+  // One chunk with every frame, single bytes, header splits, and chunks spanning frame boundaries.
+  for (const sizes of [[stream.length], [1], [2, 3], [7, 65536, 1, 4096]]) {
+    const host = bootNativeIndex();
+    for (let offset = 0, index = 0; offset < stream.length; offset += sizes[index++ % sizes.length]) {
+      host.send(stream.subarray(offset, offset + sizes[index % sizes.length]));
+    }
+    assert.deepEqual(host.received, requests, `chunk sizes ${sizes}`);
+    assert.deepEqual(host.written, []);
+  }
+  const host = bootNativeIndex(), malformed = Buffer.from('\x04\x00\x00\x00oops', 'latin1');
+  const oversized = Buffer.alloc(4); oversized.writeUInt32LE(MAX_NATIVE_INPUT_MESSAGE_BYTES + 1);
+  for (const invalid of [malformed, oversized]) {
+    host.send(invalid.subarray(0, 2)); host.send(invalid.subarray(2));
+    host.send(encodeMessage(requests[0]));
+  }
+  assert.deepEqual(host.written.map(response => [response.ok, response.error.code]),
+    [[false, 'invalid_native_message'], [false, 'invalid_native_message']]);
+  assert.deepEqual(host.received, [requests[0], requests[0]]);
 });
 
 test('an oversized response preserves request identity and reports failure in a receivable frame', () => {
@@ -256,7 +299,8 @@ test('fatal Native events quarantine before abort, await cleanup, and exit withi
       Object.assign(host, { env: {}, stdin: new EventEmitter(), stdout: new EventEmitter(),
         exit: code => calls.push(['exit', code]) });
       const dependencies = {
-        './nativeTransportEnvelope': { decodeInputFrames: decodeFrames, encodeOutputFrame },
+        './nativeMessaging': { createFrameDecoder },
+        './nativeTransportEnvelope': { encodeOutputFrame },
         './debugLog': { logDebug() {} },
         './taskRunner': { handleRequest() {} },
         './taskRunnerRuntime': {

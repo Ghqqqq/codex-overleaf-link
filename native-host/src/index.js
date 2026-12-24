@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 
-const { decodeInputFrames, encodeOutputFrame } = require('./nativeTransportEnvelope');
+const { createFrameDecoder } = require('./nativeMessaging');
+const { encodeOutputFrame } = require('./nativeTransportEnvelope');
 const { logDebug } = require('./debugLog');
 const { handleRequest } = require('./taskRunner');
 const { abortAllActiveOperations, quarantineActiveOperations, getActiveNativeWorkState } = require('./taskRunnerRuntime');
 const { handleUpdateRequest, isUpdateMethod, assertBootstrapBusinessAvailable } = require('./updateManager');
 const { buildNativeRuntimeEnv, summarizeNativeEnvironment } = require('./nativeEnvironment');
 
-let buffered = Buffer.alloc(0);
+const inputFrames = createFrameDecoder();
 let stdoutUnavailable = false;
 let nativeDisconnectHandled = false;
 let fatalShutdownStarted = false;
@@ -18,13 +19,11 @@ Object.assign(process.env, runtimeEnv);
 logDebug('environment.ready', summarizeNativeEnvironment(runtimeEnv));
 
 process.stdin.on('data', chunk => {
-  logDebug('stdin.data', { bytes: chunk.length, bufferedBytes: buffered.length });
-  buffered = Buffer.concat([buffered, chunk]);
-
-  let decoded;
+  let messages;
   try {
-    decoded = decodeInputFrames(buffered);
+    messages = inputFrames.push(chunk);
   } catch (error) {
+    // The decoder has already discarded its buffered input.
     writeResponse({
       ok: false,
       error: {
@@ -32,12 +31,10 @@ process.stdin.on('data', chunk => {
         message: error.message
       }
     });
-    buffered = Buffer.alloc(0);
     return;
   }
 
-  buffered = decoded.remainder;
-  for (const message of decoded.messages) {
+  for (const message of messages) {
     handleDecodedMessage(message);
   }
 });
@@ -141,7 +138,6 @@ function writeResponse(response) {
     return false;
   }
   const frame = encodeOutputFrame(response);
-  logDebug('stdout.write', { bytes: frame.length, ok: response?.ok, code: response?.error?.code });
   try {
     process.stdout.write(frame, error => {
       if (!error) return;
