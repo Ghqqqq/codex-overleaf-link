@@ -834,9 +834,9 @@
     mirrorPrefetchState.lastAttemptAt = now;
     const inFlight = (async () => {
       if (!force) {
-        // Skip only on positive evidence of a current mirror. A null status (reuse fence
-        // or failed status read) proves nothing, so the prefetch still runs.
-        const mirrorStatus = await getMirrorFreshness({ reportBlocked: true });
+        // Skip only on positive evidence of a current mirror or on a reuse fence. A null
+        // status (failed status read) proves nothing, so the prefetch still runs.
+        const mirrorStatus = await getMirrorFreshness({ reportBlocked: true, reportFenced: true });
         if (mirrorStatus?.blocked) {
           // The compatibility gate already showed its guidance; retain the error instead of
           // downloading a ZIP that mirror.sync would reject with the same guidance.
@@ -849,6 +849,11 @@
         }
         if (otResyncRequiredAt.get(projectId) === Infinity) {
           return { ok: false, skipped: true, reason: 'ot_resync_required' };
+        }
+        if (mirrorStatus?.fenced) {
+          // A fenced run never reuses the mirror, and a plain prefetch sync cannot clear the
+          // fence: only a full sync under that fence (settleFullMirrorSync) can. Not an error.
+          return { ok: false, skipped: true, reason: 'mirror_reuse_fenced' };
         }
         if (mirrorStatus && !mirrorStatus.dirty && isMirrorReusable(mirrorStatus)
           && !requiresMirrorResync(projectId, mirrorStatus)) {

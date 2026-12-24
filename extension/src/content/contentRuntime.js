@@ -2505,7 +2505,8 @@
         chatQuotes: executionSnapshot.chatQuotes,
         project,
         rules: getGovernanceRulesForCurrentProject(),
-        useExistingMirror
+        useExistingMirror,
+        ...captureRunOwnership()
       }));
       if (sensitiveFindings.blocked) {
         await finalizeAuditRecord(runAuditDraft, {
@@ -2561,7 +2562,8 @@
         otWarmStart = false;
         restrictToFocusFiles = staleRetry.restrictToFocusFiles;
         const retryFindings = await awaitRunStep(runSensitivePreflight({
-          task, chatQuotes: executionSnapshot.chatQuotes, project, rules: getGovernanceRulesForCurrentProject(), useExistingMirror: false
+          task, chatQuotes: executionSnapshot.chatQuotes, project, rules: getGovernanceRulesForCurrentProject(), useExistingMirror: false,
+          ...captureRunOwnership()
         }));
         if (retryFindings.blocked) {
           await finalizeAuditRecord(runAuditDraft, {
@@ -3675,6 +3677,15 @@
     return error;
   }
 
+  // awaitRunStep stops waiting on Stop, but the wrapped work continues. Work
+  // that reports into the global current run view checks this owner first.
+  function captureRunOwnership() {
+    const owner = currentRunView, signal = runCancellationController?.signal;
+    const isCurrent = () => Boolean(owner) && owner === currentRunView && !signal?.aborted && !runCancellationRequested
+      && owner.runProjectId === getCurrentProjectId() && owner.runAccountScopeId === cachedAccountScopeId;
+    return { signal, isCurrent, assertCurrent: () => { if (!isCurrent()) throw createRunCancellationError(); } };
+  }
+
   function awaitRunStep(value) {
     const signal = runCancellationController?.signal;
     if (!signal) return Promise.resolve(value);
@@ -4290,6 +4301,9 @@
     ).filter(file => file.selectable !== false && file.kind !== 'binary');
     if (!files.length) {
       ensureContextFilesForAtMenu();
+    } else {
+      // The background prefetch stops at the page tree; @ use completes it from the exact list.
+      contextTrayController.ensureExactContextFiles()?.then(refreshActiveAtFileMenu);
     }
     const entries = [];
     if ('@compile-log'.includes(query) || 'compile-log'.includes(query)) {
@@ -4355,14 +4369,18 @@
     // renders no menu — a later tray load repopulates the same source.
     Promise.resolve(loadContextFiles({})).then(() => {
       atMenuFilesLoad = 'done';
-      const menu = panel?.querySelector('[data-slash-menu]');
-      const input = panel?.querySelector('[data-task]');
-      // Re-render only an ACTIVE menu for a focused input — never re-open a
-      // menu the user dismissed or walked away from.
-      if (menu && !menu.hidden && document.activeElement === input && getAtFileTrigger()) {
-        updateSlashMenuForTaskInput();
-      }
+      refreshActiveAtFileMenu();
     });
+  }
+
+  function refreshActiveAtFileMenu() {
+    const menu = panel?.querySelector('[data-slash-menu]');
+    const input = panel?.querySelector('[data-task]');
+    // Re-render only an ACTIVE menu for a focused input — never re-open a
+    // menu the user dismissed or walked away from.
+    if (menu && !menu.hidden && document.activeElement === input && getAtFileTrigger()) {
+      updateSlashMenuForTaskInput();
+    }
   }
 
   function applyAtFileSelection(command) {
@@ -5993,8 +6011,11 @@
 
   async function getMirrorFreshness(options = {}) {
     const projectId = getCurrentProjectId(), accountScopeId = cachedAccountScopeId;
-    if (await writebackOrchestrator.refreshMirrorReuseFence(projectId, accountScopeId)) return null;
-    if (getCurrentProjectId() !== projectId || cachedAccountScopeId !== accountScopeId) return null;
+    const isSameScope = () => getCurrentProjectId() === projectId && cachedAccountScopeId === accountScopeId;
+    // Prefetch distinguishes a reuse fence from an unknown status; other callers keep null.
+    const fenced = () => options.reportFenced && isSameScope() ? { fenced: true } : null;
+    if (await writebackOrchestrator.refreshMirrorReuseFence(projectId, accountScopeId)) return fenced();
+    if (!isSameScope()) return null;
     try {
       const response = await sendBackgroundNative({
         method: 'mirror.status',
@@ -6005,7 +6026,8 @@
         return { blocked: true, error: response.error };
       }
       const fence = await writebackOrchestrator.refreshMirrorReuseFence(projectId, accountScopeId);
-      if (response?.ok && !fence && getCurrentProjectId() === projectId && cachedAccountScopeId === accountScopeId) {
+      if (fence) return fenced();
+      if (response?.ok && isSameScope()) {
         return response.result;
       }
     } catch (error) { /* fall through */ }
@@ -7848,7 +7870,8 @@
     const activeSession = typeof getActiveSession === 'function' ? getActiveSession(state) : null;
     addFiles(currentRunView?.projectFiles);
     addFiles(activeSession?.projectReferenceFiles);
-    // ContextTray owns the exact, background-prefetched project file list.
+    // ContextTray owns the project file list: the background-prefetched page
+    // tree, completed by the exact list after explicit tray or @ use.
     // Warm-mirror runs intentionally carry only the active/focused overlay, so
     // omitting this inventory makes valid references to every other project
     // file render as plain text.
