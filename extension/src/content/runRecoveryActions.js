@@ -20,11 +20,16 @@
     const document = deps.document || globalThis.document;
     const window = deps.window || globalThis.window;
 
+  // Antigravity and custom-provider codes join only when resending the same
+  // task is the documented next step (wait, shrink the message, or switch
+  // model); sign-in, key, model ID and protocol fixes stay in Settings.
   const RETRYABLE_FAILURE_CODES = new Set([
     'native_request_failed', 'codex_timeout', 'codex_no_usable_result',
     'codex_output_limit', 'codex_context_limit', 'stale_source_changed', 'patch_anchor_not_found',
     'target_editor_not_ready', 'write_timeout', 'partial_write_needs_review',
-    'write_operation_failed'
+    'write_operation_failed',
+    'antigravity_rate_limited', 'antigravity_prompt_too_large', 'antigravity_runtime_error',
+    'provider_rate_limited', 'provider_quota_exceeded', 'provider_connection_timeout'
   ]);
   const NATIVE_SETUP_FAILURE_CODES = new Set([
     'native_bridge_unavailable', 'native_protocol_incompatible'
