@@ -300,8 +300,19 @@
     };
   }
 
+  // The Undo save check runs inside the Reject RPC, so the review deadline
+  // still bounds it. Like the forward save check, it starts at most three
+  // cache-busted server ZIP exports, each bounded by 30 s, and none with less
+  // than 1 s left; the check as a whole allows two full-length reads. The
+  // growing waits give a small project about 8 s to persist a late save.
+  const UNDO_SAVE_CHECK_TIMEOUT_MS = 60000;
+  const SAVE_CHECK_ZIP_TIMEOUT_MS = 30000;
+  const SAVE_CHECK_MIN_READ_MS = 1000;
+  const SAVE_CHECK_RETRY_DELAYS_MS = [2000, 5000];
+  const SAVE_CHECK_MAX_READS = SAVE_CHECK_RETRY_DELAYS_MS.length + 1;
+
   async function confirmReviewWriteback({ params, result, readSnapshot, getProjectId, delay,
-    now = Date.now, timeoutMs = 45000 }) {
+    now = Date.now, timeoutMs = UNDO_SAVE_CHECK_TIMEOUT_MS }) {
     if (result?.ok !== true || result.skipped?.length) return result;
     const expected = new Map((params.expectedFiles || [])
       .filter(file => file?.path && typeof file.content === 'string').map(file => [file.path, file.content]));
@@ -313,34 +324,44 @@
     }
     const deadline = Math.min(now() + Math.max(0, timeoutMs), params.deadlineAt == null ? Infinity
       : Number.isFinite(params.deadlineAt) ? params.deadlineAt : now());
-    let attempts = 0;
+    let attempts = 0, reads = 0;
+    // Only a snapshot accepted before the deadline narrows this list.
+    let unconfirmed = Array.from(expected.keys());
     if (expected.size && typeof readSnapshot === 'function') {
-      do {
-        if (now() >= deadline || params.reviewGuard?.() || !params.runProjectId || getProjectId() !== params.runProjectId) break;
+      while (reads < SAVE_CHECK_MAX_READS) {
+        if (deadline - now() < SAVE_CHECK_MIN_READ_MS || params.reviewGuard?.() || !params.runProjectId
+          || getProjectId() !== params.runProjectId) break;
         try {
-          const read = () => readSnapshot({ force: true, maxAgeMs: 0,
-            zipTimeoutMs: Math.max(1, Math.min(8000, deadline - now())) });
+          const saveCheckId = 'undo-' + now() + '-' + reads++ + '-' + Math.random().toString(36).slice(2, 8);
+          const read = () => readSnapshot({ force: true, maxAgeMs: 0, serverOnly: true, saveCheckId,
+            zipTimeoutMs: Math.max(1, Math.min(SAVE_CHECK_ZIP_TIMEOUT_MS, deadline - now())) });
           const snapshot = params.reviewAwait ? await params.reviewAwait(read) : await read();
           attempts++;
           if (now() >= deadline || params.reviewGuard?.() || getProjectId() !== params.runProjectId) break;
-          if (snapshot?.ok === true && Array.from(expected).every(([path, content]) =>
-            snapshot.files?.some(file => file.path === path && file.source === 'overleaf-zip'
-              && file.content === content))) {
-            return { ...result, saveVerification: { ok: true, state: 'verified_saved',
-              source: 'overleaf-zip', attempts } };
+          if (snapshot?.ok === true) {
+            unconfirmed = Array.from(expected).filter(([path, content]) => !snapshot.files?.some(file =>
+              file.path === path && file.source === 'overleaf-zip' && file.content === content)).map(([path]) => path);
+            if (!unconfirmed.length) {
+              return { ...result, saveVerification: { ok: true, state: 'verified_saved',
+                source: 'overleaf-zip', attempts } };
+            }
           }
         } catch (_error) { /* A transient download failure grants no save proof. */ }
-        if (now() >= deadline) break;
-        await delay(Math.min(300, deadline - now()));
-      } while (now() < deadline);
+        if (reads >= SAVE_CHECK_MAX_READS || now() >= deadline) break;
+        // Give Overleaf time to persist before the next export.
+        await delay(Math.min(SAVE_CHECK_RETRY_DELAYS_MS[reads - 1], deadline - now()));
+      }
     }
     const reason = 'Undo changed the editor, but its saved server content could not be confirmed. Keep this page open and check Overleaf before retrying.';
+    // One entry per unconfirmed path keeps each file's recovery material; a
+    // path-less entry stays global when no expected file was named.
+    const unverified = path => ({ trackedChange: { path },
+      result: { ok: false, code: 'undo_not_verified', reason, failure: {
+        code: 'undo_not_verified', stage: 'verification', severity: 'needs_review',
+        terminalState: 'needs_review', changedDocument: true, retryable: true, userMessage: reason
+      } } });
     return { ...result, ok: false, saveVerification: { ok: false, state: 'unknown_timeout', attempts },
-      skipped: [...(result.skipped || []), { trackedChange: { path: expected.keys().next().value || '' },
-        result: { ok: false, code: 'undo_not_verified', reason, failure: {
-          code: 'undo_not_verified', stage: 'verification', severity: 'needs_review',
-          terminalState: 'needs_review', changedDocument: true, retryable: true, userMessage: reason
-        } } }] };
+      skipped: [...(result.skipped || []), ...(unconfirmed.length ? unconfirmed : ['']).map(unverified)] };
   }
 
   const api = { create, confirmReviewWriteback };
