@@ -630,7 +630,7 @@ test('combined inverses map across edits between successful entries or visibly w
   }
 });
 
-test('two-file write, server save verification and persisted Undo restore all original bytes including an empty file', async t => {
+test('two-file write, server save verification and persisted Undo restore and save-check all original bytes including an empty file', async t => {
   const initial = { 'main.tex': 'Original 正文\n', 'nested/empty.tex': '' }, h = harness(t, initial);
   const before = h.snapshot();
   h.files.set('nested/empty.tex', 'collaborator content');
@@ -654,6 +654,55 @@ test('two-file write, server save verification and persisted Undo restore all or
   const undone = await h.apply(checkpoint.undoBaseFiles, restored.operations, { reviewingPolicy: 'no-trace-undo' });
   assert.equal(undone.ok, true, JSON.stringify(undone));
   assert.deepEqual(Object.fromEntries(h.files), initial);
+
+  // Undo's save check: a large project's server ZIP takes 12 s to build, a
+  // small one's 0.5 s. Either way at most three exports are started. `server`
+  // gives the saved files, or a function of the time elapsed when a read starts.
+  const SaveState = require('../extension/src/page/saveState');
+  const preImages = Object.entries(initial).map(([path, content]) => ({ path, content }));
+  const run = { ...checkpoint, undoExpectedFiles: preImages };
+  const saveCheck = async (server, readMs) => {
+    const reads = [], started = Date.now();
+    const checked = await SaveState.confirmReviewWriteback({ params: { runProjectId: PROJECT, expectedFiles: preImages },
+      result: undone, getProjectId: () => PROJECT, delay: async ms => h.advance(ms),
+      readSnapshot: async options => {
+        reads.push(options);
+        const files = typeof server === 'function' ? server(Date.now() - started) : server;
+        h.advance(Math.min(readMs, options.zipTimeoutMs));
+        return options.zipTimeoutMs < readMs ? { ok: false, reason: 'Overleaf ZIP download timed out' } : { ok: true,
+          files: Object.entries(files).map(([path, content]) => ({ path, content, source: 'overleaf-zip' })) };
+      } });
+    assert.ok(reads.length && reads.length <= 3, 'at most three server ZIP exports per Undo save check');
+    assert.ok(reads.every(read => read.serverOnly === true && read.zipTimeoutMs <= 30000));
+    assert.equal(new Set(reads.map(read => read.saveCheckId)).size, reads.length, 'every read is cache-busted');
+    assert.ok(Date.now() - started <= 60000, 'the Undo save check stays bounded');
+    const progressed = Undo.advanceUndoCheckpoint(run, checked,
+      file => Settlement.isUndoVerifiedContentMatching({ undoExpectedFiles: [file] }, checked));
+    return { checked, reads: reads.length, kept: progressed.undoExpectedFiles.map(file => file.path) };
+  };
+  const saved = await saveCheck(initial, 12000);
+  assert.equal(saved.checked.saveVerification.state, 'verified_saved');
+  assert.deepEqual(saved.kept, [], 'confirmed Undo consumes both files');
+  const written = Object.fromEntries(Object.entries(initial).map(([path, content]) => [path, content + '% unique edit\n']));
+  const late = await saveCheck(elapsed => elapsed >= 7000 ? initial : written, 500);
+  assert.equal(late.reads, 3);
+  assert.equal(late.checked.saveVerification.state, 'verified_saved', 'the third read catches a save 7 s late');
+  assert.deepEqual(late.kept, []);
+  for (const [server, unconfirmed] of [[written, Object.keys(initial)],
+    [{ ...written, 'main.tex': initial['main.tex'] }, ['nested/empty.tex']]]) {
+    const { checked, reads, kept } = await saveCheck(server, 500);
+    assert.equal(reads, 3, 'a mismatching server stops at the read cap, not the deadline');
+    assert.equal(checked.ok, false);
+    assert.deepEqual(checked.skipped.map(entry => [entry.trackedChange.path, entry.result.failure.code]),
+      unconfirmed.map(path => [path, 'undo_not_verified']));
+    assert.deepEqual(kept, unconfirmed, 'each unconfirmed file keeps its recovery material');
+  }
+  let lateReads = 0;
+  const expired = await SaveState.confirmReviewWriteback({ result: undone, getProjectId: () => PROJECT, delay: async () => {},
+    params: { runProjectId: PROJECT, expectedFiles: preImages, deadlineAt: Date.now() + 500 },
+    readSnapshot: async () => { lateReads++; return { ok: false }; } });
+  assert.equal(lateReads, 0, 'no export starts with under 1 s left');
+  assert.deepEqual(expired.skipped.map(entry => entry.trackedChange.path), Object.keys(initial), 'no read reports every file');
 });
 
 test('line-ending conversion still writes and undoes the exact editor bytes', async t => {
