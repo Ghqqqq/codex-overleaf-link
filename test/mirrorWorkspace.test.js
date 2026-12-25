@@ -84,6 +84,85 @@ test('an agent-created link is withheld, never followed, and unlinked by the nex
     [[], [['Sections', 'mirror_symlink_unsupported']]]);
 });
 
+test('a backslash name never aliases a path through a link; it is reported unread and cleared by a full sync', { skip: process.platform === 'win32' && 'POSIX names only' }, async context => {
+  const location = workspace(context);
+  const outside = outsideDirectory(context);
+  fs.writeFileSync(path.join(outside, 'fig.tex'), 'outside');
+  const project = { files: [{ path: 'main.tex', content: 'a' }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const status = () => Mirror.getMirrorStatus(location.projectId, location);
+  const unsafe = path.join(workspacePath, 'escape\\fig.tex');
+  fs.symlinkSync(outside, path.join(workspacePath, 'escape'), DIRECTORY_LINK);
+  fs.writeFileSync(unsafe, 'inside');
+  const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed({ ...location, markDirtyReason: 'codex_run_local_changes' });
+  assert.deepEqual(changes, []);
+  assert.deepEqual(unsupportedChanges.map(change => [change.path, change.reason]),
+    [['escape', 'mirror_symlink_unsupported'], ['escape\\fig.tex', 'unsupported_path_name']]);
+  await Mirror.syncOverleafToMirror({ ...location, project });
+  assert.deepEqual([fs.existsSync(unsafe), fs.existsSync(path.join(workspacePath, 'escape')), fs.readdirSync(outside)], [false, false, ['fig.tex']]);
+  assert.equal(status().exists, true);
+  // The name alone keeps a clean mirror dirty and not reusable.
+  fs.writeFileSync(unsafe, 'inside');
+  assert.deepEqual([status().exists, status().dirtyReason, status().dirtyPath], [false, 'unsupported_path_name', 'escape\\fig.tex']);
+});
+
+test('figure rendering compiles private copies of new or changed standalone sources below the root, never links', async context => {
+  const { renderChangedFigures, MAX_FIGURES_PER_TURN } = require('../native-host/src/figureRenderer');
+  const location = workspace(context);
+  const outside = outsideDirectory(context);
+  const figure = body => `% \\documentclass{article}\n\\documentclass[tikz]{standalone}\n\\begin{document}${body}\\end{document}\n`;
+  const project = { files: [{ path: 'main.tex', content: '\\documentclass{article}' },
+    { path: 'figures/same.tex', content: figure('same') }, { path: 'figures/edited.tex', content: figure('old') }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(workspacePath, file)), { recursive: true });
+    fs.writeFileSync(path.join(workspacePath, file), text);
+  };
+  write('root.tex', figure('root'));
+  write('figures/edited.tex', figure('new'));
+  write('figures/article.tex', '% \\documentclass{standalone}\n\\documentclass{article}\n');
+  write('figures/data.csv', 'x,y\n1,2\n');
+  write('figures/notes.md', 'not copied');
+  for (let index = 0; index < MAX_FIGURES_PER_TURN; index += 1) write(`plots/p${index}.tex`, figure(String(index)));
+  if (process.platform !== 'win32') {
+    fs.writeFileSync(path.join(outside, 'secret.tex'), figure('outside'));
+    fs.symlinkSync(path.join(outside, 'secret.tex'), path.join(workspacePath, 'figures/linked.tex'));
+    fs.symlinkSync(outside, path.join(workspacePath, 'linked'), DIRECTORY_LINK);
+  }
+  const compiled = [];
+  const events = [];
+  const summary = await renderChangedFigures({
+    ...location, availability: { available: true, pdflatexPath: '/fake/pdflatex' },
+    emit: (type, title, detail, status) => events.push({ type, detail, status }),
+    runCompiler: async ({ tempDir, sourceName }) => {
+      compiled.push({ tempDir, sourceName, files: fs.readdirSync(tempDir).sort() });
+      const stem = sourceName.replace(/\.tex$/, '');
+      if (sourceName === 'p1.tex') {
+        fs.writeFileSync(path.join(tempDir, `${stem}.log`), `(${tempDir}/p1.tex\n! Undefined control sequence.\n`);
+        return { code: 1 };
+      }
+      fs.writeFileSync(path.join(tempDir, `${stem}.pdf`), '%PDF-1.5\n%fake\n');
+      return { code: 0 };
+    }
+  });
+  const rendered = ['figures/edited.tex', ...Array.from({ length: MAX_FIGURES_PER_TURN - 1 }, (_, index) => `plots/p${index}.tex`)];
+  assert.deepEqual(compiled.map(entry => entry.sourceName), rendered.map(file => path.posix.basename(file)));
+  assert.deepEqual(compiled[0].files, ['data.csv', 'edited.tex']);
+  assert.ok(compiled.every(entry => !fs.existsSync(entry.tempDir)));
+  assert.deepEqual(summary.skipped, [{ path: `plots/p${MAX_FIGURES_PER_TURN - 1}.tex`, reason: 'figure_limit' }]);
+  assert.deepEqual(events.map(event => [event.type, event.status, event.detail.source]),
+    rendered.map(file => file === 'plots/p1.tex'
+      ? ['overleaf.figure.failed', 'warning', file] : ['overleaf.figure.rendered', 'completed', file])
+      .concat([['overleaf.figure.skipped', 'warning', undefined]]));
+  const failure = events.find(event => event.type === 'overleaf.figure.failed').detail;
+  assert.match(failure.logTail, /<figure>\/p1\.tex/);
+  assert.ok(!failure.logTail.includes(compiled[2].tempDir));
+  const { changes } = await Mirror.collectMirrorChangesDetailed(location);
+  assert.deepEqual(changes.filter(change => change.type === 'binary-create').map(change => change.path),
+    rendered.filter(file => file !== 'plots/p1.tex').map(file => file.replace(/\.tex$/, '.pdf')).sort());
+  assert.deepEqual(fs.readdirSync(outside).sort(), process.platform === 'win32' ? [] : ['secret.tex']);
+});
+
 test('the subagent broker never writes or reads through links planted in its queue', async context => {
   const { createSubagentBroker, SUBAGENT_QUEUE_DIR } = require('../native-host/src/subagentBroker');
   const outside = outsideDirectory(context);

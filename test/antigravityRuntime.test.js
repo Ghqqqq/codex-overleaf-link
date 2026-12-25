@@ -1406,3 +1406,72 @@ test('Explicit providerSelection is required for Antigravity, while Native codex
   assert.equal(forkRes.ok, false);
   assert.equal(forkRes.error.code, 'antigravity_unsupported_operation');
 });
+
+test('Figure guidance is identical in Ask and Auto and follows provider, skill installation and rendering availability', () => {
+  const { buildCodexDeveloperInstructions, formatFigureGuidance } = require('../native-host/src/codexPromptAssembly');
+  const antigravity = { providerId: 'antigravity', providerRevision: 0 };
+  const codex = formatFigureGuidance({ provider: 'codex' });
+  const available = formatFigureGuidance({ provider: 'antigravity', figureRendering: { available: true } });
+  const unavailable = formatFigureGuidance({ provider: 'antigravity', figureRendering: { available: false } });
+  assert.equal(new Set([codex, available, unavailable]).size, 3);
+  const build = (params, figureRendering) => buildCodexDeveloperInstructions({ params, figureRendering });
+  const guidance = instructions => [codex, available, unavailable].filter(text => instructions.includes(text));
+  // Resumed threads resend these instructions, so Ask and Auto must send identical text.
+  for (const [params, figureRendering] of [[{}], [{ providerSelection: antigravity }, { available: true }], [{ providerSelection: antigravity }, { available: false }]]) {
+    assert.equal(build({ ...params, mode: 'ask' }, figureRendering), build({ ...params, mode: 'auto' }, figureRendering));
+  }
+  assert.deepEqual(guidance(build({ mode: 'ask' })), [codex]);
+  assert.deepEqual(guidance(build({ mode: 'auto', skillInvocation: { id: 'skill-installer', title: 'Skill Installer' } })), []);
+  assert.deepEqual(guidance(build({ mode: 'ask', providerSelection: antigravity }, { available: true })), [available]);
+  assert.deepEqual(guidance(build({ mode: 'auto', providerSelection: antigravity }, { available: false })), [unavailable]);
+});
+
+test('Antigravity Auto renders changed figure sources before collection; Ask, unavailable and Codex runs never render', async t => {
+  const { runCodexSession } = require('../native-host/src/codexSessionRunner');
+  const FigureRenderer = require('../native-host/src/figureRenderer');
+  const { formatFigureGuidance } = require('../native-host/src/codexPromptAssembly');
+  const { env, mirrorRoot } = createTestHarness(t);
+  const source = '\\documentclass[tikz,border=2pt]{standalone}\n\\begin{document}\\tikz\\draw (0,0)--(1,1);\\end{document}\n';
+  const run = async ({ mode = 'auto', providerId = 'antigravity', available = true } = {}) => {
+    const events = [];
+    let developerInstructions = '';
+    let workspacePath = '';
+    const result = await runCodexSession({
+      params: { projectId: 'proj-agy-1', mode, task: 'Add a figure.', project: buildFullProjectSnapshot(),
+        providerSelection: { providerId, providerRevision: 0 } },
+      env, rootDir: mirrorRoot, emit: event => events.push(event),
+      executeCodex: async input => {
+        ({ developerInstructions, workspacePath } = input);
+        fs.mkdirSync(path.join(workspacePath, 'figures'), { recursive: true });
+        fs.writeFileSync(path.join(workspacePath, 'figures/plot.tex'), source);
+        return { assistantMessage: 'Added a figure.', threadId: 'agy:session-1' };
+      },
+      figureRenderer: {
+        getFigureRenderingAvailability: () => ({ available, reason: available ? '' : 'unsupported_platform', pdflatexPath: '/fake/pdflatex' }),
+        renderChangedFigures: input => FigureRenderer.renderChangedFigures({ ...input, runCompiler: async ({ tempDir }) => {
+          fs.writeFileSync(path.join(tempDir, 'plot.pdf'), '%PDF-1.5\n%fake\n');
+          return { code: 0 };
+        } })
+      }
+    });
+    return { result, developerInstructions, pdf: fs.existsSync(path.join(workspacePath, 'figures/plot.pdf')),
+      figureEvents: events.filter(event => event.type.startsWith('overleaf.figure.')).map(event => [event.type, event.detail.path]) };
+  };
+
+  const auto = await run();
+  assert.deepEqual(auto.result.syncChanges.map(change => [change.type, change.path]),
+    [['write', 'figures/plot.tex'], ['binary-create', 'figures/plot.pdf']]);
+  assert.deepEqual(auto.figureEvents, [['overleaf.figure.rendered', 'figures/plot.pdf']]);
+  assert.ok(auto.developerInstructions.includes(formatFigureGuidance({ provider: 'antigravity', figureRendering: { available: true } })));
+
+  const unavailable = await run({ available: false });
+  assert.deepEqual([unavailable.pdf, unavailable.figureEvents], [false, []]);
+  assert.deepEqual(unavailable.result.syncChanges.map(change => change.path), ['figures/plot.tex']);
+  assert.ok(unavailable.developerInstructions.includes(formatFigureGuidance({ provider: 'antigravity', figureRendering: { available: false } })));
+  const ask = await run({ mode: 'ask' });
+  const codex = await run({ providerId: 'codex' });
+  assert.deepEqual([ask.pdf, ask.figureEvents, codex.pdf, codex.figureEvents], [false, [], false, []]);
+  assert.equal(ask.developerInstructions, auto.developerInstructions);
+  assert.deepEqual(codex.result.syncChanges.map(change => change.path), ['figures/plot.tex']);
+  assert.ok(codex.developerInstructions.includes(formatFigureGuidance({ provider: 'codex' })));
+});

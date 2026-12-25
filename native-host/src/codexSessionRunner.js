@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { version: PACKAGE_VERSION } = require('../../package.json');
 const { SUBAGENT_QUEUE_DIR, collectMirrorChangesDetailed, getProjectMirror, markMirrorDirty, syncOverleafToMirror } = require('./mirrorWorkspace');
@@ -48,8 +49,9 @@ const PARALLEL_SUBAGENTS_SKILL_ID = 'parallel-subagents';
 
 const { materializeTurnAttachments } = require('./turnAttachments');
 const { isAntigravityThreadId, runAntigravitySession } = require('./antigravityRuntime');
+const FigureRenderer = require('./figureRenderer');
 
-async function runCodexSession({ params = {}, env = process.env, emit = () => {}, rootDir, executeCodex, providerLaunch, signal, onControlReady, onStopUnconfirmed, onProcessStarted } = {}) {
+async function runCodexSession({ params = {}, env = process.env, emit = () => {}, rootDir, executeCodex, providerLaunch, signal, onControlReady, onStopUnconfirmed, onProcessStarted, figureRenderer = FigureRenderer } = {}) {
   throwIfAborted(signal);
   const isAntigravity = params?.providerSelection?.providerId === 'antigravity';
   const reportedStops = new WeakSet();
@@ -245,9 +247,15 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     // feature as half-available (v1.6.1 — observed in E2E).
     fs.rmSync(path.join(mirror.workspacePath, SUBAGENT_QUEUE_DIR), { recursive: true, force: true });
   }
+  // agy may run only read-only commands, so Native renders the standalone
+  // figure sources of an Antigravity Auto turn itself (macOS sandbox only).
+  // Availability is known in both modes so the thread instructions stay stable.
+  const figureRendering = isAntigravity
+    ? figureRenderer.getFigureRenderingAvailability({ env })
+    : null;
   let runnerResult;
   try {
-    const developerInstructions = buildCodexDeveloperInstructions({ params });
+    const developerInstructions = buildCodexDeveloperInstructions({ params, figureRendering });
     const rawThreadId = String(params.threadId || '').trim();
     const promptParams = isAntigravity
       ? {
@@ -326,6 +334,15 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
       syncChanges: [],
       unsupportedChanges: []
     });
+  }
+
+  if (figureRendering?.available && params.mode !== 'ask') {
+    // Failures are warnings: the .tex source still syncs as text.
+    await figureRenderer.renderChangedFigures({
+      projectId, rootDir, signal, env, availability: figureRendering,
+      emit: (type, title, detail, status) => emitCodexEvent(emit, type, title, detail, status)
+    });
+    throwIfAborted(signal);
   }
 
   const localChangesReason = params.mode === 'ask' ? 'ask_mode_local_changes' : 'codex_run_local_changes';
@@ -747,6 +764,9 @@ function runCodexAppServerProcess(input) {
       installCodexOverleafSkillsTarget: input.installCodexOverleafSkillsTarget === true,
       projectLocalSkills: input.projectLocalSkills || null
     }), input.providerLaunch);
+    // Commands in the workspace-write sandbox can write under $TMPDIR but not
+    // the default matplotlib cache in the home directory.
+    if (!childEnv.MPLCONFIGDIR) childEnv.MPLCONFIGDIR = path.join(os.tmpdir(), 'codex-overleaf-matplotlib');
     const codexCommand = resolveCodexCommand(childEnv);
     if (!codexCommand) {
       reject(new Error('Codex CLI was not found. Install Codex or make sure the `codex` command is available in your login shell.'));

@@ -222,6 +222,12 @@
       // Some requests are resolved automatically. A log must not invent an approval gate.
       return normalize({ ...base, kind: 'notice', state: 'info' }, sanitize);
     }
+    if (type === 'overleaf.figure.failed' || type === 'overleaf.figure.skipped') {
+      // Figure renders are warnings; the redacted TeX log tail stays inspectable.
+      return normalize({ ...base, kind: 'notice', state: 'warning', target: detail.source,
+        paths: (Array.isArray(detail.files) ? detail.files : []).map(file => text(file?.path)),
+        output: detail.logTail }, sanitize);
+    }
     if (event.failure || ['failed', 'warning', 'blocked'].includes(event.status)) {
       return normalize({ ...base, kind: 'notice', state: event.status === 'failed' ? 'failed' : 'warning' }, sanitize);
     }

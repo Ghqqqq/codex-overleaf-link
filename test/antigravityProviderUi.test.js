@@ -839,13 +839,21 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
   assert.deepEqual(refilled, [failedRun, failedRun]);
   assert.equal(settingsOpened.length, 1, 'the provider-settings action opens Models & connections');
 
-  for (const type of ['antigravity.thread.fresh', 'codex.thread.fresh', 'antigravity.turn.continued']) {
+  for (const type of ['antigravity.thread.fresh', 'codex.thread.fresh', 'antigravity.turn.continued',
+    'overleaf.figure.failed', 'overleaf.figure.skipped']) {
     const en = AgentTranscript.mapAgentEventToActivity({ type }, { locale: 'en' });
     const zh = AgentTranscript.mapAgentEventToActivity({ type }, { locale: 'zh' });
     assert.equal(en.visible, true);
     assert.equal(en.status, 'warning');
     assert.notEqual(en.title, zh.title);
   }
+  // A failed figure render stays a warning notice that keeps its source and redacted TeX log tail.
+  const figureFailure = AgentTranscript.mapAgentEventToActivity({ type: 'overleaf.figure.failed', status: 'warning',
+    detail: { source: 'figures/plot.tex', path: 'figures/plot.pdf', reason: 'compile_failed', logTail: '! Undefined control sequence.\nl.3 \\foo' } },
+  { locale: 'en' });
+  const figureNotice = RunActivityModel.capture(figureFailure);
+  assert.deepEqual([figureNotice.kind, figureNotice.state, figureNotice.target, figureNotice.output],
+    ['notice', 'warning', 'figures/plot.tex', '! Undefined control sequence.\nl.3 \\foo']);
 
   // Antigravity approval notices produce localized decision+reason details without repeating title or leaking outside paths.
   const blockedFindApproval = {

@@ -442,6 +442,24 @@
       };
     }
 
+    // Native renders standalone figure sources after an Antigravity Auto turn.
+    if (type === 'overleaf.figure.rendered' || type === 'overleaf.figure.failed' || type === 'overleaf.figure.skipped') {
+      const detail = event.detail || {};
+      const source = String(detail.source || '');
+      const count = Number(detail.count) || (Array.isArray(detail.files) ? detail.files.length : 0);
+      return {
+        kind: 'activity',
+        visible: true,
+        title: type === 'overleaf.figure.rendered'
+          ? textFor(locale, `已渲染图：${String(detail.path || source)}。`, `Rendered figure ${String(detail.path || source)}.`)
+          : type === 'overleaf.figure.failed'
+            ? textFor(locale, `图 ${source} 未能渲染；其源文件仍会同步。`, `Figure ${source} could not be rendered; its source still syncs.`)
+            : textFor(locale, `跳过了 ${count} 个图源文件，未渲染。`, `Skipped rendering ${count} figure source(s).`),
+        status: type === 'overleaf.figure.rendered' ? 'completed' : 'warning',
+        technicalDetail: normalizeRawEvent(event)
+      };
+    }
+
     if (type === 'codex.session.event' || type === 'codex.session.request') {
       return mapCodexSessionEvent(event, locale, brand);
     }

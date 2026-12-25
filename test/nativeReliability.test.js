@@ -583,6 +583,22 @@ test('Windows app-server, fork and skills pass batch paths and dynamic TOML with
   }
 });
 
+test('the app-server child gets a temp matplotlib cache unless one is configured', async () => {
+  const defaultCache = path.join(require('node:os').tmpdir(), 'codex-overleaf-matplotlib');
+  for (const [configured, expected] of [[undefined, defaultCache], ['/configured/mpl', '/configured/mpl']]) {
+    const { child, launches, load } = fakeProcess();
+    const env = { CODEX_OVERLEAF_CODEX_PATH: process.execPath, ...(configured ? { MPLCONFIGDIR: configured } : {}) };
+    const running = load('codexSessionRunner').runCodexAppServerSession({ env, emit() {} });
+    await nextTick();
+    try {
+      assert.equal(launches[0].options.env.MPLCONFIGDIR, expected);
+    } finally {
+      child.emit('error', new Error('end fixture'));
+      await assert.rejects(running);
+    }
+  }
+});
+
 test('executable search skips POSIX directories and non-executable files', () => {
   const stubs = {
     'node:path': path.posix,

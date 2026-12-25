@@ -7,11 +7,18 @@ const { buildReadProgressRules } = require('./readProgressGuard');
 const PROJECT_CUSTOM_INSTRUCTIONS_MAX_CHARS = 12000;
 const NATIVE_MESSAGE_PROMPT_MAX_CHARS = 1024 * 1024;
 
-/** Stable parent-thread guidance; the active mode and task belong to the turn. */
+/**
+ * Stable parent-thread guidance; the active mode and task belong to the turn.
+ * The figure block varies only with the provider and rendering availability.
+ */
 function buildCodexDeveloperInstructions(options = {}) {
   const params = options.params && typeof options.params === 'object' ? options.params : options;
   const locale = (options.locale ?? params.locale) === 'zh' ? 'Chinese (zh)' : 'English (en)';
   const skillInvocation = options.skillInvocation || params.skillInvocation;
+  const figureGuidance = isSkillInstallerInvocation(skillInvocation) ? '' : formatFigureGuidance({
+    provider: params.providerSelection?.providerId === 'antigravity' ? 'antigravity' : 'codex',
+    figureRendering: options.figureRendering
+  });
   return [
     'You are Codex working inside the Codex Overleaf Link panel, helping an academic author with their LaTeX project in Overleaf. The user reads your answer in a narrow (~380px) side panel.',
     [
@@ -35,6 +42,7 @@ function buildCodexDeveloperInstructions(options = {}) {
       '- Keep \\label, \\ref, and \\cite keys and file names stable unless asked to change them.',
       '- Keep the document compilable, with balanced braces and environments.'
     ].join('\n'),
+    ...(figureGuidance ? [figureGuidance] : []),
     [
       'Modes:',
       '- Each turn states its active mode. These modes govern project work; explicit skill-install turns follow their separate installation scope.',
@@ -43,6 +51,36 @@ function buildCodexDeveloperInstructions(options = {}) {
     ].join('\n'),
     buildReadProgressRules()
   ].join('\n\n');
+}
+
+/**
+ * Figure guidance for project turns in both modes, phrased as Auto-only
+ * behaviour. Codex renders in its own sandbox; Antigravity cannot run
+ * compilers, so Native renders its standalone sources after Auto turns when
+ * figureRendering.available (see figureRenderer.js).
+ */
+function formatFigureGuidance({ provider = 'codex', figureRendering = null } = {}) {
+  const heading = 'Figures (Auto mode only; in Ask mode just describe or sketch the figure):';
+  if (provider === 'antigravity') {
+    if (!figureRendering?.available) {
+      return `${heading}\n- Figure rendering is unavailable on this machine, so write TikZ/pgfplots code directly in the document.`;
+    }
+    return [
+      heading,
+      '- You cannot run compilers. To add a figure, write a self-contained standalone source in a subdirectory, e.g. figures/<name>.tex with \\documentclass[tikz,border=2pt]{standalone}; pgfplots is allowed. Data files may sit in the same directory as .csv, .dat, .tsv or .txt.',
+      '- After your turn, the plugin compiles it with pdflatex (no shell escape) into figures/<name>.pdf and uploads both.',
+      '- Reference it with \\includegraphics{figures/<name>} and make sure graphicx is loaded.',
+      '- In a figure source, do not \\input files from other directories, and do not write .pdf files yourself.'
+    ].join('\n');
+  }
+  return [
+    heading,
+    '- When the user asks for a figure or plot, you may render it yourself. Put the source in a subdirectory such as figures/: a standalone TikZ/pgfplots .tex (\\documentclass[tikz,border=2pt]{standalone}) or a plotting script.',
+    '- Compile or run it there to produce a PDF (preferred) or PNG of at most 10 MB, and keep the source.',
+    '- Include it with \\includegraphics{figures/<name>} and make sure graphicx is loaded.',
+    '- Rendered files are uploaded to Overleaf as binary assets after the user confirms. Compile output is not uploaded: a project-root PDF named after a root .tex file, a root main.pdf or output.pdf, and .aux/.log files. Build byproducts need no cleanup.',
+    '- If a needed tool (LaTeX, Python, a plotting library) is missing, write TikZ/pgfplots code in the document instead. Do not install packages.'
+  ].join('\n');
 }
 
 /** Build dynamic per-turn context and the current user request. */
@@ -483,4 +521,4 @@ function formatSessionHistory(history) {
   }).join('\n');
 }
 
-module.exports = { buildCodexDeveloperInstructions, buildCodexTurnPrompt, validatePromptSize };
+module.exports = { buildCodexDeveloperInstructions, buildCodexTurnPrompt, formatFigureGuidance, validatePromptSize };
