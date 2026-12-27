@@ -106,6 +106,9 @@ test('the Managed bridge Node path prefers stable links and skips ephemeral PATH
   place('fnm_multishells/1_2/bin/node', fnmNode);
   place('proj/node_modules/.bin/node', fnmNode);
   place('proj/node_modules-tools/bin/node', fnmNode);
+  // On a case-insensitive volume the lowercase fixture already supplies this link.
+  if (!fs.existsSync(at('proj/Node_Modules/.bin/node'))) place('proj/Node_Modules/.bin/node', fnmNode);
+  place('proj/bin-alias', at('proj/node_modules/.bin'));
   const { resolveStableNodePath } = require('../../native-host/src/managedInstall');
   // This fixture sits in the temporary folder, so most cases clear that rule to isolate the others.
   const resolve = (execPath, entries, options = { ephemeralRoots: [] }) => resolveStableNodePath({
@@ -113,6 +116,9 @@ test('the Managed bridge Node path prefers stable links and skips ephemeral PATH
   assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin']), at('brew/opt/node/bin/node'), 'the Homebrew opt link precedes PATH');
   assert.equal(resolve(fnmNode, ['fnm_multishells/1_2/bin', 'other']), fnmNode, 'a per-shell fnm link is skipped');
   assert.equal(resolve(fnmNode, ['proj/node_modules/.bin']), fnmNode, 'a project dependency cannot supply the bridge link');
+  assert.equal(resolve(fnmNode, ['proj/Node_Modules/.bin']), fnmNode, 'a mixed-case dependency directory is skipped');
+  assert.equal(resolve(fnmNode, ['proj/bin-alias', 'proj/node_modules-tools/bin']), at('proj/node_modules-tools/bin/node'),
+    'a directory link into node_modules is skipped in favor of the next eligible link');
   assert.equal(resolve(fnmNode, ['proj/node_modules/.bin', 'proj/node_modules-tools/bin']), at('proj/node_modules-tools/bin/node'),
     'the next matching link is eligible when only part of its directory name matches');
   fs.rmSync(at('brew/opt/node'));

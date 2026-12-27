@@ -316,8 +316,11 @@ function resolveStableNodePath({ execPath = process.execPath, env = process.env,
   // Compare real paths too: macOS reports the temporary folder under /var,
   // which is a link to /private/var.
   const roots = ephemeralRoots.flatMap(root => [root, realpath(root)]).filter(Boolean);
-  const isEphemeral = entry => entry.split(/[\\/]/).some(part => part === 'fnm_multishells' || part === 'node_modules')
-    || [entry, realpath(entry)].some(form => form && roots.some(root => isSameOrDescendant(form, root, platformPath)));
+  const isEphemeral = entry => entry.split(/[\\/]/).includes('fnm_multishells')
+    || [entry, realpath(entry)].some(form => form && (
+      form.toLowerCase().split(/[\\/]/).includes('node_modules')
+      || roots.some(root => isSameOrDescendant(form, root, platformPath))
+    ));
   const pathKey = platform === 'win32'
     ? Object.keys(env || {}).find(key => key.toUpperCase() === 'PATH')
     : 'PATH';
