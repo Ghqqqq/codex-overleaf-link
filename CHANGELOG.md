@@ -1,5 +1,34 @@
 # Changelog
 
+## v2.8.2 - 2026-12-27
+
+### Added
+
+- Agents can deliver rendered figures in Auto mode. Codex may compile a standalone TikZ/pgfplots source or run a plotting script under a subdirectory such as `figures/`, and the PDF (or a PNG of at most 10 MB) is uploaded to Overleaf with its source after you confirm. On macOS, Antigravity writes a standalone `figures/<name>.tex`, and the Native Host compiles it with sandboxed `pdflatex` (no shell escape) after the turn and uploads the PDF beside the source. Compile output such as a root `main.pdf` or `.aux`/`.log` files is never uploaded.
+- When an edit is skipped because Codex could not confirm that the editor shows the target file, the run's Details and the copied report add an "Identity check" line with the reason, how long Codex waited and whether it reopened the file.
+- The diagnostics export includes a content-free writeback summary: failure codes and stages, identity reasons, editor wait times, save-check attempts and project download timings. File names, messages, IDs and document text are not included.
+
+### Changed
+
+- Writing to Overleaf copes better with slow networks:
+  - If Codex cannot confirm the editor's file before writing anything, it reopens the file once and waits up to 19 seconds instead of skipping the edit. An edit whose target file changed is still never retried.
+  - A leftover navigation hint from Overleaf's older editor state, or an editor that is no longer on the page, no longer blocks a write when the current editor and the target file agree.
+  - Switching between Reviewing and Editing waits up to 5 seconds per step, and the limits for the whole write, binary uploads and new files or folders grow with the number and size of files.
+  - The save check after writing pauses between reads and tries Overleaf's second download address when the first one does not answer.
+  - A binary upload whose first check of the existing file times out before anything is sent is reported as retryable instead of as a changed file.
+- Retry sync offers every skipped edit that never started writing, including identity and navigation skips, and a partly written run's next step points to it.
+- Undo's save check uses the same download limit as writing and lists every file it could not confirm.
+- A staged Managed update waits until an Overleaf page is open before applying, so the update can be confirmed afterwards.
+- Edit & resend is offered after transient Antigravity and provider failures, and a sign-in failure opens the provider settings.
+- Local Codex CLI messages keep the Codex name when Antigravity is the selected provider.
+
+### Fixed
+
+- A full `install-managed` now records a stable Node path (for example Homebrew's `opt/node`) for the Native Host bridge instead of a versioned path that a Node upgrade removes.
+- Large messages to the Native Host are decoded in linear time.
+- Links and file names containing a backslash that an agent creates in the local project copy are reported as unsupported instead of failing the run, and the subagent queue refuses links.
+- A stopped run's sensitive-content check no longer carries into the next run, and background refresh skips the project download while the local copy is fenced off after an interrupted run.
+
 ## v2.8.1 - 2026-12-24
 
 ### Added
