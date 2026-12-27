@@ -6,7 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const { setImmediate: nextTick } = require('node:timers/promises');
-const { fakeProcess } = require('./helpers/nativeProcessFixture');
+const { fakeProcess, loadNative } = require('./helpers/nativeProcessFixture');
 const {
   MAX_NATIVE_INPUT_MESSAGE_BYTES, MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
   createFrameDecoder, decodeFrames, encodeMessage
@@ -408,6 +408,60 @@ test('skills metadata ignores non-objects and contains a failed RPC response wri
     child.emit('close', 1);
     await running.catch(() => {});
   }
+});
+
+test('skills.list keeps every local skill selectable in a single Native frame for a large Unicode catalog', async t => {
+  const home = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'local-skills-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const skills = Array.from({ length: 350 }, (_, index) => {
+    const name = `skill-${String(index).padStart(3, '0')}`;
+    const directory = path.join(home, 'skills', name);
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, 'SKILL.md');
+    fs.writeFileSync(file, name);
+    return { name, path: file, scope: 'user', enabled: index % 2 === 0,
+      interface: { displayName: `Title ${index}` }, description: '稿'.repeat(900) };
+  });
+  const env = { HOME: home, CODEX_HOME: home };
+  const catalog = loadNative('codexLocalSkills', {
+    './codexHome': { buildCodexHomeEnv: env => env, getUserCodexHome: () => home },
+    'node:child_process': { spawn() {
+      const { child } = fakeProcess();
+      child.stdin.on('data', chunk => {
+        const { id, method } = JSON.parse(chunk);
+        if (id == null) return;
+        const result = method === 'skills/list' ? { data: [{ skills, errors: [{}] }] } : {};
+        child.stdout.write(JSON.stringify({ id, result }) + '\n');
+      });
+      return child;
+    } }
+  });
+  const { handleRequest } = loadNative('taskRunnerRuntime', { './codexLocalSkills': catalog });
+  const request = { id: 'local-skills', method: 'skills.list', params: { scope: 'codex-local' } };
+  const frame = encodeOutputFrame(await handleRequest(request, env));
+  const [response] = decodeFrames(frame).messages;
+  assert.equal(response.ok, true, `${response.error?.code} ${response.error?.message}`);
+  assert.ok(frame.readUInt32LE(0) < MAX_NATIVE_OUTPUT_MESSAGE_BYTES);
+  assert.equal(response.result.skills.length, skills.length);
+  assert.deepEqual(response.result.discoveryWarnings, [{ code: 'codex_local_skills_skipped', count: 1 }]);
+  for (const [index, item] of response.result.skills.entries()) {
+    const source = skills[index];
+    assert.equal(item.id, catalog.createCodexLocalSkillIdentity(source, env));
+    assert.equal(item.name, source.name);
+    assert.equal(item.title, source.interface.displayName);
+    assert.equal(item.scope, 'codex-local');
+    assert.equal(item.enabled, source.enabled);
+    assert.equal(item.sourceKind, 'user');
+    assert.ok(item.description && item.preview);
+    assert.equal(Object.hasOwn(item, 'path'), false);
+  }
+
+  // The same long Unicode description fits unmodified in a small catalog.
+  skills.length = 1;
+  skills[0].interface.shortDescription = '自定义预览';
+  const small = await handleRequest(request, env);
+  assert.equal(small.result.skills[0].description, skills[0].description);
+  assert.equal(small.result.skills[0].preview, skills[0].interface.shortDescription);
 });
 
 test('legacy task events ignore non-objects in streamed and trailing stderr', async () => {

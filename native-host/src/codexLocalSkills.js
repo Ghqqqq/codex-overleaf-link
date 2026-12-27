@@ -8,6 +8,7 @@ const { version: PACKAGE_VERSION } = require('../../package.json');
 const { getCodexOverleafSkillsRoot } = require('./localSkills');
 const { buildCodexInvocation, resolveCodexCommand } = require('./codexCommand');
 const { runOwnedNativeHelper } = require('./nativeHelperLifecycle');
+const { NATIVE_OK_RESPONSE_BUDGET_BYTES, estimateNativeOkResponseBytes, truncateUtf8Text } = require('./nativeResponseBudget');
 const { stopCodexAppServer, throwIfAborted, getAbortReason } = require('./codexSessionTiming');
 
 const CODEX_LOCAL_SKILL_SCOPE = 'codex-local';
@@ -38,7 +39,20 @@ function isCodexOverleafSkillSource(skill = {}, env = process.env) {
 
 async function listCodexLocalSkills(options = {}) {
   const { entries, discoveryWarnings } = await discoverLocalSkills(options);
-  return { skills: entries.map(entry => entry.metadata), discoveryWarnings };
+  const catalog = { skills: entries.map(entry => entry.metadata), discoveryWarnings };
+  if (estimateNativeOkResponseBytes(catalog) <= NATIVE_OK_RESPONSE_BUDGET_BYTES) return catalog;
+
+  // Submission derives its allowlist from the entire catalog. Shorten only
+  // display text, rechecking the encoded response to include JSON escaping.
+  for (const limit of [2048, 1024, 512, 256, 128, 64, 0]) {
+    for (const skill of catalog.skills) {
+      skill.description = truncateUtf8Text(skill.description, limit);
+      skill.preview = truncateUtf8Text(skill.preview, limit);
+    }
+    if (estimateNativeOkResponseBytes(catalog) <= NATIVE_OK_RESPONSE_BUDGET_BYTES) return catalog;
+  }
+  throw codedError('codex_local_skills_catalog_too_large',
+    'The local Codex skill catalog exceeds the Native message size limit even without descriptions or previews.');
 }
 
 async function loadSelectedCodexLocalSkill({ skillId, loadCodexLocalSkills = true,
