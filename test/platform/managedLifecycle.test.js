@@ -104,12 +104,17 @@ test('the Managed bridge Node path prefers stable links and skips ephemeral PATH
   place('brew/bin/node', brewNode);
   place('brew/opt/node', at('brew/Cellar/node/1.0.0'));
   place('fnm_multishells/1_2/bin/node', fnmNode);
+  place('proj/node_modules/.bin/node', fnmNode);
+  place('proj/node_modules-tools/bin/node', fnmNode);
   const { resolveStableNodePath } = require('../../native-host/src/managedInstall');
   // This fixture sits in the temporary folder, so most cases clear that rule to isolate the others.
   const resolve = (execPath, entries, options = { ephemeralRoots: [] }) => resolveStableNodePath({
     execPath, env: { PATH: entries.map(at).join(path.delimiter) }, platform: process.platform, ...options });
   assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin']), at('brew/opt/node/bin/node'), 'the Homebrew opt link precedes PATH');
   assert.equal(resolve(fnmNode, ['fnm_multishells/1_2/bin', 'other']), fnmNode, 'a per-shell fnm link is skipped');
+  assert.equal(resolve(fnmNode, ['proj/node_modules/.bin']), fnmNode, 'a project dependency cannot supply the bridge link');
+  assert.equal(resolve(fnmNode, ['proj/node_modules/.bin', 'proj/node_modules-tools/bin']), at('proj/node_modules-tools/bin/node'),
+    'the next matching link is eligible when only part of its directory name matches');
   fs.rmSync(at('brew/opt/node'));
   assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin']), at('brew/bin/node'), 'a lasting PATH link to the same binary is used');
   assert.equal(resolve(brewNode, ['stale', 'other', 'brew/bin'], {}), brewNode, 'temporary-folder PATH entries are skipped');

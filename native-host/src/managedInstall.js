@@ -300,8 +300,8 @@ function installManagedNativeRegistration({ browser, env, extensionId, managedRo
 // same binary: Homebrew's opt link first, then a PATH entry. PATH entries that
 // look ephemeral are skipped: fnm's per-shell `fnm_multishells` links are
 // deleted later, while execPath is already fnm's stable versioned install, and
-// temporary directories do not persist. Anything else keeps execPath, so the
-// result is always a path that existed at install time.
+// temporary directories and project dependencies can disappear. Anything else
+// keeps execPath, so the result is always a path that existed at install time.
 function resolveStableNodePath({ execPath = process.execPath, env = process.env, platform = process.platform,
   fsImpl = fs, ephemeralRoots = defaultEphemeralNodeRoots(platform) } = {}) {
   const platformPath = platform === 'win32' ? path.win32 : path.posix;
@@ -316,7 +316,7 @@ function resolveStableNodePath({ execPath = process.execPath, env = process.env,
   // Compare real paths too: macOS reports the temporary folder under /var,
   // which is a link to /private/var.
   const roots = ephemeralRoots.flatMap(root => [root, realpath(root)]).filter(Boolean);
-  const isEphemeral = entry => entry.split(/[\\/]/).includes('fnm_multishells')
+  const isEphemeral = entry => entry.split(/[\\/]/).some(part => part === 'fnm_multishells' || part === 'node_modules')
     || [entry, realpath(entry)].some(form => form && roots.some(root => isSameOrDescendant(form, root, platformPath)));
   const pathKey = platform === 'win32'
     ? Object.keys(env || {}).find(key => key.toUpperCase() === 'PATH')

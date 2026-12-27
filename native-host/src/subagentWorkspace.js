@@ -59,11 +59,20 @@ function createSubagentWorkspace({ workspacePath, logsDir }) {
   // Returns null when the file exceeds maxBytes.
   function readQueueFile(file, maxBytes) {
     assertQueueFile(file);
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW);
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | NO_FOLLOW | NON_BLOCK);
     try {
       const stat = fs.fstatSync(fd);
       if (!stat.isFile()) throw unsafeQueuePath(file);
-      return stat.size > maxBytes ? null : fs.readFileSync(fd, 'utf8');
+      if (stat.size > maxBytes) return null;
+      // The file may grow after fstat. Probe one byte past the limit, even across short reads.
+      const buffer = Buffer.alloc(maxBytes + 1);
+      let bytes = 0;
+      while (bytes < buffer.length) {
+        const count = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null);
+        if (count === 0) break;
+        bytes += count;
+      }
+      return bytes > maxBytes ? null : buffer.toString('utf8', 0, bytes);
     } finally {
       fs.closeSync(fd);
     }
