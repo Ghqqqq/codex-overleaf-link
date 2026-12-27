@@ -356,6 +356,45 @@ test('sensitive blocks retain only bounded detector evidence and localize the fi
   }
 });
 
+test('sensitive previews, confirmation and run events hide overlapping matches and whole quoted values', async () => {
+  const secrets = {
+    assignmentBearer: 'abcdefghijklmnop',
+    quoted: 'zephyr9 quartz8 obsidian7',
+    bearerApiToken: 'sk-0123456789ABCDEFGHIJKLMNOP.zyxwvutsrqponm'
+  };
+  const task = [
+    `password=Bearer ${secrets.assignmentBearer}`,
+    `secret="${secrets.quoted}"`,
+    `Bearer ${secrets.bearerApiToken}`,
+    '  Example   password=standalone   here  '
+  ].join('\n');
+  let confirmation, event;
+  const preflight = require('../extension/src/content/sensitivePreflight').create({
+    SensitiveScan: require('../extension/src/shared/sensitiveScan'),
+    normalizeGovernanceRules: require('../extension/src/shared/governanceRules').normalizeGovernanceRules,
+    isTextSnapshotFile: () => true, tx: en => en, tr: key => I18n.t('en', key),
+    appendRunEvent: value => { event = value; },
+    showPluginConfirm: options => { confirmation = options.message; return false; }
+  });
+  const { blocked, findings } = await preflight.run({ task, rules: { sensitiveConfirmAllowed: true } });
+  assert.equal(blocked, true);
+  assert.deepEqual(findings.map(finding => finding.detectorId), [
+    'bearer-token', 'bearer-token', 'api-token', 'secret-assignment', 'secret-assignment', 'secret-assignment'
+  ]);
+  assert.equal(findings.at(-1).preview, 'Example [REDACTED] here');
+  assert.match(confirmation, /\[REDACTED\]/);
+  assert.equal(event.detail.length, findings.length);
+  const outputs = { previews: findings.map(finding => finding.preview).join('\n'), confirmation, event: JSON.stringify(event) };
+  const leaks = [];
+  for (const [kind, secret] of Object.entries(secrets)) {
+    const fragments = Array.from({ length: secret.length - 3 }, (_, i) => secret.slice(i, i + 4));
+    for (const [channel, text] of Object.entries(outputs)) {
+      if (fragments.some(fragment => text.includes(fragment))) leaks.push(`${kind} in ${channel}`);
+    }
+  }
+  assert.deepEqual(leaks, []);
+});
+
 test('a sensitive preflight outliving its stopped run reports nothing and cannot open or keep a confirm', async () => {
   const cancelled = Object.assign(new Error('cancelled'), { code: 'codex_cancelled' });
   for (const [sensitiveConfirmAllowed, stopDuring] of [[false, 'scan'], [true, 'scan'], [true, 'confirm']]) {
