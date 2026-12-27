@@ -883,57 +883,70 @@ function rollbackUpdate(context, params = {}) {
   }
   const migration = Boolean(journal.bootstrapMigration);
   if (migration) writeJournal(context, { ...journal, state: 'bootstrap_rolling_back' });
+  // Stage the normal v2.8.2 receipt along with the installed files. It must
+  // remain unpublished until the moved source passes the same readback.
+  const prepareResult = userRequested && !migration ? (source, writes) => {
+    writeRollbackResult(context, journal, params.reasonCode, source, writes);
+    settleAuthorization(context, journal.authorizationId, 'revoked', writes);
+  } : null;
   let rollbackEvidence;
   try {
-    rollbackEvidence = rollbackFiles(context, journal, { deferSourceActivation: migration });
+    rollbackEvidence = rollbackFiles(context, journal, { deferSourceActivation: migration, prepareResult });
   } catch (error) {
     // The incomplete state remains. The failure record bounds automatic retries
     // and lets status report the reason; explicit rollback requests still run.
     const failed = readJournal(context);
-    if (failed?.id === journal.id) {
+    if (failed?.id === journal.id && failed.state !== 'rolled_back') {
       writeJournal(context, { ...failed, updatedAt: new Date().toISOString(), rollbackFailure: {
         code: safeErrorCode(error), attempts: Number(failed.rollbackFailure?.attempts || 0) + 1,
         at: new Date().toISOString() } });
     }
     throw error;
   }
+  if (!prepareResult) {
+    const restoredJournal = writeRollbackResult(context, journal, params.reasonCode, rollbackEvidence);
+    // The old launcher must not select a source process that cannot understand
+    // our recovery record until every file and the durable terminal record exist.
+    if (migration) {
+      settleAuthorization(context, journal.authorizationId, 'revoked');
+      atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n');
+      writeJournal(context, { ...restoredJournal, sourceActivationPending: false });
+    }
+    settleAuthorization(context, journal.authorizationId, 'revoked');
+  }
+  cleanupStage(journal.stageRoot);
+  cleanupOrphanStageRoots(context.updatesRoot);
+  return { transactionId: journal.id, version: journal.sourceVersion, state: 'rolled_back', restoredPair: rollbackEvidence };
+}
+
+function writeRollbackResult(context, journal, reasonCode, rollbackEvidence, writes) {
   const cooldowns = readJsonSafe(path.join(context.updatesRoot, COOLDOWN_FILE), {});
-  if (userRequested) {
+  if (reasonCode === USER_ROLLBACK_REASON) {
     // The restored Native may predate manual-check exemptions. Keep its
     // original check usable; the coordinator snoozes automatic prompts.
     delete cooldowns[journal.targetVersion];
   } else {
     cooldowns[journal.targetVersion] = {
       until: Date.now() + 24 * 60 * 60 * 1000,
-      reasonCode: normalizeReasonCode(params.reasonCode)
+      reasonCode: normalizeReasonCode(reasonCode)
     };
   }
-  atomicWriteJson(path.join(context.updatesRoot, COOLDOWN_FILE), cooldowns);
+  atomicWriteJson(path.join(context.updatesRoot, COOLDOWN_FILE), cooldowns, writes);
   const restoredJournal = {
     ...journal,
     state: 'rolled_back',
-    reasonCode: normalizeReasonCode(params.reasonCode),
+    reasonCode: normalizeReasonCode(reasonCode),
     rolledBackAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     previousManifest: undefined,
     rollbackFailure: undefined,
     rollbackEvidence,
-    ...(migration ? { bootstrapMigration: { ...journal.bootstrapMigration, phase: 'restored',
+    ...(journal.bootstrapMigration ? { bootstrapMigration: { ...journal.bootstrapMigration, phase: 'restored',
       sourceUnchanged: rollbackEvidence.bootstrapSourceUnchanged === true },
       sourceActivationPending: true } : {})
   };
-  writeJournal(context, restoredJournal);
-  // The old launcher must not select a source process that cannot understand
-  // our recovery record until every file and the durable terminal record exist.
-  if (migration) {
-    settleAuthorization(context, journal.authorizationId, 'revoked');
-    atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n');
-    writeJournal(context, { ...restoredJournal, sourceActivationPending: false });
-  }
-  settleAuthorization(context, journal.authorizationId, 'revoked');
-  cleanupStage(journal.stageRoot);
-  cleanupOrphanStageRoots(context.updatesRoot);
-  return { transactionId: journal.id, version: journal.sourceVersion, state: 'rolled_back', restoredPair: rollbackEvidence };
+  writeJournal(context, restoredJournal, writes);
+  return restoredJournal;
 }
 
 // A committed update can be returned to its source pair only while every
@@ -1011,46 +1024,63 @@ function rollbackFiles(context, journal, options = {}) {
     sourceRuntime = runtime;
   }
   if (journal.bootstrapMigration) BootstrapUpdate.restoreBootstrap(context, journal);
-  if (sourceRuntime === previousRuntime) {
-    fs.rmSync(runtime, { recursive: true, force: true });
-    fs.renameSync(previousRuntime, runtime);
-    fs.rmSync(path.dirname(previousRuntime), { recursive: true, force: true });
+  const writes = options.prepareResult ? [] : null;
+  try {
+    if (writes) {
+      writeRollbackMetadata(context, journal, options.deferSourceActivation, writes);
+      options.prepareResult(source, writes);
+    }
+    if (sourceRuntime === previousRuntime) {
+      fs.rmSync(runtime, { recursive: true, force: true });
+      fs.renameSync(previousRuntime, runtime);
+      if (!writes) fs.rmSync(path.dirname(previousRuntime), { recursive: true, force: true });
+    }
+    if (!writes) writeRollbackMetadata(context, journal, options.deferSourceActivation);
+    const restored = readManagedRuntimeEvidence(context, journal.sourceVersion);
+    if (!sameRuntimeEvidence(source, restored)) {
+      throw updateError('update_rollback_unconfirmed', 'The source runtime readback did not match the restored files.');
+    }
+    if (journal.bootstrapMigration) {
+      const bootstrap = BootstrapUpdate.bootstrapEvidence(context, journal, 'source');
+      if (bootstrap) {
+        restored.bootstrapSha256 = bootstrap.digest;
+        if (bootstrap.unmodified) restored.bootstrapSourceUnchanged = true;
+      }
+    }
+    if (writes) {
+      for (const write of writes) publishAtomicWrite(write);
+      if (sourceRuntime === previousRuntime) fs.rmSync(path.dirname(previousRuntime), { recursive: true, force: true });
+    }
+    return restored;
+  } finally {
+    for (const write of writes || []) discardTemporaryFile(write);
   }
+}
+
+function writeRollbackMetadata(context, journal, deferSourceActivation, writes) {
   if (journal.previousManifest) {
-    atomicWriteText(path.join(context.extensionRoot, 'manifest.json'), journal.previousManifest);
+    atomicWriteText(path.join(context.extensionRoot, 'manifest.json'), journal.previousManifest, writes);
   }
-  if (parseSemver(journal.sourceVersion) && !options.deferSourceActivation) {
-    atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n');
+  if (parseSemver(journal.sourceVersion) && !deferSourceActivation) {
+    atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n', writes);
   }
   const sourcePrevious = parseSemver(journal.sourcePreviousVersion) ? journal.sourcePreviousVersion : '';
   if (sourcePrevious && fs.existsSync(path.join(context.nativeRoot, 'versions', sourcePrevious))) {
-    atomicWriteText(path.join(context.nativeRoot, 'previous-version'), sourcePrevious + '\n');
+    atomicWriteText(path.join(context.nativeRoot, 'previous-version'), sourcePrevious + '\n', writes);
   } else {
-    fs.rmSync(path.join(context.nativeRoot, 'previous-version'), { force: true });
+    removeOrDefer(path.join(context.nativeRoot, 'previous-version'), writes);
   }
   if (parseSemver(journal.sourceVersion)) {
-    syncManagedMarkerVersions(context, journal.sourceVersion);
+    syncManagedMarkerVersions(context, journal.sourceVersion, writes);
   }
-  const restored = readManagedRuntimeEvidence(context, journal.sourceVersion);
-  if (!sameRuntimeEvidence(source, restored)) {
-    throw updateError('update_rollback_unconfirmed', 'The source runtime readback did not match the restored files.');
-  }
-  if (journal.bootstrapMigration) {
-    const bootstrap = BootstrapUpdate.bootstrapEvidence(context, journal, 'source');
-    if (bootstrap) {
-      restored.bootstrapSha256 = bootstrap.digest;
-      if (bootstrap.unmodified) restored.bootstrapSourceUnchanged = true;
-    }
-  }
-  return restored;
 }
 
-function syncManagedMarkerVersions(context, version) {
-  rewriteManagedMarkerVersion(context.extensionRoot, EXTENSION_MARKER, 'extension', version);
-  rewriteManagedMarkerVersion(context.nativeRoot, NATIVE_MARKER, 'native', version);
+function syncManagedMarkerVersions(context, version, writes) {
+  rewriteManagedMarkerVersion(context.extensionRoot, EXTENSION_MARKER, 'extension', version, writes);
+  rewriteManagedMarkerVersion(context.nativeRoot, NATIVE_MARKER, 'native', version, writes);
 }
 
-function rewriteManagedMarkerVersion(root, filename, kind, version) {
+function rewriteManagedMarkerVersion(root, filename, kind, version, writes) {
   const markerPath = path.join(root, filename);
   const marker = readJsonSafe(markerPath, null);
   if (!isManagedMarker(marker, kind)) {
@@ -1060,7 +1090,7 @@ function rewriteManagedMarkerVersion(root, filename, kind, version) {
     ...marker,
     version,
     updatedAt: new Date().toISOString()
-  });
+  }, writes);
 }
 
 function cleanupOrphanStageRoots(updatesRoot, retainedRoots = []) {
@@ -1108,16 +1138,15 @@ function recoverAndReadStatus(context, params = {}) {
     }
     journal = readJournal(context);
   }
-  if (journal?.state === 'rolled_back' || journal?.state === 'superseded') {
-    if (journal.state === 'superseded') cleanupStage(journal.stageRoot);
-    pruneNativeVersions(context.nativeRoot, new Set([
-      readVersionPointer(context.nativeRoot, 'active-version'),
-      readVersionPointer(context.nativeRoot, 'previous-version')
-    ]));
-  }
-  if (journal?.state === 'committed' && journal.committedEvidence && alignedVersion === journal.targetVersion) {
+  if (journal?.state === 'superseded') cleanupStage(journal.stageRoot);
+  // A rollback can stop after the manifest names the source while the active
+  // pointer still names the target. Verify the committed files whenever either
+  // side names the target, so status cannot report this state as settled.
+  if (journal?.state === 'committed' && journal.committedEvidence && (alignedVersion === journal.targetVersion
+    || readVersionPointer(context.nativeRoot, 'active-version') === journal.targetVersion)) {
     const observed = readManagedRuntimeEvidence(context, journal.targetVersion);
-    if (sameRuntimeEvidence(journal.committedEvidence, observed)) {
+    // Settlement and cleanup still require the complete aligned layout.
+    if (alignedVersion === journal.targetVersion && sameRuntimeEvidence(journal.committedEvidence, observed)) {
       if (journal.bootstrapMigration) BootstrapUpdate.assertBootstrapConfirmation(context, journal,
         { bootstrapRevision: journal.bootstrapMigration.targetRevision });
       const authorization = readAuthorization(context);
@@ -1129,7 +1158,9 @@ function recoverAndReadStatus(context, params = {}) {
       cleanupStage(journal.stageRoot);
     }
   }
-  const status = currentStatus(context, journal);
+  const pointers = (journal?.state === 'rolled_back' || journal?.state === 'superseded') && !journal.sourceActivationPending
+    ? readPruneSnapshot(context.nativeRoot) : null;
+  const status = currentStatus(context, journal, pointers);
   if (journal?.state === 'rolled_back' && !journal.bootstrapMigration && status.restoredPair) {
     const authorization = readAuthorization(context);
     if (['bound', 'consumed'].includes(authorization?.state) && authorization.id === journal.authorizationId
@@ -1139,6 +1170,11 @@ function recoverAndReadStatus(context, params = {}) {
       status.authorization = publicAuthorization(readAuthorization(context));
     }
     cleanupStage(journal.stageRoot);
+  }
+  // A failed layout read on either side of recovery also defers cleanup.
+  // Do not perform another pointer read after deciding what to retain.
+  if (pointers?.retained && status.installedAligned && alignedVersion === pointers.activeVersion) {
+    pruneNativeVersions(context.nativeRoot, pointers.retained);
   }
   return status;
 }
@@ -1164,6 +1200,13 @@ function finishSourceActivation(context, journal) {
 // Called by the full installer while holding the same mutation lock, only
 // after both runtime trees and browser registration have succeeded.
 function settleReinstalledUpdate(context, version, expected) {
+  // A same-version install keeps the old optional pointer. Remove only a
+  // positively read malformed value, while the installer owns the lock.
+  const previousPath = path.join(context.nativeRoot, 'previous-version');
+  let previous;
+  try { previous = fs.readFileSync(previousPath, 'utf8').trim(); }
+  catch (_) { /* Missing or unreadable pointers are left alone. */ }
+  if (previous !== undefined && !parseSemver(previous)) fs.rmSync(previousPath, { force: true });
   if (!expected?.id || !parseSemver(expected.sourceVersion) || !parseSemver(expected.targetVersion)
     || compareSemver(version, expected.targetVersion) < 0
     || compareSemver(version, expected.sourceVersion) <= 0) return;
@@ -1192,7 +1235,7 @@ function settleReinstalledUpdate(context, version, expected) {
   }
 }
 
-function currentStatus(context, journal = readJournal(context)) {
+function currentStatus(context, journal = readJournal(context), pointers = null) {
   let restoredPair = null;
   let reinstalledPair = null;
   if (journal?.state === 'rolled_back') {
@@ -1214,12 +1257,13 @@ function currentStatus(context, journal = readJournal(context)) {
       if (sameRuntimeEvidence(journal.reinstalledPair, observed)) reinstalledPair = observed;
     } catch (_) { /* A reinstall receipt cannot authenticate later changed files. */ }
   }
+  const activeVersion = pointers?.activeVersion ?? readVersionPointer(context.nativeRoot, 'active-version');
   return {
     managed: true,
-    activeVersion: readVersionPointer(context.nativeRoot, 'active-version'),
+    activeVersion,
     runtimeVersion: context.env?.CODEX_OVERLEAF_ACTIVE_VERSION || RUNNING_VERSION,
-    installedAligned: Boolean(readAlignedManagedVersion(context)),
-    previousVersion: readVersionPointer(context.nativeRoot, 'previous-version'),
+    installedAligned: Boolean(activeVersion && readAlignedManagedVersion(context) === activeVersion),
+    previousVersion: pointers?.previousVersion ?? readVersionPointer(context.nativeRoot, 'previous-version'),
     transaction: journal ? { ...publicTransaction(journal),
       ...(journal.state === 'awaiting_health' && BootstrapUpdate.migrationHint(context, journal)
         && journal.bootstrapMigration?.phase !== 'loaded' ? { state: 'bootstrap_pending' } : {}) } : null,
@@ -1294,6 +1338,23 @@ function supersedeObsoleteJournal(context, journal, activeVersion) {
   cleanupStage(journal.stageRoot);
   cleanupOrphanStageRoots(context.updatesRoot);
   return superseded;
+}
+
+function readPruneSnapshot(nativeRoot) {
+  function read(name) {
+    try {
+      const value = fs.readFileSync(path.join(nativeRoot, name), 'utf8').trim();
+      return parseSemver(value) ? value : null;
+    } catch (error) {
+      return error.code === 'ENOENT' ? '' : null;
+    }
+  }
+  const active = read('active-version');
+  const previous = read('previous-version');
+  // Status keeps its empty-string fallback. Only a valid active pointer
+  // and a valid or absent previous pointer can authorize removal.
+  return { activeVersion: active || '', previousVersion: previous || '',
+    retained: active && previous !== null ? new Set([active, previous]) : null };
 }
 
 function pruneNativeVersions(nativeRoot, retainedVersions) {
@@ -1490,8 +1551,8 @@ function readJournal(context) {
   return readJsonSafe(path.join(context.updatesRoot, JOURNAL_FILE), null);
 }
 
-function writeJournal(context, journal) {
-  atomicWriteJson(path.join(context.updatesRoot, JOURNAL_FILE), journal);
+function writeJournal(context, journal, writes) {
+  atomicWriteJson(path.join(context.updatesRoot, JOURNAL_FILE), journal, writes);
 }
 
 function removeJournal(context) {
@@ -1502,8 +1563,8 @@ function readAuthorization(context) {
   return readJsonSafe(path.join(context.updatesRoot, AUTHORIZATION_FILE), null);
 }
 
-function writeAuthorization(context, authorization) {
-  atomicWriteJson(path.join(context.updatesRoot, AUTHORIZATION_FILE), authorization);
+function writeAuthorization(context, authorization, writes) {
+  atomicWriteJson(path.join(context.updatesRoot, AUTHORIZATION_FILE), authorization, writes);
 }
 
 function requireAuthorization(context, targetVersion, allowedStates, options = {}) {
@@ -1537,32 +1598,57 @@ function bindAuthorization(context, authorization, transactionId) {
   return bound;
 }
 
-function settleAuthorization(context, authorizationId, state) {
+function settleAuthorization(context, authorizationId, state, writes) {
   const authorization = readAuthorization(context);
   if (!authorization || (authorizationId && authorization.id !== authorizationId)) return;
   writeAuthorization(context, {
     ...authorization,
     state,
     settledAt: new Date().toISOString()
-  });
-  fs.rmSync(path.join(context.updatesRoot, AUTHORIZATION_FILE), { force: true });
+  }, writes);
+  removeOrDefer(path.join(context.updatesRoot, AUTHORIZATION_FILE), writes);
 }
 
-function atomicWriteJson(target, value) {
-  atomicWriteText(target, JSON.stringify(value, null, 2) + '\n');
+function removeOrDefer(target, writes) {
+  if (writes) writes.push({ target, remove: true });
+  else fs.rmSync(target, { force: true });
 }
 
-function atomicWriteText(target, value) {
+function atomicWriteJson(target, value, writes) {
+  atomicWriteText(target, JSON.stringify(value, null, 2) + '\n', writes);
+}
+
+function atomicWriteText(target, value, writes) {
   const temp = target + '.tmp-' + process.pid + '-' + crypto.randomBytes(6).toString('hex');
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  let descriptor = fs.openSync(temp, 'wx', 0o600);
+  const descriptor = fs.openSync(temp, 'wx', 0o600);
+  const write = { target, temp };
   try {
-    // Windows requires a writable handle for FlushFileBuffers (Node fsync).
-    fs.writeFileSync(descriptor, value);
-    fs.fsyncSync(descriptor);
-  } finally { if (descriptor !== undefined) fs.closeSync(descriptor); }
-  fs.renameSync(temp, target);
-  descriptor = undefined;
+    try {
+      // Windows requires a writable handle for FlushFileBuffers (Node fsync).
+      fs.writeFileSync(descriptor, value);
+      fs.fsyncSync(descriptor);
+    } finally { fs.closeSync(descriptor); }
+    if (writes) writes.push(write);
+    else publishAtomicWrite(write);
+  } catch (error) {
+    discardTemporaryFile(write);
+    throw error;
+  }
+}
+
+function discardTemporaryFile(write) {
+  if (!write.temp) return;
+  try { fs.rmSync(write.temp, { force: true }); }
+  catch (_) { /* Preserve the original preparation or publication error. */ }
+}
+
+function publishAtomicWrite(write) {
+  const { target } = write;
+  if (write.remove) return fs.rmSync(target, { force: true });
+  fs.renameSync(write.temp, target);
+  write.temp = null;
+  let descriptor;
   try {
     descriptor = fs.openSync(path.dirname(target), 'r');
     fs.fsyncSync(descriptor);

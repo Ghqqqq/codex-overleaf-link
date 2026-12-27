@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { managedFixture, loadWithFs, pingInstalled, stageLocalUpdate } = require('../helpers/managedUpdateFixture');
+const { readManagedRuntimeEvidence } = require('../../native-host/src/managedRuntimeEvidence');
 const updater = require('../../native-host/src/updateManager');
 const targetVersion = require('../../package.json').version;
 const sourceVersion = '0.0.1';
@@ -307,6 +308,170 @@ test('signed update activates the paired runtimes and the installed Native confi
   assert.equal(confirmed.ok, true, JSON.stringify(confirmed.error));
   assert.equal(confirmed.result.state, 'committed');
   assert.equal((await pingInstalled(f, 'update.status')).result.transaction.state, 'committed');
+});
+
+test('superseded recovery skips pruning on an unreadable active or previous pointer, including late reads', async t => {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  await stageLocalUpdate(f, targetVersion);
+  f.install(targetVersion);
+  const versions = path.join(f.context.nativeRoot, 'versions');
+  fs.mkdirSync(path.join(versions, '0.0.0'));
+  const before = fs.readdirSync(versions).sort();
+  for (const [pointer, attempt] of [['active-version', 1], ['previous-version', 1], ['active-version', 2], ['active-version', 3]]) {
+    await t.test(pointer + ' read ' + attempt, async () => {
+      let reads = 0;
+      const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, readFileSync(file, ...args) {
+        if (file === path.join(f.context.nativeRoot, pointer) && ++reads === attempt) {
+          throw Object.assign(new Error('Pointer read failed'), { code: 'EIO' });
+        }
+        return fs.readFileSync(file, ...args);
+      } });
+      const status = await faulty.handleUpdateRequest({ method: 'update.status' }, f.context);
+      assert.deepEqual(fs.readdirSync(versions).sort(), before);
+      assert.equal(status.ok, true, JSON.stringify(status.error));
+    });
+  }
+  const recovered = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(recovered.transaction.state, 'superseded');
+  assert.equal(recovered.installedAligned, true);
+  assert.deepEqual(fs.readdirSync(versions).sort(), [sourceVersion, targetVersion].sort());
+});
+
+test('a malformed optional pointer blocks only pruning and a same-version reinstall clears it', async t => {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  const previous = path.join(f.context.nativeRoot, 'previous-version');
+  fs.writeFileSync(previous, 'broken\n');
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, true, JSON.stringify(status.error));
+  assert.equal(status.result.installedAligned, true);
+  assert.equal(status.result.previousVersion, '');
+  const staged = await stageLocalUpdate(f, targetVersion);
+  updater.applyStagedUpdate(f.context, { transactionId: staged.transactionId });
+  updater.rollbackUpdate(f.context, { transactionId: staged.transactionId });
+  fs.writeFileSync(previous, 'broken\n');
+  assert.equal((await pingInstalled(f, 'update.status')).result.installedAligned, true);
+  assert.equal(fs.existsSync(path.join(f.context.nativeRoot, 'versions', targetVersion)), true);
+  f.install(sourceVersion);
+  assert.equal(fs.existsSync(previous), false);
+  assert.equal((await pingInstalled(f, 'update.status')).result.installedAligned, true);
+});
+
+test('Bootstrap recovery keeps the source Native when activation fails after the rollback journal', async t => {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  const { transactionId } = await stageLocalUpdate(f, targetVersion);
+  updater.applyStagedUpdate(f.context, { transactionId });
+  // An expired migration before its first Bootstrap file write has no backup plan.
+  const journalPath = path.join(f.context.updatesRoot, 'transaction.json');
+  fs.writeFileSync(journalPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(journalPath)),
+    state: 'bootstrap_pending', bootstrapMigration: { phase: 'pending', targetRevision: '3.1', deadline: 1 } }));
+  const active = path.join(f.context.nativeRoot, 'active-version');
+  const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, renameSync(from, to) {
+    if (to === active) throw new Error('Activation failed');
+    return fs.renameSync(from, to);
+  } });
+  const status = await faulty.handleUpdateRequest({ method: 'update.status' }, f.context);
+  assert.equal(status.ok, true, JSON.stringify(status.error));
+  assert.equal(JSON.parse(fs.readFileSync(journalPath)).sourceActivationPending, true);
+  assert.equal(status.result.activeVersion, targetVersion);
+  assert.equal(fs.existsSync(path.join(f.context.nativeRoot, 'versions', sourceVersion)), true);
+  const recovered = await pingInstalled(f, 'update.status');
+  assert.equal(recovered.result.activeVersion, sourceVersion);
+  assert.equal(recovered.result.restoredPair.nativeVersion, sourceVersion);
+  assert.equal((await pingInstalled(f)).result.version, sourceVersion);
+});
+
+async function committedUpdate(t) {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  const { transactionId } = await stageLocalUpdate(f, targetVersion);
+  updater.applyStagedUpdate(f.context, { transactionId });
+  updater.confirmUpdate(f.context, { transactionId, extensionVersion: targetVersion, nativeVersion: targetVersion });
+  return { f, manifest: path.join(f.context.extensionRoot, 'manifest.json'),
+    params: { transactionId, expectedState: 'committed', reasonCode: 'update_user_rollback' } };
+}
+
+test('a manifest temp-write failure leaves a committed user rollback available for retry', async t => {
+  const { f, manifest, params } = await committedUpdate(t);
+  const target = readManagedRuntimeEvidence(f.context, targetVersion);
+  const original = fs.readFileSync(manifest);
+  let manifestFd;
+  const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, openSync(file, ...args) {
+    const fd = fs.openSync(file, ...args);
+    if (file.startsWith(manifest + '.tmp-')) manifestFd = fd;
+    return fd;
+  }, writeFileSync(file, ...args) {
+    if (file === manifestFd) {
+      manifestFd = undefined;
+      throw Object.assign(new Error('Manifest write failed'), { code: 'EIO' });
+    }
+    return fs.writeFileSync(file, ...args);
+  } });
+  assert.throws(() => faulty.rollbackUpdate(f.context, params), /Manifest write failed/);
+  assert.deepEqual(readManagedRuntimeEvidence(f.context, targetVersion), target);
+  assert.deepEqual(fs.readFileSync(manifest), original);
+  assert.equal(fs.readdirSync(f.context.extensionRoot).some(file => file.startsWith('manifest.json.tmp-')), false);
+  const status = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(status.installedAligned, true);
+  assert.equal(status.rollbackAvailable.transactionId, params.transactionId);
+  const retried = await pingInstalled(f, 'update.rollback', params);
+  assert.equal(retried.result.state, 'rolled_back');
+  const restored = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(restored.transaction.reasonCode, params.reasonCode);
+  assert.equal(restored.activeVersion, sourceVersion);
+  assert.equal(restored.installedAligned, true);
+  assert.deepEqual(restored.restoredPair, retried.result.restoredPair);
+  assert.equal((await pingInstalled(f)).result.version, sourceVersion);
+});
+
+test('a post-move manifest rename failure returns an update error until Managed repair', async t => {
+  const { f, manifest, params } = await committedUpdate(t);
+  const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, renameSync(from, to) {
+    if (to === manifest) throw new Error('Manifest rename failed');
+    return fs.renameSync(from, to);
+  } });
+  assert.throws(() => faulty.rollbackUpdate(f.context, params), /Manifest rename failed/);
+  assert.equal(readManagedRuntimeEvidence(f.context, sourceVersion).extensionVersion, sourceVersion);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).version, targetVersion);
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, false);
+  assert.equal(status.error.code, 'update_rollback_source_unavailable');
+  f.install(targetVersion);
+  const repaired = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(repaired.installedAligned, true);
+  assert.equal(repaired.transaction.state, 'superseded');
+  assert.equal(repaired.reinstalledPair.nativeVersion, targetVersion);
+});
+
+test('a failed active-version rename after the source manifest returns an update error until Managed repair', async t => {
+  const { f, manifest, params } = await committedUpdate(t);
+  const pointer = path.join(f.context.nativeRoot, 'active-version');
+  const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, renameSync(from, to) {
+    if (to === pointer) throw new Error('Pointer rename failed');
+    return fs.renameSync(from, to);
+  } });
+  assert.throws(() => faulty.rollbackUpdate(f.context, params), /Pointer rename failed/);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).version, sourceVersion);
+  assert.equal(fs.readFileSync(pointer, 'utf8').trim(), targetVersion);
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, false);
+  assert.equal(status.error.code, 'update_rollback_source_unavailable');
+  f.install(targetVersion);
+  const repaired = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(repaired.installedAligned, true);
+  assert.equal(repaired.transaction.state, 'superseded');
+});
+
+test('a full Managed downgrade after a committed update reports the lower version as aligned', async t => {
+  const { f } = await committedUpdate(t);
+  f.install(sourceVersion);
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, true, JSON.stringify(status.error));
+  assert.equal(status.result.activeVersion, sourceVersion);
+  assert.equal(status.result.runtimeVersion, sourceVersion);
+  assert.equal(status.result.installedAligned, true);
 });
 
 test('failed update restoration remains retryable and restores a runnable source pair', async t => {
