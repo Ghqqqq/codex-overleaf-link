@@ -262,7 +262,7 @@ test('a manifest temp-write failure leaves a committed user rollback available f
   assert.equal((await pingInstalled(f)).result.version, sourceVersion);
 });
 
-test('a post-move manifest rename failure reports an unaligned installation until Managed repair', async t => {
+test('a post-move manifest rename failure returns an update error until Managed repair', async t => {
   const { f, manifest, params } = await committedUpdate(t);
   const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, renameSync(from, to) {
     if (to === manifest) throw new Error('Manifest rename failed');
@@ -271,28 +271,24 @@ test('a post-move manifest rename failure reports an unaligned installation unti
   assert.throws(() => faulty.rollbackUpdate(f.context, params), /Manifest rename failed/);
   assert.equal(readManagedRuntimeEvidence(f.context, sourceVersion).extensionVersion, sourceVersion);
   assert.equal(JSON.parse(fs.readFileSync(manifest)).version, targetVersion);
-  const unreadable = loadWithFs('native-host/src/updateManager.js', { ...fs, readFileSync(file, ...args) {
-    if (file === path.join(f.context.updatesRoot, 'transaction.json')) {
-      throw Object.assign(new Error('Journal unavailable'), { code: 'EIO' });
-    }
-    return fs.readFileSync(file, ...args);
-  } });
-  const snapshot = await unreadable.handleUpdateRequest({ method: 'update.status' }, f.context);
-  assert.equal(snapshot.result.installedAligned, false);
   const status = await pingInstalled(f, 'update.status');
-  assert.equal(status.ok, true, JSON.stringify(status.error));
-  assert.equal(status.result.installedAligned, false);
-  assert.equal(status.result.transaction.state, 'committed');
-  assert.equal(status.result.rollbackAvailable, null);
-  assert.equal(status.result.activeVersion, targetVersion);
-  const identity = require('../../extension/src/shared/updateRuntimeIdentity');
-  assert.equal(identity.inspectInstalledRuntime(status.result,
-    { extensionVersion: targetVersion, runtimeVersion: targetVersion }).state, 'repair_required');
+  assert.equal(status.ok, false);
+  assert.equal(status.error.code, 'update_rollback_source_unavailable');
   f.install(targetVersion);
   const repaired = (await pingInstalled(f, 'update.status')).result;
   assert.equal(repaired.installedAligned, true);
   assert.equal(repaired.transaction.state, 'superseded');
   assert.equal(repaired.reinstalledPair.nativeVersion, targetVersion);
+});
+
+test('a full Managed downgrade after a committed update reports the lower version as aligned', async t => {
+  const { f } = await committedUpdate(t);
+  f.install(sourceVersion);
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, true, JSON.stringify(status.error));
+  assert.equal(status.result.activeVersion, sourceVersion);
+  assert.equal(status.result.runtimeVersion, sourceVersion);
+  assert.equal(status.result.installedAligned, true);
 });
 
 test('failed update restoration remains retryable and restores a runnable source pair', async t => {

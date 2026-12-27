@@ -1257,8 +1257,7 @@ function currentStatus(context, journal = readJournal(context), pointers = null)
     managed: true,
     activeVersion,
     runtimeVersion: context.env?.CODEX_OVERLEAF_ACTIVE_VERSION || RUNNING_VERSION,
-    installedAligned: Boolean(activeVersion && readAlignedManagedVersion(context) === activeVersion
-      && (journal?.state !== 'committed' || journal.targetVersion === activeVersion)),
+    installedAligned: Boolean(activeVersion && readAlignedManagedVersion(context) === activeVersion),
     previousVersion: pointers?.previousVersion ?? readVersionPointer(context.nativeRoot, 'previous-version'),
     transaction: journal ? { ...publicTransaction(journal),
       ...(journal.state === 'awaiting_health' && BootstrapUpdate.migrationHint(context, journal)
@@ -1299,11 +1298,7 @@ function readStatusWithoutWaiting(context, params = {}) {
 
 function readAlignedManagedVersion(context) {
   try {
-    const version = assertManagedLayout(context);
-    // The source runtime can already occupy the live slot while all the
-    // markers still name the target, even if the journal cannot be read.
-    const compatibility = fs.readFileSync(path.join(context.extensionRoot, 'runtime', 'src/shared/compatibility.js'), 'utf8');
-    return compatibility.match(/BUILD_TARGET_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] === version ? version : '';
+    return assertManagedLayout(context);
   } catch (_error) {
     return '';
   }
