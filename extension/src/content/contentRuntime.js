@@ -2966,7 +2966,11 @@
           appendRunCancelledReport(error.writebackOutcome);
         }
         await finishRunView(tx('Cancelled', '已取消'), 'cancelled');
-        void finalizeAuditRecord(runAuditDraft, { resultStatus: 'cancelled' });
+        // Ordinary cancellations keep the baseline audit; only withheld
+        // transport writes need their evidence carried into the record.
+        const cancelledAudit = error.writebackOutcome?.audit;
+        void finalizeAuditRecord(runAuditDraft, {
+          ...(hasTransportSkipAudit(cancelledAudit) ? cancelledAudit : {}), resultStatus: 'cancelled' });
         return;
       }
       if (compact) {
@@ -7786,6 +7790,14 @@
       saveStateSoon();
     }
     return nextWidth;
+  }
+
+  const TRANSPORT_SKIP_AUDIT_REASONS = new Set(['text_payload_exceeds_native_message_limit',
+    'binary_payload_exceeds_native_message_limit', 'native_response_payload_exceeds_native_message_limit']);
+
+  function hasTransportSkipAudit(audit) {
+    return Array.isArray(audit?.skippedFiles)
+      && audit.skippedFiles.some(file => TRANSPORT_SKIP_AUDIT_REASONS.has(file?.reason));
   }
 
   function getCurrentProjectMathSources() {

@@ -4,6 +4,8 @@ const { MAX_NATIVE_OUTPUT_MESSAGE_BYTES } = require('./nativeMessaging');
 
 const NATIVE_OK_RESPONSE_BUDGET_BYTES = MAX_NATIVE_OUTPUT_MESSAGE_BYTES - (64 * 1024);
 const NATIVE_RESPONSE_ESTIMATE_ID = 'response-budget-estimate';
+const MAX_FALLBACK_WRITES = 32;
+const MAX_FALLBACK_WRITE_BYTES = 16 * 1024;
 
 function enforceNativeOkResponseBudget(result) {
   const next = {
@@ -12,7 +14,14 @@ function enforceNativeOkResponseBudget(result) {
     unsupportedChanges: Array.isArray(result.unsupportedChanges) ? [...result.unsupportedChanges] : []
   };
 
-  while (estimateNativeOkResponseBytes(next) > NATIVE_OK_RESPONSE_BUDGET_BYTES) {
+  let previewsChecked = false;
+  for (let bytes = estimateNativeOkResponseBytes(next); bytes > NATIVE_OK_RESPONSE_BUDGET_BYTES;
+    bytes = estimateNativeOkResponseBytes(next)) {
+    if (!previewsChecked) {
+      previewsChecked = true;
+      compactReviewDiffs(next.syncChanges, bytes - NATIVE_OK_RESPONSE_BUDGET_BYTES);
+      continue;
+    }
     const textIndex = findLargestInlineTextChangeIndex(next.syncChanges);
     if (textIndex >= 0) {
       const [change] = next.syncChanges.splice(textIndex, 1);
@@ -37,6 +46,26 @@ function enforceNativeOkResponseBudget(result) {
 
   next.unsupportedChanges.sort((left, right) => String(left.path || '').localeCompare(String(right.path || '')));
   return next;
+}
+
+function compactReviewDiffs(changes, overflow) {
+  // Exhaust display-only savings before withholding any edit. The existing
+  // truncated hunk keeps the file visible and requires a whole-file decision.
+  const compactDiff = () => [{ startA: 1, startB: 1, truncated: true, lines: [] }];
+  const compactBytes = Buffer.byteLength(JSON.stringify(compactDiff()));
+  const candidates = [];
+  for (const [index, change] of changes.entries()) {
+    if (change?.type !== 'write' || !Array.isArray(change.diff) || !change.diff.length
+      || change.diff.some(hunk => hunk?.truncated)) continue;
+    const saved = Buffer.byteLength(JSON.stringify(change.diff)) - compactBytes;
+    if (saved > 0) candidates.push({ index, saved });
+  }
+  candidates.sort((a, b) => b.saved - a.saved);
+  for (const { index, saved } of candidates) {
+    changes[index] = { ...changes[index], diff: compactDiff() };
+    overflow -= saved;
+    if (overflow <= 0) break;
+  }
 }
 
 function estimateNativeOkResponseBytes(result) {
@@ -109,7 +138,7 @@ function buildOversizedTextPayloadChange(change = {}) {
     previousExists: change.previousExists === true,
     nativeOutputLimit: MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
     responseBudget: NATIVE_OK_RESPONSE_BUDGET_BYTES,
-    guidance: 'The text writeback payload is too large for native messaging after adding review diff and patch data. Apply the change in Overleaf directly, split the edit into smaller files, or rerun with a narrower focus.'
+    guidance: 'The text writeback payload still exceeds the native message size limit without a full preview. Request a smaller edit or split the changes across several turns.'
   };
 }
 
@@ -170,19 +199,59 @@ function truncateUtf8Text(value, maxBytes, suffix = '') {
 }
 
 function compactNativeResponseForBudget(result) {
-  return {
+  const notice = {
+    type: 'unsupported-local-file',
+    path: '',
+    reason: 'native_response_payload_exceeds_native_message_limit',
+    nativeOutputLimit: MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
+    responseBudget: NATIVE_OK_RESPONSE_BUDGET_BYTES,
+    guidance: 'The native response was too large. Request fewer changes per turn.',
+    omittedWriteCount: 0
+  };
+  const compact = {
     ...result,
     assistantMessage: truncateUtf8Text(result.assistantMessage || '', 4096),
     syncChanges: [],
-    unsupportedChanges: [{
-      type: 'unsupported-local-file',
-      path: '',
-      reason: 'native_response_payload_exceeds_native_message_limit',
-      nativeOutputLimit: MAX_NATIVE_OUTPUT_MESSAGE_BYTES,
-      responseBudget: NATIVE_OK_RESPONSE_BUDGET_BYTES,
-      guidance: 'The native response payload remained too large after inline payload degradation. Rerun with a narrower focus or apply the local changes directly in Overleaf.'
-    }]
+    unsupportedChanges: [notice]
   };
+  // Optional metadata must not crowd out all write evidence. Never shorten
+  // an opaque thread ID into a different identifier.
+  if (estimateNativeOkResponseBytes(compact) > NATIVE_OK_RESPONSE_BUDGET_BYTES) {
+    delete compact.workspacePath;
+    if (estimateNativeOkResponseBytes(compact) > NATIVE_OK_RESPONSE_BUDGET_BYTES) delete compact.threadId;
+  }
+  // Keep complete paths only. Reserve space for the final count even when
+  // other response metadata already consumes most of the available budget.
+  let remaining = Math.min(MAX_FALLBACK_WRITE_BYTES,
+    NATIVE_OK_RESPONSE_BUDGET_BYTES - estimateNativeOkResponseBytes(compact) - 10);
+  function retain(change, reason, attemptedChangeType) {
+    const entry = { type: 'unsupported-local-file', path: change.path, reason,
+      attemptedChangeType, previousExists: change.previousExists === true };
+    const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1;
+    if (!entry.path || compact.unsupportedChanges.length > MAX_FALLBACK_WRITES || bytes > remaining) {
+      notice.omittedWriteCount++;
+      return;
+    }
+    compact.unsupportedChanges.push(entry);
+    remaining -= bytes;
+  }
+  for (const change of result.unsupportedChanges || []) {
+    if (change.reason === 'text_payload_exceeds_native_message_limit'
+      || change.reason === 'binary_payload_exceeds_native_message_limit') {
+      retain(change, change.reason, change.attemptedChangeType);
+    }
+  }
+  // Asset references and other body-free operations can survive inline trimming.
+  for (const change of result.syncChanges || []) {
+    const binary = change.type === 'binary-create' || change.type === 'overwrite-binary';
+    retain(change, binary ? 'binary_payload_exceeds_native_message_limit'
+      : 'text_payload_exceeds_native_message_limit', change.type);
+  }
+  if (estimateNativeOkResponseBytes(compact) > NATIVE_OK_RESPONSE_BUDGET_BYTES) {
+    throw Object.assign(new Error('Native response metadata exceeds the message size limit.'),
+      { code: 'native_response_too_large' });
+  }
+  return compact;
 }
 
 module.exports = {

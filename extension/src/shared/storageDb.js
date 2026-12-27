@@ -466,6 +466,7 @@
       blockedFiles: normalizeFileSummaries(input.blockedFiles),
       appliedFiles: normalizeFileSummaries(input.appliedFiles),
       skippedFiles: normalizeFileSummaries(input.skippedFiles),
+      ...(Number.isSafeInteger(input.omittedSkippedCount) && input.omittedSkippedCount >= 0 ? { omittedSkippedCount: Math.min(input.omittedSkippedCount, 1000000) } : {}),
       resultStatus: typeof input.resultStatus === 'string' && input.resultStatus ? input.resultStatus : 'draft',
       saveVerification: input.saveVerification && typeof input.saveVerification === 'object'
         ? summarizeVerificationObject(input.saveVerification)

@@ -79,7 +79,7 @@
       diffSummary: normalizeDiffSummary(input.diffSummary),
       blockedFiles: normalizeFileSummaries(input.blockedFiles),
       appliedFiles: normalizeFileSummaries(input.appliedFiles),
-      skippedFiles: normalizeFileSummaries(input.skippedFiles),
+      ...normalizeAuditSkips(input),
       resultStatus: redactSecretLikeText(stringField(input.resultStatus)) || 'completed',
       saveVerification: normalizeObjectSummary(input.saveVerification)
     });
@@ -125,7 +125,7 @@
       diffSummary: normalizeDiffSummary(input.diffSummary),
       blockedFiles: normalizeFileSummaries(input.blockedFiles),
       appliedFiles: normalizeFileSummaries(input.appliedFiles),
-      skippedFiles: normalizeFileSummaries(input.skippedFiles),
+      ...normalizeAuditSkips(input),
       resultStatus: redactSecretLikeText(stringField(input.resultStatus)) || 'draft',
       saveVerification: normalizeObjectSummary(input.saveVerification)
     };
@@ -138,6 +138,19 @@
       source: redactSecretLikeText(stringField(finding.source)),
       preview: summarizePrompt(finding.preview)
     })).map(removeEmptyFields);
+  }
+
+  // The writeback plan passes one pathless aggregate through skippedFiles.
+  // Store its count separately so the file list contains no invented names.
+  function normalizeAuditSkips(input) {
+    const files = Array.isArray(input.skippedFiles) ? input.skippedFiles : [];
+    const aggregate = files.find(file => file?.reason === 'native_response_payload_exceeds_native_message_limit'
+      && !file.path && Number.isSafeInteger(file.omittedWriteCount) && file.omittedWriteCount > 0);
+    const count = aggregate?.omittedWriteCount ?? input.omittedSkippedCount;
+    return {
+      skippedFiles: normalizeFileSummaries(aggregate ? files.filter(file => file !== aggregate) : files),
+      ...(Number.isSafeInteger(count) && count >= 0 ? { omittedSkippedCount: Math.min(count, DIAGNOSTIC_COUNT_LIMIT) } : {})
+    };
   }
 
   function normalizeFileSummaries(files) {
@@ -634,7 +647,7 @@
       changedByteCount: sumFileBytes(changedFiles),
       blockedFileCount: blockedFiles.length,
       appliedFileCount: appliedFiles.length,
-      skippedFileCount: skippedFiles.length,
+      skippedFileCount: skippedFiles.length + (record.omittedSkippedCount || 0),
       skippedByteCount: sumFileBytes(skippedFiles),
       diffSummary: record.diffSummary,
       resultStatus: record.resultStatus,
