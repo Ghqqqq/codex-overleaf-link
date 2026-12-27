@@ -89,6 +89,21 @@ for (const [textTree, code, expectedClicks] of [
   });
 }
 
+test('a folder created before an upload that never starts keeps its file-tree failure through normalization', async t => {
+  const FailureReasons = require('../extension/src/shared/failureReasons');
+  const h = textHarness(t, { textTree: 'no-dialog' });
+  const result = await h.create('docs/TEMPLATE.md', '# Template');
+  assert.deepEqual(h.clicks, ['Add', 'New folder', 'Add', 'Upload']);
+  assert.equal(h.submissions.length, 0);
+  const [entry] = result.skipped;
+  assert.equal(entry.result.code, 'file_tree_operation_unverified');
+  assert.equal(entry.result.fileUploadAttempted, false);
+  const failure = FailureReasons.normalizeWritebackFailure(entry.result, entry.operation);
+  assert.equal(failure.code, 'file_tree_operation_unverified');
+  assert.equal(failure.changedDocument, true, 'the created folder remains a possible change');
+  assert.equal(FailureReasons.isUnconfirmedWriteFailure(failure), true);
+});
+
 test('text creation preserves a concurrent name collision without clicking Replace', async t => {
   const h = textHarness(t, { textTree: 'conflict' });
   const target = 'references.bib';
@@ -183,6 +198,140 @@ for (const interference of ['bytes', 'project']) {
     if (interference === 'bytes') assert.notEqual(sha256(h.server.get(TARGET)), sha256(PNG));
   });
 }
+
+test('a slow or failed baseline read is retryable and unavailable; only a real change reports changed', async () => {
+  const FailureReasons = require('../extension/src/shared/failureReasons');
+  const original = Buffer.from('original figure bytes'), replacement = Buffer.from('replacement figure bytes');
+  const overwrite = async baselineRead => {
+    const timers = [], responses = {};
+    const win = { crypto: webcrypto, File, FormData, atob, btoa,
+      setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; },
+      async fetch(url, init) {
+        assert.match(String(url), /\/file\/file-1$/, 'nothing is submitted before the original bytes are proven');
+        return baselineRead({ init, expire: () => setImmediate(() => timers.find(timer => !timer.cleared).fn()) });
+      } };
+    const uploader = Uploader.create({ window: win, document: { querySelector: () => null, querySelectorAll: () => [] },
+      treeOperations: { getProjectId: () => PROJECT, findFileTreeManager: () => null },
+      snapshotRouter: { buildProjectFileList: async () => ({ ok: true, files: [{ path: TARGET, id: 'file-1' }] }) } });
+    const broker = Broker.create({ sendBackgroundNative: async () => ({ ok: true }),
+      async callPageBridge(method, params) {
+        const handler = { binaryUploadBegin: 'begin', binaryUploadAppend: 'append', binaryUploadCommit: 'commit' }[method];
+        assert.ok(handler, 'a refused overwrite needs no receipt polling or abort');
+        return (responses[method] = await uploader[handler](params));
+      } });
+    const result = await broker.applyOperations({ runProjectId: PROJECT, operations: [{ type: 'overwrite-binary', path: TARGET,
+      size: replacement.length, sha256: sha256(replacement), contentBase64: replacement.toString('base64'),
+      previousSha256: sha256(original), previousSize: 3 * 1024 * 1024 }] });
+    const [entry] = result.skipped;
+    return { result, entry, failure: FailureReasons.normalizeWritebackFailure(entry.result, entry.operation),
+      waits: timers.map(timer => timer.ms), commitBudgetMs: responses.binaryUploadBegin.commitBudgetMs };
+  };
+  const hang = ({ init, expire }) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    expire();
+  });
+  for (const baselineRead of [hang, async () => { throw new TypeError('Failed to fetch'); },
+    async () => new Response('busy', { status: 503 })]) {
+    const { result, entry, failure, waits, commitBudgetMs } = await overwrite(baselineRead);
+    assert.equal(result.ok, false);
+    assert.equal(entry.result.code, 'binary_asset_baseline_unavailable');
+    assert.equal(failure.code, 'binary_asset_baseline_unavailable');
+    assert.equal(failure.retryable, true);
+    assert.equal(failure.changedDocument, false);
+    assert.equal(failure.evidence.writeStarted, false);
+    assert.equal(result.receiptUnconfirmed, false);
+    // 3 MiB of original bytes: 8 s plus 1 s per 512 KiB.
+    assert.deepEqual(waits, [14000]);
+    assert.ok(commitBudgetMs >= 2 * 14000 + 2 * Uploader.confirmationTimeoutMs(replacement.length),
+      'Content keeps polling the receipt for at least the Page baseline and confirmation waits');
+  }
+  for (const baselineRead of [async () => new Response(Buffer.from('collaborator figure bytes')),
+    async () => new Response('gone', { status: 404 })]) {
+    const { entry, failure } = await overwrite(baselineRead);
+    assert.equal(entry.result.code, 'binary_asset_baseline_changed');
+    assert.equal(failure.changedDocument, false);
+    assert.notEqual(failure.code, 'binary_asset_baseline_unavailable');
+  }
+  assert.equal(Uploader.baselineReadTimeoutMs(10 * 1024 * 1024), 28000);
+  assert.equal(Uploader.confirmationTimeoutMs(10 * 1024 * 1024), 32000);
+  assert.equal(Uploader.confirmationTimeoutMs(1), 14000);
+  // Each parent folder may have to be created and expanded; deep paths stay bounded.
+  const flat = Uploader.commitBudgetMs({ size: 1, path: 'fig.png' });
+  assert.equal(Uploader.commitBudgetMs({ size: 1, path: 'figures/plots/fig.png' }), flat + 2 * 25000);
+  assert.equal(Uploader.commitBudgetMs({ size: 1, path: 'a/b/c/d/e/f/fig.png' }), flat + 100000);
+});
+
+test('a baseline read that fails after the file was handed to Overleaf stays a write that needs review', async t => {
+  const FailureReasons = require('../extension/src/shared/failureReasons');
+  const original = Buffer.from('original figure bytes'), replacement = Buffer.from('replacement figure bytes');
+  let clock = 1000, fileReads = 0, replaceShown = false;
+  const timers = [], clicks = [];
+  t.mock.method(Date, 'now', () => clock);
+  const win = { crypto: webcrypto, File, atob, btoa,
+    DataTransfer: class { constructor() { const files = []; this.files = files; this.items = { add: file => files.push(file) }; } },
+    Event: class { constructor(type) { this.type = type; } },
+    setTimeout(fn, ms) {
+      const timer = { fn, ms };
+      timers.push(timer);
+      // Short UI pauses pass at once; a baseline read's timer only fires when the read hangs.
+      if (ms < 1000) setImmediate(() => { if (!timer.cleared) { clock += ms; fn(); } });
+      return timers.length;
+    },
+    clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; },
+    async fetch(url, init) {
+      assert.match(String(url), /\/file\/file-1$/);
+      // The second baseline read, at the Replace dialog, never answers.
+      if (++fileReads !== 2) return new Response(original);
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        setImmediate(() => {
+          const timer = timers.find(entry => !entry.cleared && !entry.fired && entry.ms >= 8000);
+          timer.fired = true; clock += timer.ms; timer.fn();
+        });
+      });
+    } };
+  const input = { className: 'uppy-Dashboard-input', disabled: false, isConnected: true, closest: () => null, getAttribute: () => '',
+    dispatchEvent(event) { if (event.type === 'change') replaceShown = true; } };
+  const dialog = { textContent: `Replace ${TARGET}?` };
+  const replace = { textContent: 'Replace', isConnected: true, click: () => clicks.push('Replace'),
+    closest: selector => selector === '[role="dialog"]' ? dialog : null };
+  const documentRef = { querySelector: () => null,
+    querySelectorAll: selector => selector === 'input[type="file"]' ? [input]
+      : selector === '[role="dialog"] button' && replaceShown ? [replace] : [] };
+  const uploader = Uploader.create({ window: win, document: documentRef,
+    treeOperations: { getProjectId: () => PROJECT, findFileTreeManager: () => null,
+      findFileTreeNode: () => null, projectPathExists: () => true },
+    snapshotRouter: { buildProjectFileList: async () => ({ ok: true, files: [{ path: TARGET, id: 'file-1' }] }) },
+    prepareUploadParent: async () => ({ parent: 'root' }), isUploadParentCurrent: () => true });
+  const broker = Broker.create({ now: () => clock, delay: async ms => { clock += ms; },
+    sendBackgroundNative: async () => ({ ok: true }),
+    callPageBridge(method, params) {
+      const handler = { binaryUploadBegin: 'begin', binaryUploadAppend: 'append', binaryUploadCommit: 'commit',
+        binaryUploadStatus: 'status' }[method];
+      assert.ok(handler, method);
+      return Promise.resolve(uploader[handler](params));
+    } });
+  const result = await broker.applyOperations({ runProjectId: PROJECT, operations: [{ type: 'overwrite-binary', path: TARGET,
+    size: replacement.length, sha256: sha256(replacement), contentBase64: replacement.toString('base64'),
+    previousSha256: sha256(original), previousSize: original.length }] });
+  const [entry] = result.skipped;
+  const failure = FailureReasons.normalizeWritebackFailure(entry.result, entry.operation);
+  assert.equal(replaceShown, true, 'the file was handed to Overleaf before the second read');
+  assert.deepEqual(clicks, [], 'Replace is never confirmed without a proven baseline');
+  assert.equal(result.receiptUnconfirmed, true);
+  assert.equal(entry.result.changedDocument, true);
+  assert.equal(entry.result.code, 'binary_asset_baseline_changed');
+  assert.notEqual(failure.code, 'binary_asset_baseline_unavailable');
+  assert.equal(failure.changedDocument, true);
+  assert.equal(failure.retryable, false);
+  assert.equal(FailureReasons.isUnconfirmedWriteFailure(failure), true);
+  // Defense in depth: the retryable code never reads as a safe preflight once the document may have changed.
+  const late = FailureReasons.normalizeWritebackFailure({ ok: false, code: 'binary_asset_baseline_unavailable', reason: 'timed out',
+    changedDocument: true, failure: { code: 'binary_asset_baseline_unavailable', stage: 'write', file: TARGET, changedDocument: true } },
+  { type: 'overwrite-binary', path: TARGET });
+  assert.deepEqual([late.stage, late.retryable, FailureReasons.isUnconfirmedWriteFailure(late)], ['write', false, true]);
+});
 
 async function harness(t, options = {}) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'col-binary-roundtrip-'));

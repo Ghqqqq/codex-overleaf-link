@@ -5,7 +5,7 @@
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
   'use strict';
 
-  var REVISION = '2026-12-24-v282-undo-save';
+  var REVISION = '2026-12-27-v282-writeback';
   var METHODS = freezeCatalog({
     initializeCapability: entry('bridge.initialize', 'control', 'none', 'default', false, 'none'),
     probe: entry('bridge.probe', 'read', 'none', 'default', false, 'safe'),
@@ -70,7 +70,70 @@
     return getMethod(name)?.projectIdentity === 'required';
   }
 
-  function resolveTimeoutMs(name, overrides) {
+  // One applyOperations RPC carries the whole Page batch. Its wait grows with
+  // the Page work still running (editor opens, file-tree operations, binary
+  // confirmation and mode switching) so a slow but healthy batch is not
+  // reported as an unconfirmed page_bridge_timeout. Receipt recovery still
+  // settles a batch that outlives this bound.
+  var WRITEBACK_TIMEOUT_MS = Object.freeze({
+    base: 45000,
+    perExtraEditedPath: 30000,
+    perBinaryOperation: 40000,
+    perFileTreeOperation: 15000,
+    modeSwitch: 15000,
+    cap: 300000
+  });
+
+  function writebackTimeoutMs(operations, options) {
+    var editedPaths = new Set();
+    var binary = 0;
+    var fileTree = 0;
+    (Array.isArray(operations) ? operations : []).forEach(function (operation) {
+      var type = operation && operation.type;
+      if (type === 'binary-create' || type === 'overwrite-binary') binary += 1;
+      else if (type === 'create' || type === 'rename' || type === 'move' || type === 'delete') fileTree += 1;
+      else if (type === 'edit') editedPaths.add(String(operation.path || ''));
+    });
+    var total = WRITEBACK_TIMEOUT_MS.base
+      + WRITEBACK_TIMEOUT_MS.perExtraEditedPath * Math.max(0, editedPaths.size - 1)
+      + WRITEBACK_TIMEOUT_MS.perBinaryOperation * binary
+      + WRITEBACK_TIMEOUT_MS.perFileTreeOperation * fileTree
+      + (options && options.trackChanges === true ? WRITEBACK_TIMEOUT_MS.modeSwitch : 0);
+    return Math.min(WRITEBACK_TIMEOUT_MS.cap, total);
+  }
+
+  // ensureReviewing and ensureEditing wait on the Page for each control's menu
+  // (about 1.2 s apiece) and then up to params.waitMs for the mode to confirm.
+  // The RPC allows that wait plus a fixed margin, never less than its class default.
+  var MODE_SWITCH_RPC_MARGIN_MS = 6000;
+  var MODE_SWITCH_RPC_CAP_MS = 30000;
+
+  function modeSwitchTimeoutMs(params, classDefaultMs) {
+    var fallback = Number.isFinite(classDefaultMs) && classDefaultMs > 0 ? classDefaultMs : 8000;
+    var waitMs = params && params.waitMs != null ? Number(params.waitMs) : NaN;
+    return Number.isFinite(waitMs) && waitMs >= 0
+      ? Math.max(fallback, Math.min(MODE_SWITCH_RPC_CAP_MS, waitMs + MODE_SWITCH_RPC_MARGIN_MS)) : fallback;
+  }
+
+  // binaryUploadCommit carries the commit budget its begin reported, so the RPC
+  // outlasts the Page's scaled baseline, folder and confirmation waits.
+  var BINARY_COMMIT_RPC_MS = Object.freeze({ margin: 15000, cap: 300000 });
+
+  function binaryCommitTimeoutMs(params, classDefaultMs) {
+    var fallback = Number.isFinite(classDefaultMs) && classDefaultMs > 0 ? classDefaultMs : 45000;
+    var budget = params && params.commitBudgetMs != null ? Number(params.commitBudgetMs) : NaN;
+    return Number.isFinite(budget) && budget > 0
+      ? Math.min(BINARY_COMMIT_RPC_MS.cap, Math.max(fallback, budget + BINARY_COMMIT_RPC_MS.margin)) : fallback;
+  }
+
+  // Page confirms Reviewing or Editing (or leaves Track for no-trace Undo)
+  // before the first operation of these batches.
+  function switchesWriteMode(params) {
+    return Boolean(params) && (params.requireReviewing === true || params.requireEditing === true
+      || params.reviewingPolicy === 'no-trace-undo');
+  }
+
+  function resolveTimeoutMs(name, overrides, params) {
     overrides = overrides || {};
     var timeoutClass = getMethod(name)?.timeoutClass || 'default';
     var defaults = {
@@ -82,13 +145,21 @@
       writeback: 45000
     };
     var candidate = Number(overrides[timeoutClass]);
-    return Number.isFinite(candidate) && candidate > 0 ? candidate : defaults[timeoutClass];
+    if (Number.isFinite(candidate) && candidate > 0) return candidate;
+    if (name === 'applyOperations') {
+      return writebackTimeoutMs(params && params.operations, { trackChanges: switchesWriteMode(params) });
+    }
+    if (name === 'ensureReviewing' || name === 'ensureEditing') {
+      return modeSwitchTimeoutMs(params, defaults[timeoutClass]);
+    }
+    if (name === 'binaryUploadCommit') return binaryCommitTimeoutMs(params, defaults[timeoutClass]);
+    return defaults[timeoutClass];
   }
 
-  function resolveDispatchPolicy(name, overrides) {
+  function resolveDispatchPolicy(name, overrides, params) {
     var method = getMethod(name);
     return Object.freeze({
-      timeoutMs: resolveTimeoutMs(name, overrides),
+      timeoutMs: resolveTimeoutMs(name, overrides, params),
       cancellation: method ? method.cancellation : 'none',
       retryClass: method ? method.retryClass : 'none',
       automaticAttempts: 1
@@ -135,14 +206,18 @@
   return Object.freeze({
     METHODS: METHODS,
     REVISION: REVISION,
+    binaryCommitTimeoutMs: binaryCommitTimeoutMs,
     capabilityReport: capabilityReport,
     getMethod: getMethod,
     isCancellable: isCancellable,
     listMethods: listMethods,
+    modeSwitchTimeoutMs: modeSwitchTimeoutMs,
     normalizeFailure: normalizeFailure,
     requiresProjectIdentity: requiresProjectIdentity,
     resolveDispatchPolicy: resolveDispatchPolicy,
     resolveTimeoutMs: resolveTimeoutMs,
-    withCapabilityReport: withCapabilityReport
+    WRITEBACK_TIMEOUT_MS: WRITEBACK_TIMEOUT_MS,
+    withCapabilityReport: withCapabilityReport,
+    writebackTimeoutMs: writebackTimeoutMs
   });
 });

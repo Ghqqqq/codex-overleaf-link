@@ -69,7 +69,8 @@
       } catch (error) {
         return { ok: false, error: `Page bridge unavailable: ${error.message}` };
       }
-      return send(method, params, Contract.resolveDispatchPolicy(method, timeoutOverrides));
+      // applyOperations sizes its wait from the batch it carries.
+      return send(method, params, Contract.resolveDispatchPolicy(method, timeoutOverrides, params));
     }
 
     function send(method, params, policy = {}) {
@@ -77,7 +78,7 @@
       return new Promise((resolve, reject) => {
         const requestTimeoutMs = Number.isFinite(Number(policy.timeoutMs))
           ? Number(policy.timeoutMs)
-          : Contract.resolveTimeoutMs(method, timeoutOverrides);
+          : Contract.resolveTimeoutMs(method, timeoutOverrides, params);
         // Review preparation and its nested writes share the transport budget.
         if (Contract.getMethod(method)?.timeoutClass === 'lifecycle') {
           params = { ...params, deadlineAt: params?.deadlineAt == null ? now() + requestTimeoutMs
