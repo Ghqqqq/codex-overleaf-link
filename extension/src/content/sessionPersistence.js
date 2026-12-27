@@ -103,7 +103,13 @@
       .map(record => applyQueuePolicy(record, record, options, queueTombstones));
     const deletedExisting = existingSessions.filter(record => deleted.has(record.id));
     if (deletedExisting.length) {
-      await Promise.all(deletedExisting.map(record => StorageDb.deleteRecord('sessions', record.id)));
+      // Recovery of earlier tombstones can encounter a row that still exists.
+      // Bind cleanup to the scoped revision seen in this scan.
+      if (shared && deletedExisting.some(record => !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1)) {
+        throw Object.assign(new Error('Missing session revision.'), { code: 'shared_session_conflict' });
+      }
+      await Promise.all(deletedExisting.map(record => StorageDb.deleteRecord('sessions', record.id,
+        shared ? { accountScopeId, projectId, expectedRevision: record.sharedRevision } : undefined)));
     }
     const existingById = new Map(existingSessions
       .filter(record => !deleted.has(record.id))

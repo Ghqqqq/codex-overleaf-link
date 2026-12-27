@@ -862,6 +862,131 @@ async function page(network, tabId, migrationStore = migration) {
 const queued = () => RunInputQueue.enqueue([], { id: 'job', text: 'Follow up', payload: { mode: 'auto' } }).queue;
 const stored = (network, id = 's00') => network.db.peek('sessions', [scope.accountScopeId, id]);
 
+function editorDeletion(view, confirm, getScope = () => scope) {
+  const context = { window: {}, document: {} };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(
+    require.resolve('../extension/src/content/sessionManager'), 'utf8'), context);
+  const native = [], toasts = [];
+  const manager = context.window.CodexOverleafSessionManager.create({
+    SessionState: State, StorageDb: view.StorageDb, getScope,
+    SessionMenuView: { create: () => ({}) }, SessionPanel: { getDisplayTitle: (_, session) => session.title },
+    getSessionPanelInstance: () => null, tr: key => key, tx: en => en,
+    getState: () => view.state, setState: next => { view.state = next; }, applyStateToPanel() {},
+    showPluginConfirm: confirm, saveState: view.save,
+    showPluginToast: (message, options) => toasts.push({ message, ...options }),
+    sendBackgroundNative: async request => { native.push(request); return { ok: true }; }
+  });
+  return { remove: () => manager.deleteSessionWithConfirm('s00'), native, toasts };
+}
+
+test('an editor reset confirmed after a peer starts a run preserves the run and its final answer', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { codexThreadId: 'thread' });
+  const deleted = new Set();
+  const local = await page(network, 1, { ...migration, getDeletedSessionIds: () => [...deleted],
+    async addSessionTombstones(_projectId, ids) { for (const id of ids) deleted.add(id); } });
+  const peer = await page(network, 2);
+  const editor = editorDeletion(local, async () => {
+    assert.equal(stored(network).revision, 1);
+    peer.state = State.updateActiveSession(peer.state, { runs: [
+      { id: 'run', runProjectId: scope.projectId, task: 'Read paper', status: 'running' }
+    ] });
+    await peer.save();
+    assert.equal(stored(network).revision, 2);
+    return true;
+  });
+  await editor.remove();
+  assert.equal(stored(network)?.revision, 2, 'the stale confirmation must keep the running revision');
+  assert.equal(stored(network).record.runs[0].status, 'running');
+  assert.equal(local.state.activeSessionId, 's00');
+  assert.equal(network.db.peek('tombstones', [scope.accountScopeId, 's00']), undefined);
+  assert.equal((await local.readMeta()).sessionTombstones?.s00, undefined);
+  assert.equal(deleted.size, 0);
+  assert.equal(editor.native.length, 0);
+  assert.equal(editor.toasts.at(-1)?.status, 'warning');
+  assert.match(editor.toasts.at(-1).message, /changed/i);
+  Object.assign(peer.state.sessions[0].runs[0], { status: 'completed',
+    events: [{ kind: 'report', title: 'Answer', detail: 'Peer answer', status: 'completed' }] });
+  await peer.save();
+  const saved = await connect(network, 3).getRecord('sessions', 's00');
+  assert.equal(saved.runs[0].status, 'completed');
+  assert.equal(saved.runs[0].events[0].detail, 'Peer answer');
+});
+
+test('editor deletion rejects a peer edit and cleans the idle thread only after a fresh confirmation', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { codexThreadId: 'thread' });
+  seed(network, 's01');
+  const local = await page(network, 1), peer = await page(network, 2);
+  const stale = editorDeletion(local, async () => {
+    peer.state = State.updateActiveSessionDraft(peer.state, 'Changed while confirming');
+    await peer.save();
+    return true;
+  });
+  await stale.remove();
+  assert.equal(stored(network)?.record.task, 'Changed while confirming');
+  assert.equal(stale.native.length, 0);
+  assert.equal(stale.toasts.at(-1)?.status, 'warning');
+  const fresh = editorDeletion(peer, async () => true);
+  const hold = network.holdMessage('delete', 2);
+  const deleting = fresh.remove();
+  const request = await hold.entered.promise;
+  assert.equal(request.message.expectedRevision, 2);
+  assert.equal(peer.state.activeSessionId, 's00');
+  assert.equal((await peer.readMeta()).sessionTombstones?.s00, undefined);
+  assert.equal(fresh.native.length, 0);
+  await network.deliver(request);
+  await deleting;
+  assert.equal(stored(network), undefined);
+  assert.ok(network.db.peek('tombstones', [scope.accountScopeId, 's00']));
+  assert.ok((await peer.readMeta()).sessionTombstones.s00);
+  assert.equal(peer.state.activeSessionId, 's01');
+  assert.equal(fresh.native.length, 1);
+  assert.equal(fresh.native[0].method, 'codex.history.clearPlugin');
+  assert.equal(fresh.native[0].params.threadId, 'thread');
+});
+
+test('a matching revision cannot delete a running or queued session', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const db = connect(network, 1);
+  for (const fields of [{ runs: [{ id: 'run', status: 'running' }] }, { pendingInputs: queued() }]) {
+    seed(network, 's00', fields);
+    await assert.rejects(db.deleteRecord('sessions', 's00', { ...scope, expectedRevision: 1 }),
+      { code: 'history_clear_busy' });
+    assert.equal(stored(network).revision, 1);
+    assert.equal(network.db.peek('tombstones', [scope.accountScopeId, 's00']), undefined);
+  }
+});
+
+test('editor deletion stays in the confirmed route and removes never-stored drafts only while absent', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const local = await page(network, 1);
+  const draft = State.normalizePanelState({ sessions: [record('s00', 'Unsaved draft')], activeSessionId: 's00' });
+  local.state = draft;
+  const unsaved = editorDeletion(local, async () => true);
+  await unsaved.remove();
+  assert.notEqual(local.state.activeSessionId, 's00');
+  assert.equal(unsaved.native.length, 0);
+  assert.equal(network.messages.some(({ message }) => ['delete', 'put', 'meta-write'].includes(message.method)), false);
+
+  local.state = draft;
+  const appeared = editorDeletion(local, async () => { seed(network, 's00'); return true; });
+  await appeared.remove();
+  assert.equal(local.state.activeSessionId, 's00');
+  assert.equal(appeared.toasts.at(-1)?.status, 'warning');
+  assert.equal(appeared.native.length, 0);
+  const route = { ...scope, generation: 1 };
+  const navigated = editorDeletion(local, async () => { route.generation++; return true; }, () => route);
+  await navigated.remove();
+  assert.equal(stored(network)?.revision, 1);
+  assert.equal(navigated.native.length, 0);
+  assert.equal(network.messages.some(({ message }) => message.method === 'delete'), false);
+});
+
 test('queue cleanup does not make unseen peer runs, Undo and draft the next autosave baseline', async context => {
   const network = createNetwork();
   context.after(() => network.close());

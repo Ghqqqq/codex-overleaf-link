@@ -338,8 +338,10 @@
       const tx = preflight ? db.transaction('sessions', 'readonly')
         : db.transaction(['sessions', 'tombstones', 'migrations'], 'readwrite');
       const done = finished(tx), sessions = tx.objectStore('sessions');
-      const busy = record => record.pendingInputs?.some(item => item?.status === 'claimed')
-        || record.runs?.some(run => run?.status === 'running' || run?.undoStatus === 'running' || run?.retryingWriteback
+      const busy = record => record.pendingInputs?.some(item => item?.status === 'claimed'
+          || (id && ['queued', 'executing', 'steering'].includes(item?.status)))
+        || record.runs?.some(run => run?.status === 'running' || (id && run?.status === 'queued')
+          || run?.undoStatus === 'running' || run?.retryingWriteback
           || (Number.isFinite(message.confirmedAt) && Date.parse(run?.startedAt) >= message.confirmedAt));
       let rejected;
       if (id) {
@@ -350,7 +352,7 @@
             || (message.expectedRevision !== undefined && existing?.revision !== message.expectedRevision)) {
             rejected = conflict(); tx.abort(); return;
           }
-          if (message.expectedRevision !== undefined && busy(existing.record)) {
+          if (existing && busy(existing.record)) {
             rejected = failure('history_clear_busy', 'A run is in progress.'); tx.abort(); return;
           }
           tx.objectStore('tombstones').put({ accountScopeId: value.accountScopeId, id, deletedAt: Date.now() });

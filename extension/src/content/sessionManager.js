@@ -25,6 +25,9 @@
     } = SessionState;
     const {
       tr,
+      tx,
+      StorageDb,
+      getScope,
       showPluginConfirm,
       showPluginToast,
       sendBackgroundNative,
@@ -196,55 +199,95 @@
       return;
     }
 
-    const remaining = (getState().sessions || []).filter(session => session.id !== sessionId);
+    const lastSession = getState().sessions.length === 1;
+    const empty = !isDisplayableSession(target);
+    if (empty && lastSession) return;
 
-    // An empty (non-displayable) session has no task/runs/history and no native
-    // thread, so deleting it is a lossless local action — skip the destructive
-    // modal. Deleting the sole empty session would just mint another empty, so
-    // it is a no-op.
-    if (!isDisplayableSession(target)) {
-      if (!remaining.length) {
-        return;
+    const scope = { ...getScope?.() };
+    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
+    const { updatedAt, codexThreadId: threadId = '' } = target;
+    const changed = () => Object.assign(new Error('Session changed.'), { code: 'shared_session_conflict' });
+    const inScope = () => {
+      const current = getScope?.();
+      return (!shared || (scope.accountScopeId && scope.projectId))
+        && shared === (StorageDb?.sharedSessionsEnabled?.() === true)
+        && current?.accountScopeId === scope.accountScopeId && current?.projectId === scope.projectId
+        && current?.generation === scope.generation;
+    };
+    const assertScope = () => { if (!inScope()) throw changed(); };
+    const assertCurrent = () => {
+      assertScope();
+      const current = getState().sessions.find(session => session.id === sessionId);
+      if (!current || current.updatedAt !== updatedAt || (current.codexThreadId || '') !== threadId
+        || isSessionRunning(current)) throw changed();
+    };
+    let localOnly = false;
+    try {
+      let expectedRevision;
+      if (shared) {
+        assertScope();
+        // A read for confirmation must not adopt peer edits as this page's merge baseline.
+        const record = await StorageDb.getRecord('sessions', sessionId, { adopt: false });
+        assertCurrent();
+        if (record === null && !StorageDb.wasSharedSessionStored(sessionId)) {
+          localOnly = true;
+        } else {
+          if (!record || record.id !== sessionId || record.accountScopeUnavailable
+            || record.accountScopeId !== scope.accountScopeId || record.projectId !== scope.projectId
+            || (record.codexThreadId || '') !== threadId || (empty && isDisplayableSession(record))
+            || !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1) throw changed();
+          expectedRevision = record.sharedRevision;
+        }
       }
-      setState(deleteSession(getState(), sessionId));
-      await saveState({ deletedSessionIds: [sessionId] });
-      applyStateToPanel();
-      showPluginToast(tr('deleteSessionDeletedToast'), { status: 'info' });
-      return;
-    }
 
-    // Deleting the only session is really a reset (deleteSession mints a fresh
-    // empty replacement), so use honest copy for that case.
-    const lastSession = remaining.length === 0;
-    const approved = await showPluginConfirm({
-      title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
-      message: lastSession
-        ? tr('resetSessionMessage')
-        : [
-          getSessionDisplayTitle(target),
-          '',
-          tr('deleteSessionMessage')
-        ].join('\n'),
-      confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
-      cancelLabel: tr('confirmDefaultCancel'),
-      destructive: true
-    });
-    if (!approved) {
+      const approved = empty || await showPluginConfirm({
+        title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
+        message: lastSession
+          ? tr('resetSessionMessage')
+          : [getSessionDisplayTitle(target), '', tr('deleteSessionMessage')].join('\n'),
+        confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
+        cancelLabel: tr('confirmDefaultCancel'),
+        destructive: true
+      });
+      if (!approved) return;
+
+      assertCurrent();
+      if (localOnly) {
+        const latest = await StorageDb.getRecord('sessions', sessionId, { adopt: false });
+        assertCurrent();
+        if (latest !== null || StorageDb.wasSharedSessionStored(sessionId)) throw changed();
+      } else if (shared) {
+        // saveState fences the deletion with local tombstones before writing sessions.
+        // Only enter that path once the shared transaction has committed.
+        const deleted = await StorageDb.deleteRecord('sessions', sessionId, { ...scope, expectedRevision, assertCurrent });
+        if (deleted !== true) throw new Error('Unconfirmed session deletion.');
+        if (!inScope()) return;
+      }
+    } catch (error) {
+      const message = error?.code === 'shared_session_conflict'
+        ? tx('This session changed in another tab and was not deleted.', '此会话已在其他标签页中更改，未被删除。')
+        : error?.code === 'history_clear_busy'
+          ? tx('This session has a running or queued task and was not deleted.', '此会话有正在运行或排队的任务，未被删除。')
+          : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
+      showPluginToast(message, { status: 'warning', sticky: true });
       return;
     }
 
     setState(deleteSession(getState(), sessionId));
-    await saveState({ deletedSessionIds: [sessionId] });
+    if (!localOnly) await saveState({ deletedSessionIds: [sessionId] });
+    if (!inScope()) return;
     applyStateToPanel();
+    if (empty || localOnly) {
+      showPluginToast(tr('deleteSessionDeletedToast'), { status: 'info' });
+      return;
+    }
 
     try {
       const response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',
-        params: {
-          sessionId,
-          threadId: target.codexThreadId || ''
-        }
-      });
+        params: { sessionId, threadId }
+      }, { assertCurrent: assertScope });
+      if (!inScope()) return;
       if (!response?.ok) {
         showPluginToast(tr('deleteSessionHistoryFailedToast', { message: response?.error?.message || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true });
       } else if (response.result?.skipped && response.result?.reason === 'external_agent_history') {
@@ -255,6 +298,7 @@
         showPluginToast(tr('deleteSessionDoneToast'), { status: 'completed' });
       }
     } catch (error) {
+      if (!inScope()) return;
       showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true });
     }
   }
