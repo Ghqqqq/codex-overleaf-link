@@ -25,6 +25,8 @@ const Settlement = require('../extension/src/shared/writebackSettlement');
 const PROJECT = 'binary-roundtrip-project';
 const TARGET = 'probe.png';
 const PNG = makePng();
+// A collaborator's root figure that shares the nested upload's file name.
+const DECOY = Buffer.concat([PNG, Buffer.from('collaborator')]);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const before = { id: PROJECT, capabilities: { fullProjectSnapshot: true }, files: [
   { path: 'main.tex', content: 'main original' },
@@ -146,31 +148,57 @@ function textHarness(t, options) {
     { ...options, runProjectId: PROJECT, baseFiles: before.files }) };
 }
 
-test('binary upload, server save proof and repeated Undo preserve exact bytes and paths', async t => {
-  const h = await harness(t, { compression: 8 });
-  const applied = await h.upload();
-  const snapshot = await h.snapshot();
-  const check = await Writeback.buildSaveCheck(applied, h.before, { projectId: PROJECT });
-  const saved = await Writeback.confirmSaveCheck(check, { assertCurrent: h.assertCurrent, readSnapshot: h.snapshot });
-  const undone = await h.undo(applied);
-  assert.equal(applied.ok, true);
-  assert.equal(saved.ok, true, JSON.stringify({ saved, undone, paths: snapshot.files.map(file => file.path) }));
-  assert.equal(undone.ok, true, JSON.stringify(undone));
-  const actual = snapshot.files.find(file => file.path === TARGET);
-  assert.deepEqual(Buffer.from(actual.contentBase64, 'base64'), PNG);
-  assert.equal(check.files[0].sha256, sha256(PNG));
-  assert.equal(h.server.has(TARGET), false);
-  assert.equal(h.server.has('figures/' + TARGET), false);
-  assert.equal(h.server.get('main.tex').toString(), 'main original');
-  assert.equal(h.server.get('figures/seed.tex').toString(), 'nested original');
-  assert.equal(h.submissions.length, 1);
-  assert.equal(h.submissions[0].path, TARGET);
-  assert.ok(h.chunkReads() > 1, 'Exercise actual native chunk assembly');
-  const repeated = await h.undo(applied);
-  assert.equal(repeated.ok, true);
-  assert.equal(repeated.idempotent, true);
-  assert.equal(repeated.changedDocument, false);
-});
+for (const target of [TARGET, 'figures/' + TARGET]) {
+  test(`binary upload, server save proof and repeated Undo preserve exact bytes and paths for ${target}`, async t => {
+    // The nested figure has no text path or doc record; Undo binds its row by native ancestry only.
+    const nested = target.includes('/');
+    const h = await harness(t, { compression: 8, target, rootDecoy: nested });
+    const applied = await h.upload();
+    const snapshot = await h.snapshot();
+    const check = await Writeback.buildSaveCheck(applied, h.before, { projectId: PROJECT });
+    const saved = await Writeback.confirmSaveCheck(check, { assertCurrent: h.assertCurrent, readSnapshot: h.snapshot });
+    const undone = await h.undo(applied);
+    assert.equal(applied.ok, true);
+    assert.equal(saved.ok, true, JSON.stringify({ saved, undone, paths: snapshot.files.map(file => file.path) }));
+    assert.equal(undone.ok, true, JSON.stringify(undone));
+    assert.deepEqual([undone.changedDocument, undone.verified, undone.verification], [true, true, 'overleaf-zip']);
+    const actual = snapshot.files.find(file => file.path === target);
+    assert.deepEqual(Buffer.from(actual.contentBase64, 'base64'), PNG);
+    assert.equal(check.files[0].sha256, sha256(PNG));
+    assert.equal(h.server.has(target), false);
+    assert.equal(h.deletions(), 1);
+    if (nested) assert.deepEqual(h.server.get(TARGET), DECOY, 'the same-named root file is not deleted');
+    else assert.equal(h.server.has('figures/' + TARGET), false);
+    assert.equal(h.server.get('main.tex').toString(), 'main original');
+    assert.equal(h.server.get('figures/seed.tex').toString(), 'nested original');
+    assert.equal(h.submissions.length, 1);
+    assert.equal(h.submissions[0].path, target);
+    assert.ok(h.chunkReads() > 1, 'Exercise actual native chunk assembly');
+    const repeated = await h.undo(applied);
+    assert.equal(repeated.ok, true);
+    assert.equal(repeated.idempotent, true);
+    assert.equal(repeated.changedDocument, false);
+  });
+}
+
+for (const [mismatch, changeTree] of [
+  ['its row is missing while a root file has the same name', h => h.rows.delete('figures/' + TARGET)],
+  ['its folder row was renamed', h => h.rows.get('figures').rename('figs')]
+]) {
+  test(`nested binary Undo deletes nothing when ${mismatch}`, async t => {
+    const h = await harness(t, { target: 'figures/' + TARGET, rootDecoy: true });
+    const applied = await h.upload();
+    assert.equal(applied.ok, true, JSON.stringify(applied));
+    changeTree(h);
+    const result = await h.undo(applied);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'file_tree_controls_unavailable');
+    assert.equal(result.changedDocument, false);
+    assert.equal(h.deletions(), 0);
+    assert.deepEqual(h.server.get('figures/' + TARGET), PNG);
+    assert.deepEqual(h.server.get(TARGET), DECOY);
+  });
+}
 
 test('native-tree basename fallback cannot certify a misplaced PNG or replay its upload', async t => {
   const h = await harness(t, { forceWrongParent: true });
@@ -334,13 +362,15 @@ test('a baseline read that fails after the file was handed to Overleaf stays a w
 });
 
 async function harness(t, options = {}) {
+  const { target = TARGET } = options;
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'col-binary-roundtrip-'));
   t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
   await Mirror.syncOverleafToMirror({ projectId: PROJECT, rootDir, project: before });
   const mirror = Mirror.getProjectMirror(PROJECT, { rootDir });
-  fs.writeFileSync(path.join(mirror.workspacePath, TARGET), PNG);
+  fs.mkdirSync(path.dirname(path.join(mirror.workspacePath, target)), { recursive: true });
+  fs.writeFileSync(path.join(mirror.workspacePath, target), PNG);
   const prepared = Native.prepareBinaryAssetChanges({ projectId: PROJECT, rootDir, changes: [
-    { type: 'binary-create', path: TARGET, size: PNG.length, sha256: sha256(PNG) }
+    { type: 'binary-create', path: target, size: PNG.length, sha256: sha256(PNG) }
   ] });
   assert.deepEqual(prepared.unsupportedChanges, []);
   const ref = prepared.changes[0].assetRef;
@@ -402,6 +432,9 @@ function overleafHarness(t, options) {
     querySelector: () => null, querySelectorAll: () => allRows(),
     closest: selector => selector === '[role="tree"]' ? root : null
   };
+  // Rows follow current Overleaf: a treeitem labelled with its basename holds an entity with
+  // data-file-id and data-file-type, and a folder's children sit in a sibling [role="tree"] group.
+  // No doc record or window global names a binary file.
   function makeRow(filePath, type) {
     const parent = groups.get(filePath.split('/').slice(0, -1).join('/')) || root;
     const entity = { dataset: { fileId: 'id-' + filePath, fileType: type },
@@ -439,6 +472,7 @@ function overleafHarness(t, options) {
     const row = visible({
       textContent: label.textContent, parentElement: parent, dataset: {}, entity, type,
       classList: { contains: () => false },
+      rename(name) { label.textContent = row.textContent = name; },
       getAttribute: key => ({ role: 'treeitem', 'aria-label': label.textContent,
         'aria-selected': selected === row ? 'true' : 'false', 'aria-expanded': type === 'folder' ? 'true' : '' }[key] || ''),
       querySelectorAll: selector => selector === '.item-name' ? [label] : [],
@@ -465,6 +499,7 @@ function overleafHarness(t, options) {
   const folder = makeRow('figures', 'folder');
   makeRow('figures/seed.tex', 'doc');
   if (existingFolder) makeRow(existingFolder, 'folder');
+  if (options.rootDecoy) { server.set(TARGET, DECOY); makeRow(TARGET, 'file'); }
   selected = folder;
   const input = visible({
     className: 'uppy-Dashboard-input', isConnected: true, multiple: true,

@@ -341,7 +341,7 @@
 
     async function findFolderId(parentPath) {
       const node = parentPath ? (deps.findFolderNode?.(parentPath)
-        || findNativeTreeNode(parentPath, 'folder') || treeOperations.findFileTreeNode(parentPath)) : null;
+        || findNativeTreeNode(documentRef, parentPath, 'folder') || treeOperations.findFileTreeNode(parentPath)) : null;
       const domId = readTreeEntityId(node);
       if (domId) return domId;
       for (const root of [windowRef._ide, windowRef.Overleaf, windowRef.overleaf, windowRef.OL]) {
@@ -414,7 +414,7 @@
       const nativeRoot = documentRef.querySelector?.('[data-testid="file-tree-list-root"]');
       // The generic adapter may resolve a root basename to another folder.
       // Only the native ancestry or an exact metadata path can bind old bytes.
-      const node = nativeRoot ? findNativeTreeNode(transfer.path, 'file') : null;
+      const node = nativeRoot ? findNativeTreeNode(documentRef, transfer.path, 'file') : null;
       let id = readTreeEntityId(node);
       if (!id) {
         const list = await snapshotRouter?.buildProjectFileList({ force: true, maxAgeMs: 0, preferLightweight: true, allowZipFallback: false });
@@ -491,30 +491,6 @@
       }
       return '';
     }
-    function findNativeTreeNode(projectPath, type) {
-      const root = documentRef.querySelector?.('[data-testid="file-tree-list-root"]');
-      for (const row of root?.querySelectorAll?.('[role="treeitem"]') || []) {
-        const entity = row.querySelector?.(':scope > .entity[data-file-id]');
-        if (entity?.dataset?.fileType === type && readNativeTreePath(row, root) === projectPath) return row;
-      }
-      return null;
-    }
-    function readNativeTreePath(row, root) {
-      const parts = [row.getAttribute('aria-label')];
-      let group = row.closest('[role="tree"]');
-      const seen = new Set();
-      while (group && group !== root) {
-        if (seen.has(group) || seen.size >= 64) return '';
-        seen.add(group);
-        const folder = group.previousElementSibling;
-        const entity = folder?.querySelector?.(':scope > .entity[data-file-id]');
-        if (folder?.getAttribute?.('role') !== 'treeitem' || entity?.dataset?.fileType !== 'folder') return '';
-        parts.unshift(folder.getAttribute('aria-label'));
-        group = group.parentElement?.closest?.('[role="tree"]');
-      }
-      if (group !== root || parts.some(part => !part || /[/\\]/.test(part))) return '';
-      return parts.join('/');
-    }
     async function waitForPath(transfer, result, timeoutMs) {
       const projectPath = transfer.path;
       const deadline = Date.now() + timeoutMs;
@@ -525,7 +501,7 @@
         // native tree, require the exact ancestry; the generic tree adapter
         // can resolve a root name to an identically named nested file.
         const nativeRoot = documentRef.querySelector?.('[data-testid="file-tree-list-root"]');
-        const node = nativeRoot ? findNativeTreeNode(projectPath, 'file')
+        const node = nativeRoot ? findNativeTreeNode(documentRef, projectPath, 'file')
           : treeOperations.findFileTreeNode(projectPath, { invalidateCache: true });
         let observed = node || (!nativeRoot && treeOperations.projectPathExists(projectPath))
           ? { path: projectPath, id: readTreeEntityId(node) } : null;
@@ -568,6 +544,33 @@
     return { abort, append, begin, commit, status };
   }
 
+  // Bind a project path to a native file-tree row only by exact ancestry: the
+  // row's own name and every folder row up to the root list. There is no
+  // basename fallback and no text-path heuristic, so binary rows resolve too.
+  function findNativeTreeNode(documentRef, projectPath, type) {
+    const root = documentRef.querySelector?.('[data-testid="file-tree-list-root"]');
+    for (const row of root?.querySelectorAll?.('[role="treeitem"]') || []) {
+      const entity = row.querySelector?.(':scope > .entity[data-file-id]');
+      if (entity?.dataset?.fileType === type && readNativeTreePath(row, root) === projectPath) return row;
+    }
+    return null;
+  }
+  function readNativeTreePath(row, root) {
+    const parts = [row.getAttribute('aria-label')];
+    let group = row.closest('[role="tree"]');
+    const seen = new Set();
+    while (group && group !== root) {
+      if (seen.has(group) || seen.size >= 64) return '';
+      seen.add(group);
+      const folder = group.previousElementSibling;
+      const entity = folder?.querySelector?.(':scope > .entity[data-file-id]');
+      if (folder?.getAttribute?.('role') !== 'treeitem' || entity?.dataset?.fileType !== 'folder') return '';
+      parts.unshift(folder.getAttribute('aria-label'));
+      group = group.parentElement?.closest?.('[role="tree"]');
+    }
+    if (group !== root || parts.some(part => !part || /[/\\]/.test(part))) return '';
+    return parts.join('/');
+  }
   function scaledWaitMs(budget, bytes) {
     const size = Number(bytes);
     const steps = Number.isFinite(size) && size > 0 ? Math.ceil(Math.min(size, MAX_ASSET_BYTES) / budget.stepBytes) : 0;
@@ -660,5 +663,5 @@
   }
   function failure(code, reason) { return { ok: false, code, reason, changedDocument: false }; }
   return { assignFilesToInput, baselineReadTimeoutMs, chooseOverleafFileInput, commitBudgetMs, confirmationTimeoutMs, create,
-    formatUploadHttpError, joinChunks, normalizePath };
+    findNativeTreeNode, formatUploadHttpError, joinChunks, normalizePath };
 });

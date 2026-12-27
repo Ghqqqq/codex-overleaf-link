@@ -813,6 +813,9 @@
         return matches[0];
       };
       const resolveRow = () => {
+        // The generic tree index only names text paths. A binary row binds by
+        // its exact native ancestry; a same-named row elsewhere never matches.
+        if (binary) return uploadHelpers?.findNativeTreeNode?.(document, target, 'file') || null;
         const node = findFileTreeNode(target, { invalidateCache: true });
         return node?.closest?.('[role="treeitem"]') || node;
       };

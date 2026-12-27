@@ -28,6 +28,7 @@
 - Large messages to the Native Host are decoded in linear time.
 - Links and file names containing a backslash that an agent creates in the local project copy are reported as unsupported instead of failing the run, and the subagent queue refuses links.
 - A stopped run's sensitive-content check no longer carries into the next run, and background refresh skips the project download while the local copy is fenced off after an interrupted run.
+- Undo removes a generated figure or other binary file inside a folder; before, Undo skipped it as a file operation it could not perform safely.
 
 ## v2.8.1 - 2026-12-24
 
