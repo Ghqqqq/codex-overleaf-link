@@ -1145,7 +1145,8 @@ function recoverAndReadStatus(context, params = {}) {
   if (journal?.state === 'committed' && journal.committedEvidence && (alignedVersion === journal.targetVersion
     || readVersionPointer(context.nativeRoot, 'active-version') === journal.targetVersion)) {
     const observed = readManagedRuntimeEvidence(context, journal.targetVersion);
-    if (sameRuntimeEvidence(journal.committedEvidence, observed)) {
+    // Settlement and cleanup still require the complete aligned layout.
+    if (alignedVersion === journal.targetVersion && sameRuntimeEvidence(journal.committedEvidence, observed)) {
       if (journal.bootstrapMigration) BootstrapUpdate.assertBootstrapConfirmation(context, journal,
         { bootstrapRevision: journal.bootstrapMigration.targetRevision });
       const authorization = readAuthorization(context);
