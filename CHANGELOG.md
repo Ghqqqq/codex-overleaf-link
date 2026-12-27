@@ -17,6 +17,8 @@
 - Custom providers that use Chat Completions record token usage again when the gateway sends it after the finish reason. Codex waits up to 1.5 seconds for the usage report and still finishes if the gateway keeps the connection open.
 - Saving provider settings from two Native Host processes at the same time can no longer pair one profile's endpoint with the other save's API key. A save that is still running keeps its lock; a lock left by a process that exited is reclaimed, and any lock is reclaimed after 10 minutes.
 - `install-managed` refuses a symbolic link or other non-file entry at the Native Host bridge or browser registration path instead of writing through it. A first installation that fails cleans up so you can retry it straight away.
+- Restore previous in the update settings prepares every file before it moves the runtime back. A disk or write error at that stage leaves the update in place, so you can try again. If the restore stops after the runtime has moved, the settings panel reports an update error that `install-managed` repairs, instead of saying both components passed the health check.
+- A temporary error reading the Native Host version pointers no longer deletes the active Native version during cleanup, and an unreadable `previous-version` file no longer blocks update checks.
 
 ## v2.8.2 - 2026-12-27
 
