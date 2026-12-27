@@ -652,7 +652,9 @@
     var message = cleanupScopeChanged(error) || error?.code === 'shared_session_conflict'
       ? tx('History view or account changed. Reopen the history list before deleting sessions.',
         '历史视图或账号已变化，请重新打开历史列表后再清理会话。')
-      : tr(error?.code === 'history_clear_busy' ? 'recentProjects_clearProject_running' : 'recentProjects_loadFailed');
+      : error?.code === 'history_clear_busy'
+        ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
+        : tr('recentProjects_loadFailed');
     showPluginToast(message, { status: 'warning', sticky: true });
   }
 
@@ -788,9 +790,9 @@
     assertCurrent();
     const latest = await StorageDb.getRecord('sessions', id, { adopt: false });
     verifyRecord(latest);
-    if (latest.runs?.some(run => run.status === 'running' || run.undoStatus === 'running' || run.retryingWriteback)
-      || latest.pendingInputs?.some(item => item.status === 'claimed')) {
-      showPluginToast(tr('recentProjects_clearProject_running'), { status: 'warning', sticky: true });
+    if (latest.runs?.some(run => ['running', 'queued'].includes(run?.status) || run?.undoStatus === 'running' || run?.retryingWriteback)
+      || latest.pendingInputs?.some(item => ['queued', 'claimed', 'executing', 'steering'].includes(item?.status))) {
+      showCleanupFailure({ code: 'history_clear_busy' });
       return;
     }
     await StorageDb.deleteRecord('sessions', id, { accountScopeId: scope.accountScopeId, projectId, expectedRevision, assertCurrent });

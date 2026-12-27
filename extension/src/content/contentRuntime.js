@@ -556,7 +556,13 @@
     SessionState: Modules.SessionState,
     SessionMenuView: Modules.SessionMenuView,
     PanelIcons: Modules.PanelIcons,
+    StorageDb: Modules.StorageDb,
+    getScope: () => ({ accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId(), generation: spaRouteGeneration }),
+    isSessionBusy: session => currentRunView?.sessionId === session.id || (runSubmissionPending && !currentRunView)
+      || session.runs?.some(run => trackedChangeInFlight.has(run.id))
+      || (session.id === state.activeSessionId && runReviewController?.hasActiveReview?.()),
     tr,
+    tx,
     showPluginConfirm,
     showPluginToast,
     sendBackgroundNative,
@@ -564,12 +570,17 @@
     saveStateSoon,
     readPanelInputs,
     flushComposerDraft: () => flushComposerDraft({ requireDurable: true }),
-    setSessionTransition: pending => {
+    setSessionTransition: (pending, deletingActive) => {
       if (pending) {
         closeSlashMenu();
         contextUsageView?.close();
       }
       const ready = composerPanelInstance?.setSessionTransition(pending);
+      // The subagent viewer owns inert on the slot. Lock its children
+      // independently so the transition also covers paused-queue Resume.
+      if (deletingActive) {
+        for (const child of panelRendererInstance?.composerSlot?.children || []) child.inert = pending;
+      }
       syncComposerSendAvailability();
       if (!pending && deferredSessionStart) {
         const deferred = deferredSessionStart;
@@ -4933,12 +4944,13 @@
   window.codexOverleafDeriveAccountScopeId = () => cachedAccountScopeId;
   var sharedSessionViewSync = Modules.SharedSessionViewSync.install({
     Bridge: Modules.SharedSessionBridge, StorageDb: Modules.StorageDb,
+    getDeletedSessionIds: Modules.SessionPersistence.getDeletedSessionIds,
     getScope: () => ({ accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId(), generation: spaRouteGeneration }),
     getState: () => state, setState: next => { state = next; },
     isDashboard: () => panel?.dataset.view === 'recent-projects',
     refreshDashboard: refreshDashboardSoon,
     // An in-flight Accept/Undo keeps its view until it settles; refresh applies afterwards.
-    isBusy: () => Boolean(pendingDraftSave || readLiveRunViewForSaveStateGuard() || trackedChangeInFlight.size
+    isBusy: () => Boolean(sessionManager.isTransitioning() || pendingDraftSave || readLiveRunViewForSaveStateGuard() || trackedChangeInFlight.size
       || runReviewController?.hasActiveReview?.() || document.querySelector('dialog[open]')),
     hasLocalDraft: current => chatQuoteEditedScope === getChatQuoteScopeKey()
       || (Boolean(current.task) && composerDraftEditedHere),
@@ -8001,6 +8013,7 @@
   }
 
   async function undoRun(runId) {
+    if (sessionManager.isTransitioning()) return;
     return getRunReviewController().undoRun(runId);
   }
 
@@ -8009,6 +8022,7 @@
   }
 
   async function acceptRun(runId) {
+    if (sessionManager.isTransitioning()) return;
     return getRunReviewController().acceptRun(runId);
   }
 
@@ -8181,7 +8195,7 @@
   }
 
   async function retryRunWriteback(runId) {
-    if (isClearingHistory() || currentRunView || trackedChangeInFlight.size) return;
+    if (isClearingHistory() || sessionManager.isTransitioning() || currentRunView || trackedChangeInFlight.size) return;
     const session = getActiveSession(state);
     const record = (session?.runs || []).find(run => run.id === runId);
     const intent = Modules.WritebackIntent.normalize(record?.retryWriteback);

@@ -845,11 +845,12 @@ async function page(network, tabId, migrationStore = migration) {
       const state = view.state;
       const token = await coordinator.captureCommitView(scope);
       const result = await coordinator.commit(token, async persistenceContext => {
-        await persist(StorageDb, state, { Migration: migrationStore, persistenceContext,
+        return persist(StorageDb, state, { Migration: migrationStore, persistenceContext,
           deletedSessionIds: options.deletedSessionIds, recoveryRuns: options.recoveryRuns });
       }, { rebase: true, sessionTombstones: options.deletedSessionIds, ...options });
       if (!result.ok) throw Object.assign(new Error(result.reason), { code: result.reason });
       if (options.requireDurable) return true;
+      return result.value;
     },
     async remove() {
       view.state.sessions[0].pendingInputs = [];
@@ -861,6 +862,392 @@ async function page(network, tabId, migrationStore = migration) {
 
 const queued = () => RunInputQueue.enqueue([], { id: 'job', text: 'Follow up', payload: { mode: 'auto' } }).queue;
 const stored = (network, id = 's00') => network.db.peek('sessions', [scope.accountScopeId, id]);
+
+function editorDeletion(view, confirm, getScope = () => scope, options = {}) {
+  const context = { window: {}, document: {} };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(
+    require.resolve('../extension/src/content/sessionManager'), 'utf8'), context);
+  const native = [], toasts = [];
+  const manager = context.window.CodexOverleafSessionManager.create({
+    SessionState: State, StorageDb: view.StorageDb, getScope,
+    SessionMenuView: { create: () => ({}) }, SessionPanel: { getDisplayTitle: (_, session) => session.title },
+    getSessionPanelInstance: () => null, tr: key => key, tx: en => en,
+    getState: () => view.state, setState: next => { view.state = next; }, applyStateToPanel() {},
+    showPluginConfirm: confirm, saveState: view.save,
+    showPluginToast: (message, options) => toasts.push({ message, ...options }),
+    sendBackgroundNative: async request => { native.push(request); return { ok: true }; },
+    ...options
+  });
+  return { remove: () => manager.deleteSessionWithConfirm('s00'), native, toasts, isTransitioning: manager.isTransitioning };
+}
+
+test('an editor reset confirmed after a peer starts a run preserves the run and its final answer', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { codexThreadId: 'thread' });
+  const deleted = new Set();
+  const local = await page(network, 1, { ...migration, getDeletedSessionIds: () => [...deleted],
+    async addSessionTombstones(_projectId, ids) { for (const id of ids) deleted.add(id); } });
+  const peer = await page(network, 2);
+  const editor = editorDeletion(local, async () => {
+    assert.equal(stored(network).revision, 1);
+    peer.state = State.updateActiveSession(peer.state, { runs: [
+      { id: 'run', runProjectId: scope.projectId, task: 'Read paper', status: 'running' }
+    ] });
+    await peer.save();
+    assert.equal(stored(network).revision, 2);
+    return true;
+  });
+  await editor.remove();
+  assert.equal(stored(network)?.revision, 2, 'the stale confirmation must keep the running revision');
+  assert.equal(stored(network).record.runs[0].status, 'running');
+  assert.equal(local.state.activeSessionId, 's00');
+  assert.equal(network.db.peek('tombstones', [scope.accountScopeId, 's00']), undefined);
+  assert.equal((await local.readMeta()).sessionTombstones?.s00, undefined);
+  assert.equal(deleted.size, 0);
+  assert.equal(editor.native.length, 0);
+  assert.equal(editor.toasts.at(-1)?.status, 'warning');
+  assert.match(editor.toasts.at(-1).message, /changed/i);
+  Object.assign(peer.state.sessions[0].runs[0], { status: 'completed',
+    events: [{ kind: 'report', title: 'Answer', detail: 'Peer answer', status: 'completed' }] });
+  await peer.save();
+  const saved = await connect(network, 3).getRecord('sessions', 's00');
+  assert.equal(saved.runs[0].status, 'completed');
+  assert.equal(saved.runs[0].events[0].detail, 'Peer answer');
+});
+
+test('editor deletion rejects a peer edit and cleans the idle thread only after a fresh confirmation', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { codexThreadId: 'thread' });
+  seed(network, 's01');
+  const local = await page(network, 1), peer = await page(network, 2);
+  const stale = editorDeletion(local, async () => {
+    peer.state = State.updateActiveSessionDraft(peer.state, 'Changed while confirming');
+    await peer.save();
+    return true;
+  });
+  await stale.remove();
+  assert.equal(stored(network)?.record.task, 'Changed while confirming');
+  assert.equal(stale.native.length, 0);
+  assert.equal(stale.toasts.at(-1)?.status, 'warning');
+  const fresh = editorDeletion(peer, async () => true);
+  const hold = network.holdMessage('delete', 2);
+  const deleting = fresh.remove();
+  const request = await hold.entered.promise;
+  assert.equal(request.message.expectedRevision, 2);
+  assert.equal(peer.state.activeSessionId, 's00');
+  assert.equal((await peer.readMeta()).sessionTombstones?.s00, undefined);
+  assert.equal(fresh.native.length, 0);
+  await network.deliver(request);
+  await deleting;
+  assert.equal(stored(network), undefined);
+  assert.ok(network.db.peek('tombstones', [scope.accountScopeId, 's00']));
+  assert.ok((await peer.readMeta()).sessionTombstones.s00);
+  assert.equal(peer.state.activeSessionId, 's01');
+  assert.equal(fresh.native.length, 1);
+  assert.equal(fresh.native[0].method, 'codex.history.clearPlugin');
+  assert.equal(fresh.native[0].params.threadId, 'thread');
+});
+
+test('a matching revision cannot delete a running or queued session', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const db = connect(network, 1);
+  for (const fields of [{ runs: [{ id: 'run', status: 'running' }] }, { pendingInputs: queued() }]) {
+    seed(network, 's00', fields);
+    await assert.rejects(db.deleteRecord('sessions', 's00', { ...scope, expectedRevision: 1 }),
+      { code: 'history_clear_busy' });
+    assert.equal(stored(network).revision, 1);
+    assert.equal(network.db.peek('tombstones', [scope.accountScopeId, 's00']), undefined);
+  }
+});
+
+test('editor deletion stays in the confirmed route and removes never-stored drafts only while absent', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const local = await page(network, 1);
+  const draft = State.normalizePanelState({ sessions: [record('s00', 'Unsaved draft')], activeSessionId: 's00' });
+  local.state = draft;
+  const unsaved = editorDeletion(local, async () => true);
+  await unsaved.remove();
+  assert.notEqual(local.state.activeSessionId, 's00');
+  assert.equal(unsaved.native.length, 0);
+  assert.equal(network.messages.some(({ message }) => ['delete', 'put', 'meta-write'].includes(message.method)), false);
+
+  local.state = draft;
+  const appeared = editorDeletion(local, async () => { seed(network, 's00'); return true; });
+  await appeared.remove();
+  assert.equal(local.state.activeSessionId, 's00');
+  assert.equal(appeared.toasts.at(-1)?.status, 'warning');
+  assert.equal(appeared.native.length, 0);
+  const route = { ...scope, generation: 1 };
+  const navigated = editorDeletion(local, async () => { route.generation++; return true; }, () => route);
+  await navigated.remove();
+  assert.equal(stored(network)?.revision, 1);
+  assert.equal(navigated.native.length, 0);
+  assert.equal(network.messages.some(({ message }) => message.method === 'delete'), false);
+});
+
+function compatibilityTombstones(network) {
+  const context = { module: { exports: {} }, require: () => Db, chrome: network.chromeApi };
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(
+    require.resolve('../extension/src/shared/storageMigration'), 'utf8'), context);
+  const { loadSessionTombstones, addSessionTombstones, getDeletedSessionIds } = context.module.exports;
+  return { ...migration, loadSessionTombstones, addSessionTombstones, getDeletedSessionIds };
+}
+
+async function interruptDeletion(view, id) {
+  const remove = view.StorageDb.deleteRecord;
+  view.StorageDb.deleteRecord = async () => { throw new Error('Interrupted deletion'); };
+  try {
+    await assert.rejects(view.save({ deletedSessionIds: [id] }), /Interrupted deletion/);
+    assert.ok((await view.readMeta()).sessionTombstones[id]);
+  } finally { view.StorageDb.deleteRecord = remove; }
+}
+
+test('busy and conflicting tombstone retries leave unrelated drafts writable and retry later', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00');
+  const legacy = compatibilityTombstones(network);
+  const local = await page(network, 1, legacy);
+  const saveDraft = task => {
+    local.state = State.updateActiveSessionDraft(local.state, task);
+    return local.save({ requireDurable: true });
+  };
+  seed(network, 's01', { pendingInputs: queued() });
+  const owner = await page(network, 2, legacy);
+  await interruptDeletion(local, 's01');
+  assert.equal(await saveDraft('While busy'), true);
+  assert.equal(stored(network).record.task, 'While busy');
+  assert.equal(stored(network, 's01').record.pendingInputs[0].status, 'queued');
+  const hold = network.holdMessage('delete', 1);
+  const saving = saveDraft('During conflict');
+  const request = await hold.entered.promise;
+  // A direct write under this page's lock advances the revision but keeps the queue busy.
+  const current = await local.StorageDb.getRecord('sessions', 's01', { adopt: false });
+  await local.StorageDb.putRecord('sessions', { ...current, task: 'Concurrent edit' }, { adopt: false });
+  await network.deliver(request);
+  assert.equal(await saving, true);
+  assert.equal(stored(network).record.task, 'During conflict');
+  assert.equal(stored(network, 's01').revision, 2);
+  owner.state.sessions.find(session => session.id === 's01').pendingInputs = [];
+  const receipts = await owner.save({ queueMutation: { type: 'remove', sessionId: 's01', itemId: 'job' } });
+  assert.ok((await owner.readMeta()).queueTombstones.job);
+  assert.deepEqual(receipts.find(item => item.id === 's01')?.pendingInputs, [], 'missing queue removal receipt');
+  assert.deepEqual(stored(network, 's01').record.pendingInputs, []);
+  assert.equal(stored(network, 's01').record.task, 'Concurrent edit');
+  await saveDraft('After retry');
+  assert.equal(stored(network, 's01'), undefined);
+  assert.ok(network.db.peek('tombstones', [scope.accountScopeId, 's01']));
+});
+
+test('pending deletion accepts the existing run’s terminal result without admitting stale edits', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const legacy = compatibilityTombstones(network);
+  seed(network, 's00', { runs: [{ id: 'run', runProjectId: scope.projectId, task: 'Read', status: 'running',
+    startedAt: '2026-10-01T00:00:00Z', nativeRequestId: 'owner', nativeEventSeq: 4 }] });
+  const owner = await page(network, 1, legacy), peer = await page(network, 2, legacy);
+  await interruptDeletion(peer, 's00');
+  owner.state = State.updateActiveSessionDraft(owner.state, 'Stale edit');
+  const run = owner.state.sessions[0].runs[0];
+  Object.assign(run, { status: 'completed', finishedAt: '2026-10-01T00:01:00Z', nativeRequestId: 'other',
+    nativeEventSeq: 5, events: [{ kind: 'report', title: 'Answer', detail: 'Final answer', status: 'completed' }] });
+  await owner.save();
+  assert.equal(stored(network).revision, 1, 'a different request cannot settle this run');
+  run.nativeRequestId = 'owner';
+  const receipts = await owner.save();
+  assert.equal(receipts.find(item => item.id === 's00')?.runs[0].status, 'completed', 'missing terminal receipt');
+  assert.equal(stored(network).record.runs[0].events[0].detail, 'Final answer');
+  assert.equal(stored(network).record.task, 'Original draft');
+  assert.equal(network.db.peek('tombstones', [scope.accountScopeId, 's00']), undefined);
+  await peer.save();
+  assert.equal(stored(network), undefined);
+  assert.ok(network.db.peek('tombstones', [scope.accountScopeId, 's00']));
+  await owner.save();
+  assert.equal(stored(network), undefined);
+});
+
+test('passive refresh keeps compatibility-tombstoned busy rows hidden after hydration', { timeout: 5000 }, async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { pendingInputs: queued() });
+  seed(network, 's01', { task: '' });
+  const legacy = compatibilityTombstones(network);
+  await interruptDeletion(await page(network, 1, legacy), 's00');
+  const peer = network.client(2), db = peer.bridge.decorate(Db);
+  const getDeletedSessionIds = async id => legacy.getDeletedSessionIds(await legacy.loadSessionTombstones(), id);
+  const sessions = await db.claimSessionsForAccount(scope.projectId, scope.accountScopeId, await getDeletedSessionIds(scope.projectId));
+  let state = State.normalizePanelState({ sessions, activeSessionId: 's01' });
+  assert.deepEqual(state.sessions.map(item => item.id), ['s01']);
+  const applied = deferred();
+  const sync = ViewSync.install({ Bridge: peer.bridge, StorageDb: db, getDeletedSessionIds,
+    getScope: () => scope, getState: () => state, setState: next => { state = next; },
+    normalize: State.normalizePanelState, render: () => applied.resolve(), isBusy: () => false,
+    notice: error => applied.resolve(error) });
+  context.after(() => sync.dispose());
+  await connect(network, 3).putRecord('sessions', record('s02', 'Another draft'));
+  assert.equal(await applied.promise, undefined);
+  assert.deepEqual(state.sessions.map(item => item.id).sort(), ['s01', 's02']);
+  assert.equal(stored(network).record.pendingInputs[0].status, 'queued');
+});
+
+test('closing a replacement session’s subagent viewer restores the composer after Native cleanup', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00', { codexThreadId: 'thread' });
+  seed(network, 's01');
+  const local = await page(network, 1);
+  const composer = { isConnected: true, inert: false }, entered = deferred(), cleanup = deferred();
+  const editor = editorDeletion(local, async () => true, () => scope, {
+    setSessionTransition(pending, deletingActive) { if (deletingActive) composer.inert = pending; },
+    sendBackgroundNative: () => { entered.resolve(); return cleanup.promise; }
+  });
+  const deleting = editor.remove();
+  await entered.promise;
+  assert.equal(local.state.activeSessionId, 's01');
+  let View;
+  require('node:vm').runInNewContext(require('node:fs').readFileSync(
+    require.resolve('../extension/src/content/subagentActivityView'), 'utf8'), {
+    CodexOverleafModuleRegistry: { define(_name, _deps, factory) {
+      View = factory({ effectiveStatus: agent => agent.status, elapsedMs: () => null }, { project: () => ({ blocks: [] }) });
+    } }
+  });
+  const make = () => ({ dataset: {}, isConnected: true, append() {}, remove() {}, focus() {}, before() {},
+    setAttribute() {}, insertAdjacentHTML() {}, addEventListener(type, listener) { this[type] = listener; } });
+  const panel = { children: [composer], append() {}, querySelector: () => null };
+  const viewer = View.create({ getPanel: () => panel, tx: en => en, make, icon: make, renderBlocks() {},
+    plain: value => value || '', plainThought: text => text });
+  const card = { id: 'run', events: make(), run: { status: 'completed', subagents: [{ key: 'agent', status: 'completed' }] } };
+  viewer.update(card);
+  card.subagentGroup.cache.get('agent').el.click();
+  assert.equal(viewer.isOpen(), true);
+  assert.equal(composer.inert, true);
+  cleanup.resolve({ ok: true });
+  await deleting;
+  const lockedWhileViewing = composer.inert;
+  viewer.close();
+  assert.equal(composer.inert, false, 'the viewer restored the deletion lock');
+  assert.equal(lockedWhileViewing, true, 'finishing cleanup must not unlock the open viewer');
+});
+
+test('discarding a local draft does not suppress a later session with a reused id', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const local = await page(network, 1);
+  local.state = State.normalizePanelState({ activeSessionId: 's00', sessions: [record('s00', 'Discard')] });
+  await editorDeletion(local, async () => true).remove();
+  const next = { ...record('s00', 'New session'), createdAt: '2026-10-02T00:00:00Z' };
+  local.state = State.normalizePanelState({ activeSessionId: 's00', sessions: [next] });
+  await local.save();
+  assert.equal(stored(network)?.record.task, 'New session');
+  await local.StorageDb.putRecord('sessions', record('s00', 'Late old snapshot'));
+  assert.equal(stored(network).record.task, 'New session');
+});
+
+test('an outstanding first save cannot resurrect a locally deleted draft on reload', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const local = await page(network, 1);
+  local.state = State.normalizePanelState({ sessions: [record('s00', 'Unsaved draft')], activeSessionId: 's00' });
+  const hold = network.holdMessage('put', 1);
+  const firstSave = local.save();
+  const request = await hold.entered.promise;
+  const waiting = deferred();
+  network.chromeApi.runtime.onConnect.addListener(() => waiting.resolve());
+  const editor = editorDeletion(local, async () => true);
+  const deleting = editor.remove();
+  // Release the first write when deletion queues for the lock or returns prematurely.
+  await Promise.race([waiting.promise, deleting]);
+  await network.deliver(request);
+  await Promise.all([firstSave, deleting]);
+  assert.notEqual(local.state.activeSessionId, 's00');
+  assert.equal(await connect(network, 2).getRecord('sessions', 's00'), null, 'a late first save revived the draft');
+});
+
+test('a snapshot queued during local discard saves only its other sessions', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  const local = await page(network, 1);
+  local.state = State.normalizePanelState({ activeSessionId: 's00',
+    sessions: [record('s00', 'Discard'), record('s01', 'Keep')] });
+  const checking = deferred();
+  const editor = editorDeletion(local, async () => {
+    checking.resolve(network.holdMessage('get', 1).entered.promise);
+    return true;
+  });
+  const deleting = editor.remove();
+  const request = await checking.promise;
+  const snapshot = local.save();
+  await network.deliver(request);
+  await Promise.all([deleting, snapshot]);
+  assert.equal(local.state.activeSessionId, 's01');
+  assert.equal(stored(network), undefined);
+  assert.equal(stored(network, 's01').record.task, 'Keep');
+  assert.equal(editor.native.length, 0);
+});
+
+test('editor deletion protects locally busy work even when storage still shows an idle session', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00');
+  const local = await page(network, 1);
+  const editor = editorDeletion(local, async () => true);
+  const session = local.state.sessions[0];
+  const inputs = ['queued', 'claimed', 'executing', 'steering'].map(status => ({ pendingInputs: [{ ...queued()[0], status }] }));
+  for (const fields of [...inputs, { runs: [{ status: 'running' }] }, { runs: [{ status: 'queued' }] },
+    { runs: [{ undoStatus: 'running' }] }, { runs: [{ retryingWriteback: true }] }]) {
+    Object.assign(session, { pendingInputs: [], runs: [] }, fields);
+    await editor.remove();
+    assert.equal(stored(network)?.revision, 1, 'a local task was deleted before its busy state reached storage');
+    assert.equal(editor.toasts.at(-1)?.status, 'warning');
+  }
+  assert.equal(editor.native.length, 0);
+});
+
+test('editor deletion locks admission and rechecks the draft after a delayed acknowledgement', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00');
+  const local = await page(network, 1);
+  let readOnly = false;
+  const editor = editorDeletion(local, async () => true, () => scope, {
+    setSessionTransition: pending => { readOnly = pending; }
+  });
+  const hold = network.holdMessage('delete', 1);
+  const deleting = editor.remove();
+  const request = await hold.entered.promise;
+  const blocked = readOnly && editor.isTransitioning();
+  // Simulate an already-dispatched local writer that bypasses composer admission.
+  local.state = State.updateActiveSessionDraft(local.state, 'Late edit');
+  await network.deliver(request);
+  await deleting;
+  assert.ok(blocked, 'the composer and run admission remained open during shared deletion');
+  assert.equal(local.state.task, 'Late edit');
+  assert.equal(editor.native.length, 0);
+  assert.equal((await local.readMeta()).sessionTombstones?.s00, undefined);
+  assert.equal(editor.toasts.at(-1)?.status, 'warning');
+  assert.equal(readOnly || editor.isTransitioning(), false);
+});
+
+test('hydration during a shared write remembers stored sessions without adopting a merge baseline', async context => {
+  const network = createNetwork();
+  context.after(() => network.close());
+  seed(network, 's00');
+  const db = connect(network, 1);
+  const sessions = await db.withSharedLock('state', scope, () =>
+    db.claimSessionsForAccount(scope.projectId, scope.accountScopeId));
+  const local = { StorageDb: db, state: State.normalizePanelState({ sessions, activeSessionId: 's00' }) };
+  await connect(network, 2).deleteRecord('sessions', 's00', { ...scope, expectedRevision: 1 });
+  const editor = editorDeletion(local, async () => true);
+  await editor.remove();
+  assert.equal(local.state.activeSessionId, 's00', 'missing shared history was treated as an unsaved draft');
+  assert.equal(editor.toasts.at(-1)?.status, 'warning');
+  assert.equal(editor.native.length, 0);
+  assert.equal(db.hasUnpersistedSharedSession({ ...sessions[0], task: 'Local change' }), false);
+});
 
 test('queue cleanup does not make unseen peer runs, Undo and draft the next autosave baseline', async context => {
   const network = createNetwork();
