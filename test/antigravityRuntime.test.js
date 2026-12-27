@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -8,6 +9,8 @@ const path = require('node:path');
 const test = require('node:test');
 
 const { handleRequest } = require('../native-host/src/taskRunnerRuntime');
+const providerStore = require('../native-host/src/providerStore');
+const { resolveRunProvider } = require('../native-host/src/providerRuntime');
 const { getProjectMirror } = require('../native-host/src/mirrorWorkspace');
 const WritingStyleRuntime = require('../native-host/src/writingStyleRuntime');
 const {
@@ -1260,6 +1263,143 @@ test('Models catalog exposes Gemini-only base models with per-model efforts and 
       }
     ]
   );
+});
+
+function saveCustomProvider(store, env, label, profileId) {
+  const host = `${label}.example`;
+  const baseUrl = `https://${host}`;
+  return store.upsertProvider({
+    profileId,
+    expectedRevision: profileId ? 1 : 0,
+    draft: { name: label, baseUrl, wireApiPreference: 'responses', models: ['test'], defaultModelId: 'test' },
+    activate: true,
+    disclosureHost: host,
+    disclosureBaseUrl: baseUrl,
+    secretMutation: { kind: 'replace', value: `synthetic-${label}` }
+  }, env);
+}
+
+function loadSecondProviderStore() {
+  const filename = require.resolve('../native-host/src/providerStore');
+  const original = require.cache[filename];
+  delete require.cache[filename];
+  try {
+    return require(filename);
+  } finally {
+    require.cache[filename] = original;
+  }
+}
+
+function afterFirstSecretReplacement(t, env, callback) {
+  const { secretFile } = providerStore.getProviderStorePaths(env);
+  const rename = fs.renameSync;
+  let paused = false;
+  t.mock.method(fs, 'renameSync', (source, target) => {
+    rename(source, target);
+    if (target !== secretFile || paused) return;
+    paused = true;
+    callback();
+  });
+}
+
+test('a paused provider save keeps its live lock and never resolves a competing key', t => {
+  const { env } = createTestHarness(t);
+  const otherStore = loadSecondProviderStore();
+  const { savedProviderId: providerId } = saveCustomProvider(providerStore, env, 'seed');
+  let competingSave;
+  afterFirstSecretReplacement(t, env, () => {
+    // Pause A past the dead-owner threshold, but within the abandonment bound.
+    let now = Date.now() + 60000;
+    t.mock.method(Date, 'now', () => (now += 3000));
+    try {
+      saveCustomProvider(otherStore, env, 'b', providerId);
+      competingSave = 'saved';
+    } catch (error) {
+      competingSave = error.code;
+    }
+  });
+  saveCustomProvider(providerStore, env, 'a', providerId);
+  const { providerLaunch } = resolveRunProvider({ providerSelection: { providerId, providerRevision: 2 } }, env);
+  assert.deepEqual({ baseUrl: providerLaunch.baseUrl, apiKey: providerLaunch.apiKey, competingSave }, {
+    baseUrl: 'https://a.example', apiKey: 'synthetic-a', competingSave: 'provider_store_busy'
+  });
+});
+
+test('a provider writer resuming after abandonment cannot finish or roll back a successor', t => {
+  const { env } = createTestHarness(t);
+  const otherStore = loadSecondProviderStore();
+  const { savedProviderId: providerId } = saveCustomProvider(providerStore, env, 'seed');
+  const { lockFile, transactionFile } = providerStore.getProviderStorePaths(env);
+  let successor;
+  afterFirstSecretReplacement(t, env, () => {
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    fs.utimesSync(lockFile, old, old);
+    successor = saveCustomProvider(otherStore, env, 'b', providerId);
+  });
+  assert.throws(() => saveCustomProvider(providerStore, env, 'a', providerId), { code: 'provider_store_unavailable' });
+  assert.equal(successor?.storeRevision, 2);
+  assert.equal(fs.existsSync(transactionFile), false);
+  const { providerLaunch } = resolveRunProvider({ providerSelection: { providerId, providerRevision: 2 } }, env);
+  assert.equal(providerLaunch.baseUrl, 'https://b.example');
+  assert.equal(providerLaunch.apiKey, 'synthetic-b');
+});
+
+test('a live provider lock remains exclusive until the abandonment bound even without hard links', t => {
+  const { env } = createTestHarness(t);
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  assert.ok(process.ppid > 0 && isProcessAlive(process.ppid));
+  const token = `${process.ppid}:${Date.now()}:${crypto.randomBytes(16).toString('hex')}:${os.hostname()}`;
+  fs.writeFileSync(lockFile, token);
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('unsupported'), { code: 'ENOTSUP' }); });
+  let now = Date.now() + 9 * 60 * 1000;
+  t.mock.method(Date, 'now', () => (now += 3000));
+  assert.throws(() => providerStore.listProviders(env), { code: 'provider_store_busy' });
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), token);
+  now += 2 * 60 * 1000;
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('an abandoned provider lock with an unreadable owner token no longer blocks saves', t => {
+  const { env } = createTestHarness(t);
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  const old = new Date(Date.now() - 11 * 60 * 1000);
+  fs.writeFileSync(lockFile, 'partial-token');
+  fs.utimesSync(lockFile, old, old);
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('an old provider lock from an exited Native Host can be reclaimed', t => {
+  const { env } = createTestHarness(t);
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  const child = spawnSync(process.execPath, ['-e', ''], { env });
+  assert.equal(child.status, 0);
+  const old = new Date(Date.now() - 60000);
+  // Exercise the pre-upgrade PID/timestamp/nonce lock format.
+  fs.writeFileSync(lockFile, `${child.pid}:${old.getTime()}:1234567890abcdef`);
+  fs.utimesSync(lockFile, old, old);
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('a torn provider pair at the same revision fails closed or recovers the journaled pair', t => {
+  const { env } = createTestHarness(t);
+  const { savedProviderId: providerId } = saveCustomProvider(providerStore, env, 'seed');
+  const { secretFile, transactionFile } = providerStore.getProviderStorePaths(env);
+  const oldSecrets = JSON.parse(fs.readFileSync(secretFile, 'utf8'));
+  let journal;
+  afterFirstSecretReplacement(t, env, () => { journal = fs.readFileSync(transactionFile); });
+  const saved = saveCustomProvider(providerStore, env, 'a', providerId);
+  const resolve = providerRevision => resolveRunProvider({ providerSelection: { providerId, providerRevision } }, env);
+  oldSecrets.storeRevision = saved.storeRevision;
+  fs.writeFileSync(secretFile, JSON.stringify(oldSecrets));
+  assert.throws(() => resolve(2), { code: 'provider_store_corrupt' });
+  fs.writeFileSync(transactionFile, journal);
+  const { providerLaunch } = resolve(1);
+  assert.equal(providerLaunch.baseUrl, 'https://seed.example');
+  assert.equal(providerLaunch.apiKey, 'synthetic-seed');
+  assert.equal(fs.existsSync(transactionFile), false);
 });
 
 test('Explicit providerSelection is required for Antigravity, while Native codex.run works without Codex CLI', async t => {
