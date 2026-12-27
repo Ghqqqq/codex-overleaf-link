@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getHomeDir } = require('./nativeHostPlatform');
 const { assertProjectPathsForPlatform } = require('./projectPathPlatform');
+const { isTextProjectPath } = require('../../extension/src/shared/projectFiles');
 const { assessDocumentProvenance } = require('../../extension/src/shared/staleGuard');
 
 const BASELINE_FILE = 'baseline.json';
@@ -249,20 +250,22 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
   const currentPaths = new Set(workspace.files);
   const currentByPath = new Map();
   const unsupportedChanges = [];
-  // macOS and Windows resolve names case-insensitively, so a link named
-  // `Sections` can replace a baseline `sections/` directory. Matching without
-  // case can only withhold more baseline paths, never report a deletion.
-  const linkKeys = workspace.links.map(link => link.toLowerCase());
+  // Filesystems can resolve different case or Unicode spellings to the same
+  // link. Folding only for link checks can withhold paths, never add deletions.
+  // Lowercasing can itself produce decomposed text (e.g. J + caron).
+  const linkIdentity = filePath => filePath.normalize('NFC').toLowerCase().normalize('NFC');
+  const linkKeys = workspace.links.map(linkIdentity);
   const isLinkedPath = filePath => {
-    const key = filePath.toLowerCase();
+    if (!linkKeys.length) return false;
+    const key = linkIdentity(filePath);
     return linkKeys.some(link => key === link || key.startsWith(link + '/'));
   };
 
   // A link is never followed. Paths at or below it are withheld, not deleted.
   for (const linkPath of workspace.links) {
-    const linkKey = linkPath.toLowerCase();
+    const linkKey = linkIdentity(linkPath);
     const previous = baselineByPath.get(linkPath)
-      || (baseline.files || []).find(file => typeof file?.path === 'string' && file.path.toLowerCase() === linkKey);
+      || (baseline.files || []).find(file => typeof file?.path === 'string' && linkIdentity(file.path) === linkKey);
     unsupportedChanges.push({ type: 'unsupported-local-file', path: linkPath, reason: 'mirror_symlink_unsupported',
       previousExists: Boolean(previous), previousKind: previous?.kind || '' });
   }
@@ -347,14 +350,18 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
       });
       continue;
     }
-    if (!previous && !isTextMirrorPath(filePath)) {
-      unsupportedChanges.push({
-        type: 'unsupported-local-file',
-        path: filePath,
-        reason: 'unsupported_non_text_file',
-        size: stat.size
-      });
-      continue;
+    if (!previous) {
+      const pageSupportsText = isTextProjectPath(filePath);
+      if (!pageSupportsText || !isTextMirrorPath(filePath)) {
+        unsupportedChanges.push({
+          type: 'unsupported-local-file',
+          path: filePath,
+          reason: 'unsupported_non_text_file',
+          ...(!pageSupportsText ? { detail: 'overleaf_text_type_unsupported' } : {}),
+          size: stat.size
+        });
+        continue;
+      }
     }
     const bytes = fs.readFileSync(target);
     try {
@@ -742,6 +749,7 @@ function unlinkWorkspaceLink(workspacePath, linkPath) {
     if (process.platform !== 'win32' || !['EPERM', 'EISDIR', 'EACCES'].includes(error?.code)) throw error;
     fs.rmdirSync(target);
   }
+  removeEmptyParents(parent, workspacePath);
 }
 
 // Removes an entry whose own name holds a backslash. Its parents are real
@@ -757,6 +765,7 @@ function removeUnsafeWorkspaceEntry(workspacePath, unsafePath) {
     throw new Error(`Unsafe mirror path: ${unsafePath}`);
   }
   fs.rmSync(path.join(parent, name), { recursive: true, force: true });
+  removeEmptyParents(parent, workspacePath);
 }
 
 function readBaseline(baselinePath) {

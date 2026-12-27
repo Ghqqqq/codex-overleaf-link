@@ -43,6 +43,30 @@ test('invalid UTF-8 in a mirror is unsupported, never a replacement write or del
   assert.deepEqual(fs.readFileSync(target), Buffer.from('caf�'));
 });
 
+test('mirror text creates follow the page file types without blocking baseline edits or binary creates', async context => {
+  const location = workspace(context);
+  const project = { files: [{ path: 'existing.csv', content: 'old' }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  const unsupported = ['cfg.json', 'figures/data.csv', 'scripts/plot.py'];
+  for (const file of [...unsupported, 'existing.csv', 'figures/data.txt', 'sec/new.tex']) {
+    const target = path.join(workspacePath, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, 'café');
+  }
+  fs.writeFileSync(path.join(workspacePath, 'figures/p.pdf'), '%PDF-1.5\n');
+  const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed(location);
+  assert.deepEqual(unsupportedChanges, unsupported.map(file => ({
+    type: 'unsupported-local-file', path: file, reason: 'unsupported_non_text_file',
+    detail: 'overleaf_text_type_unsupported', size: Buffer.byteLength('café')
+  })));
+  assert.deepEqual(changes.map(change => [change.path, change.type, change.previousExists, change.content]), [
+    ['existing.csv', 'write', true, 'café'],
+    ['figures/data.txt', 'write', false, 'café'],
+    ['sec/new.tex', 'write', false, 'café'],
+    ['figures/p.pdf', 'binary-create', false, undefined]
+  ]);
+});
+
 // Directory junctions need no privilege on Windows; file links are POSIX-only here.
 const DIRECTORY_LINK = process.platform === 'win32' ? 'junction' : 'dir';
 
@@ -83,6 +107,54 @@ test('an agent-created link is withheld, never followed, and unlinked by the nex
   assert.deepEqual([cased.changes, cased.unsupportedChanges.map(change => [change.path, change.reason])],
     [[], [['Sections', 'mirror_symlink_unsupported']]]);
 });
+
+test('links with equivalent Unicode spellings withhold baseline paths and preserve file identity', {
+  skip: process.platform === 'win32' && 'POSIX links only'
+}, async context => {
+  const location = workspace(context);
+  const outside = outsideDirectory(context);
+  const project = { files: [{ path: 'café/a.tex', content: 'original' }] };
+  const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+  fs.rmSync(path.join(workspacePath, 'café'), { recursive: true });
+  for (const name of ['café', 'cafe\u0301', 'CAFE\u0301']) {
+    const link = path.join(workspacePath, name);
+    fs.symlinkSync(outside, link, DIRECTORY_LINK);
+    const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed(location);
+    assert.deepEqual(changes, []);
+    assert.deepEqual(unsupportedChanges.map(change => [change.path.normalize('NFC'), change.reason]),
+      [[name.normalize('NFC'), 'mirror_symlink_unsupported']]);
+    fs.unlinkSync(link);
+  }
+  // Only the lowercase j with caron composes in NFC. Keep the case match after folding.
+  const file = 'café-j\u030c.tex';
+  await Mirror.syncOverleafToMirror({ ...location, project: { files: [{ path: file, content: 'original' }] } });
+  fs.unlinkSync(path.join(workspacePath, file));
+  fs.symlinkSync(path.join(outside, 'missing.tex'), path.join(workspacePath, 'CAFE\u0301-J\u030c.tex'));
+  const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed(location);
+  assert.deepEqual(changes, []);
+  assert.deepEqual(unsupportedChanges.map(change => [change.reason, change.previousExists, change.previousKind]),
+    [['mirror_symlink_unsupported', true, 'text']]);
+});
+
+for (const entry of ['link', 'backslash name']) {
+  test('full sync replaces a directory emptied by removing a ' + entry, {
+    skip: entry === 'backslash name' && process.platform === 'win32' && 'POSIX names only'
+  }, async context => {
+    const location = workspace(context);
+    const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project: { files: [] } });
+    const target = path.join(workspacePath, 'sec');
+    fs.mkdirSync(target);
+    if (entry === 'link') {
+      fs.symlinkSync(outsideDirectory(context), path.join(target, 'link'), DIRECTORY_LINK);
+    } else {
+      fs.writeFileSync(path.join(target, 'bad\\name'), 'local');
+    }
+    const project = { files: [{ path: 'sec', content: 'replacement' }] };
+    await Mirror.syncOverleafToMirror({ ...location, project });
+    assert.equal(fs.readFileSync(target, 'utf8'), 'replacement');
+    assert.deepEqual(await Mirror.collectMirrorChangesDetailed(location), { changes: [], unsupportedChanges: [] });
+  });
+}
 
 test('a backslash name never aliases a path through a link; it is reported unread and cleared by a full sync', { skip: process.platform === 'win32' && 'POSIX names only' }, async context => {
   const location = workspace(context);
