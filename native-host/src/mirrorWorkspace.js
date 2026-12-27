@@ -1391,7 +1391,8 @@ function assertSafeMirrorPathBeforeCreate(target, boundary) {
 // distinguish files the agent created or changed.
 function listWorkspaceFilesWithBaseline({ projectId, rootDir }) {
   const mirror = getProjectMirror(projectId, { rootDir });
-  const baseline = readBaseline(mirror.baselinePath);
+  // An empty fallback would treat retained unread data as fresh input.
+  const baseline = JSON.parse(UTF8_DECODER.decode(fs.readFileSync(mirror.baselinePath)));
   const baselineHashes = new Map((baseline.files || [])
     .filter(file => typeof file?.path === 'string' && typeof file.hash === 'string')
     .map(file => [file.path, file.hash]));

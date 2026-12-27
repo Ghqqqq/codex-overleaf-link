@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Mirror = require('../../native-host/src/mirrorWorkspace');
-const { renderChangedFigures } = require('../../native-host/src/figureRenderer');
+const { MAX_FIGURES_PER_TURN, renderChangedFigures } = require('../../native-host/src/figureRenderer');
 
 const figure = '\\documentclass{standalone}\n\\begin{document}X\\end{document}\n';
 
@@ -68,6 +68,46 @@ test('unread sibling paths block staging even if the mirror still holds old data
   assert.equal(compiler.mock.callCount(), 0);
   assert.deepEqual(summary.skipped, [{ path: 'fig/plot.tex', reason: 'figure_data_unavailable' }]);
   assert.deepEqual(Mirror.listWorkspaceFilesWithBaseline(location).unreadPaths, new Set(['fig/data.csv']));
+});
+
+test('a failed baseline read skips rendering with one warning instead of using retained data', async t => {
+  const { location, workspacePath, sync, write, render } = await mirrorWith(t, { 'fig/data.csv': 'stale' });
+  await sync({}, [{ path: 'fig/data.csv', reason: 'binary_project_too_large' }]);
+  write('fig/plot.tex', figure);
+  const { baselinePath } = Mirror.getProjectMirror(location.projectId, location);
+  const readFile = fs.readFileSync;
+  let failOnce = true;
+  t.mock.method(fs, 'readFileSync', (target, ...args) => {
+    if (target === baselinePath && failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error('read failed'), { code: 'EIO' });
+    }
+    return readFile(target, ...args);
+  });
+  const compiler = t.mock.fn(compile);
+  const warnings = [];
+  const summary = await render(compiler, {
+    emit: (type, title, detail, status) => warnings.push([type, status, detail.reason])
+  });
+  assert.equal(compiler.mock.callCount(), 0);
+  assert.deepEqual(warnings, [['overleaf.figure.skipped', 'warning', 'baseline_unavailable']]);
+  assert.deepEqual(summary, { rendered: [], failed: [], skipped: [], aborted: false });
+  assert.equal(fs.existsSync(path.join(workspacePath, 'fig/plot.pdf')), false);
+});
+
+test('new and edited sources take priority over data-only siblings before the figure cap', async t => {
+  const siblings = Array.from({ length: MAX_FIGURES_PER_TURN }, (_, index) => `fig/a${index}`);
+  const { write, render } = await mirrorWith(t, Object.fromEntries(siblings.map(stem => [`${stem}.tex`, figure])));
+  write('fig/loss_curve.tex', figure);
+  write('fig/loss_curve.txt', 'values');
+  const added = await render(compile);
+  assert.deepEqual(added.rendered, ['fig/loss_curve.pdf', ...siblings.slice(0, -1).map(stem => `${stem}.pdf`)]);
+  assert.deepEqual(added.skipped, [{ path: `${siblings.at(-1)}.tex`, reason: 'figure_limit' }]);
+
+  write(`${siblings.at(-1)}.tex`, figure + '% edited\n');
+  const edited = await render(compile);
+  assert.deepEqual(edited.rendered, [`${siblings.at(-1)}.pdf`, 'fig/loss_curve.pdf', ...siblings.slice(0, -2).map(stem => `${stem}.pdf`)]);
+  assert.deepEqual(edited.skipped, [{ path: `${siblings.at(-2)}.tex`, reason: 'figure_limit' }]);
 });
 
 test('only new or changed data within staging limits rerenders unchanged sibling sources', async t => {

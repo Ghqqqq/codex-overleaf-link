@@ -250,8 +250,14 @@ async function renderChangedFigures({
   const summary = { rendered: [], failed: [], skipped: [], aborted: false };
   if (!availability?.available) return summary;
   let selection;
-  // A workspace that cannot be listed is reported by the collection that follows.
-  try { selection = selectFigureCandidates({ projectId, rootDir }); } catch { return summary; }
+  try {
+    selection = selectFigureCandidates({ projectId, rootDir });
+  } catch {
+    const message = 'Skipped figure rendering because the mirror baseline or workspace could not be read.';
+    emit('overleaf.figure.skipped', message,
+      { reason: 'baseline_unavailable', files: [], logTail: message }, 'warning');
+    return summary;
+  }
   const { candidates, skipped } = selection;
   summary.skipped.push(...skipped, ...candidates.slice(MAX_FIGURES_PER_TURN).map(candidate => ({ path: candidate.path, reason: 'figure_limit' })));
   const deadline = Date.now() + totalBudgetMs;
@@ -286,8 +292,7 @@ async function renderChangedFigures({
   return summary;
 }
 
-// Standalone sources below the project root, in path order. Data changes
-// invalidate every standalone source in the same directory.
+// Preserve path order within each group, giving source edits first use of the turn limit.
 function selectFigureCandidates({ projectId, rootDir }) {
   const { workspacePath, files, baselineHashes, unreadPaths } = listWorkspaceFilesWithBaseline({ projectId, rootDir });
   const dataByDirectory = new Map();
@@ -302,7 +307,8 @@ function selectFigureCandidates({ projectId, rootDir }) {
     if (unreadPaths.has(filePath)) data.unavailable = true;
     else data.names.push(name);
   }
-  const candidates = [];
+  const sourceChanges = [];
+  const dataOnlyChanges = [];
   const skipped = [];
   for (const filePath of files) {
     if (!filePath.includes('/') || !filePath.endsWith('.tex') || filePath.includes('\\')) continue;
@@ -314,7 +320,8 @@ function selectFigureCandidates({ projectId, rootDir }) {
     const whole = read.truncated ? readRegularFile(absolute, MAX_BINARY_FILE_BYTES) : read;
     const directory = path.posix.dirname(filePath);
     const data = dataByDirectory.get(directory);
-    if (whole && !whole.truncated && baselineHashes.get(filePath) === sha256(whole.bytes)) {
+    const sourceUnchanged = whole && !whole.truncated && baselineHashes.get(filePath) === sha256(whole.bytes);
+    if (sourceUnchanged) {
       if (!data) continue;
       data.changed ??= hasChangedFigureData(path.dirname(absolute), directory, data.names, baselineHashes);
       if (!data.changed) continue;
@@ -322,9 +329,12 @@ function selectFigureCandidates({ projectId, rootDir }) {
     if (read.truncated) skipped.push({ path: filePath, reason: 'source_too_large' });
     else if (!FIGURE_SOURCE_NAME_RE.test(path.posix.basename(filePath))) skipped.push({ path: filePath, reason: 'unsupported_name' });
     else if (data?.unavailable) skipped.push({ path: filePath, reason: 'figure_data_unavailable' });
-    else candidates.push({ path: filePath, workspacePath, absolute, bytes: read.bytes, dataNames: data?.names || [] });
+    else {
+      const group = sourceUnchanged ? dataOnlyChanges : sourceChanges;
+      group.push({ path: filePath, workspacePath, absolute, bytes: read.bytes, dataNames: data?.names || [] });
+    }
   }
-  return { candidates, skipped };
+  return { candidates: sourceChanges.concat(dataOnlyChanges), skipped };
 }
 
 // Every directory from the workspace root to the file's parent must be a real
