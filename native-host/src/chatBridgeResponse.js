@@ -1,9 +1,13 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { resolveChatStreaming } = require('./chatBridgeRequest');
 const { requiresReasoningContentReplay } = require('./providerReasoning');
 const { isContextLimitError } = require('./providerContextError');
 const MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024;
+// Allow a separate network flush for usage without waiting for the normal
+// idle timeout on gateways that leave the connection open after finish_reason.
+const CHAT_USAGE_GRACE_MS = 1500;
 
 function convertChatResponse(chat = {}, context = {}) {
   if (chat.error) throwUpstreamError(chat.error);
@@ -51,12 +55,24 @@ async function streamChatResponse({
   beginSse(res);
   emit(state, res, 'response.created', { response: streamEnvelope(state, 'in_progress') });
   emit(state, res, 'response.in_progress', { response: streamEnvelope(state, 'in_progress') });
+  const { stream, options } = resolveChatStreaming(context);
+  const usageRequested = stream && options?.include_usage === true;
+  const body = upstream.body?.getReader ? upstream.body : ReadableStream.from(upstream.body || []);
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let done = false;
+  let usageTimer;
   let interruptedReason = '';
+  const stopReading = () => {
+    done = true;
+    // Cancel a pending read without waiting for the upstream to close.
+    reader.cancel().catch(() => {});
+  };
   try {
-    for await (const chunk of upstream.body || []) {
+    while (!done) {
+      const { done: eof, value: chunk } = await reader.read();
+      if (eof) break;
       onActivity();
       buffer += decoder.decode(chunk, { stream: true });
       if (Buffer.byteLength(buffer, 'utf8') > MAX_STREAM_BUFFER_BYTES) {
@@ -68,39 +84,42 @@ async function streamChatResponse({
         buffer = buffer.slice(boundary.index + boundary.length);
         const data = parseSseData(block);
         if (data === '[DONE]') {
-          done = true;
+          stopReading();
           break;
         }
         if (data) {
-          assertNoLeakedToolControlTokens(data);
-          processChatChunk(state, res, parseJson(data));
-          // Several OpenAI-compatible gateways emit a terminal
-          // finish_reason but keep the SSE connection open and omit [DONE].
-          // The finish_reason is the protocol terminal signal; waiting for the
-          // socket to close turns a completed answer into a transport timeout.
-          if (state.finishReason) {
-            done = true;
+          processChatChunk(state, res, data);
+          if (state.finishReason && (!usageRequested || state.usage)) {
+            stopReading();
             break;
           }
         }
         boundary = findSseBoundary(buffer);
       }
-      if (done) break;
+      if (!done && state.finishReason && !usageTimer) {
+        usageTimer = setTimeout(stopReading, CHAT_USAGE_GRACE_MS);
+      }
     }
   } catch (error) {
+    stopReading();
     interruptedReason = normalizeText(recoverInterrupted(error));
     const hasRecoverablePartialOutput = interruptedReason
       && (state.reasoning || state.message)
       && state.tools.size === 0;
-    if (!hasRecoverablePartialOutput) throw error;
+    // A socket reset while collecting optional usage cannot undo a terminal choice.
+    if (state.finishReason && interruptedReason === 'transport_interrupted' && error?.name !== 'AbortError') {
+      interruptedReason = '';
+    } else if (!hasRecoverablePartialOutput) {
+      throw error;
+    }
+  } finally {
+    clearTimeout(usageTimer);
+    reader.releaseLock();
   }
-  if (!done && !interruptedReason) {
+  if (!done) {
     buffer += decoder.decode();
     const data = parseSseData(buffer);
-    if (data && data !== '[DONE]') {
-      assertNoLeakedToolControlTokens(data);
-      processChatChunk(state, res, parseJson(data));
-    }
+    if (data && data !== '[DONE]') processChatChunk(state, res, data);
   }
   const completed = completeStream(state, res, interruptedReason);
   onComplete(completed);
@@ -131,14 +150,18 @@ function writeConvertedResponseAsSse(res, converted, context = {}, onComplete = 
   res.end();
 }
 
-function processChatChunk(state, res, chunk) {
+function processChatChunk(state, res, data) {
+  if (!state.finishReason) assertNoLeakedToolControlTokens(data);
+  const chunk = parseJson(data);
   if (!chunk || typeof chunk !== 'object') return;
+  if (chunk.usage) state.usage = normalizeUsage(chunk.usage);
+  // Only accounting may change after the first terminal choice.
+  if (state.finishReason) return;
   if (chunk.error) throwUpstreamError(chunk.error);
   if (chunk.id && !state.upstreamId) {
     state.upstreamId = chunk.id;
   }
   if (chunk.model) state.model = chunk.model;
-  if (chunk.usage) state.usage = normalizeUsage(chunk.usage);
   const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
   if (!choice) return;
   if (choice.finish_reason) state.finishReason = String(choice.finish_reason);
@@ -351,7 +374,7 @@ function createStreamState(context) {
     tools: new Map(),
     reasoning: null,
     message: null,
-    usage: normalizeUsage(),
+    usage: null,
     sequence: 0
     ,finishReason: ''
   };
@@ -365,7 +388,7 @@ function streamEnvelope(state, status, incompleteReason = null) {
     model: state.model,
     output: terminal ? state.items.filter(Boolean) : [],
     status,
-    usage: terminal ? state.usage : null,
+    usage: terminal ? state.usage || normalizeUsage() : null,
     requestBody: state.context.requestBody,
     incompleteReason
   });
