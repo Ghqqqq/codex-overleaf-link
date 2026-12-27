@@ -19,7 +19,7 @@
     const chromeApi = environment.chrome;
     const clientId = environment.crypto?.randomUUID?.() || 'page-' + Date.now() + '-' + Math.random();
     const migrations = new Map(), baselines = new Map(), heldLocks = new Map();
-    const sessionProvenance = new Map();
+    const storedIds = new Set(), discardedDrafts = new Set();
     const serializedBaselines = new WeakMap();
     let legacy, wrapped;
     function enabled() {
@@ -36,6 +36,7 @@
     }
     function assertScope(value) { capture(value.projectId, value.accountScopeId); }
     const cacheKey = (value, id) => value.accountScopeId + ':' + id;
+    const draftKey = ({ accountScopeId, projectId, id, createdAt }) => JSON.stringify([accountScopeId, projectId, id, createdAt]);
     const lockKey = (kind, value) => kind === 'review' ? 'review:' + JSON.stringify([value.accountScopeId, value.projectId, value.runId]) : kind === 'preferences' ? 'preferences' : 'state:' + value.accountScopeId;
     async function request(method, value, args = {}) {
       assertScope(value);
@@ -53,7 +54,7 @@
       const rows = method === 'get' ? [response.result] : method === 'list' ? response.result.records
         : ['put', 'put-compressed', 'import'].includes(method) ? response.result : [];
       for (const row of rows) {
-        if (row?.id && row.accountScopeId === value.accountScopeId) sessionProvenance.set(cacheKey(value, row.id), 'stored');
+        if (row?.id && row.accountScopeId === value.accountScopeId) storedIds.add(cacheKey(value, row.id));
       }
       return response.result;
     }
@@ -190,7 +191,7 @@
       const value = capture();
       for (const record of records) {
         if (record.accountScopeId === value.accountScopeId) {
-          sessionProvenance.set(cacheKey(value, record.id), 'stored');
+          storedIds.add(cacheKey(value, record.id));
           baselines.set(cacheKey(value, record.id), clean(record));
         }
       }
@@ -200,7 +201,7 @@
       return Boolean(base && (session.updatedAt !== base.updatedAt || session.task !== base.task
         || JSON.stringify(ChatQuotes.normalizeList(session.chatQuotes)) !== JSON.stringify(ChatQuotes.normalizeList(base.chatQuotes))));
     }
-    function wasStored(id) { return sessionProvenance.get(cacheKey(capture(), id)) === 'stored'; }
+    function wasStored(id) { return storedIds.has(cacheKey(capture(), id)); }
     async function discardUnstoredSession(id, expectedScope) {
       // Queue behind earlier snapshots. A first write that landed during
       // confirmation is a change, not permission to delete the new row.
@@ -211,7 +212,7 @@
         expectedScope.assertCurrent();
         if (latest !== null || wasStored(id))
           throw failure('shared_session_conflict', 'The session changed during confirmation.');
-        sessionProvenance.set(cacheKey(expectedScope, id), 'discarded');
+        discardedDrafts.add(draftKey({ ...expectedScope, id }));
       }, { readOnly: true });
     }
     function matchesBaseline(record) {
@@ -252,7 +253,7 @@
       return withWrite(value, async () => {
         // A page snapshot can have been captured before a local-only discard
         // and queued behind its final absence check. Keep unrelated rows.
-        records = records.filter(record => sessionProvenance.get(cacheKey(value, record.id)) !== 'discarded');
+        if (discardedDrafts.size) records = records.filter(record => !discardedDrafts.has(draftKey(record)));
         if (!records.length) return [];
         const entries = records.map(record => {
           let base = record[BASE] || baselines.get(cacheKey(value, record.id)) || null;

@@ -101,7 +101,8 @@
       ));
     const existingSessions = rawExistingSessions
       .map(record => applyQueuePolicy(record, record, options, queueTombstones));
-    const deletedExisting = existingSessions.filter(record => deleted.has(record.id));
+    const deletedExisting = rawExistingSessions.filter(record => deleted.has(record.id));
+    const settlements = [];
     let cleanupPending = false;
     if (deletedExisting.length) {
       // Recovery of earlier tombstones can encounter a row that still exists.
@@ -119,6 +120,10 @@
         } catch (error) {
           if (!['history_clear_busy', 'shared_session_conflict'].includes(error?.code)) throw error;
           cleanupPending = true;
+          if (error.code === 'history_clear_busy') {
+            const settlement = pendingDeletionSettlement(record, options.sessionRecords, queueTombstones);
+            if (settlement) settlements.push(settlement);
+          }
         }
       }));
     }
@@ -138,12 +143,12 @@
           && (required.has(record.id) || StorageDb.hasUnpersistedSharedSession?.(record) === true
             || (record.runs || []).some(run => reviewRunIds.has(run.id) && run.undoOwnerProtocol === 1)));
     });
-    const writableIds = new Set(writable.map(record => record.id));
+    const writableIds = new Set([...writable, ...settlements].map(record => record.id));
     const cleanedExisting = existingSessions.filter((record, index) =>
       record !== rawExistingSessions[index] && !deleted.has(record.id) && !writableIds.has(record.id)
     );
     let written = [];
-    if (cleanedExisting.length || writable.length) {
+    if (cleanedExisting.length || writable.length || settlements.length) {
       const reviewReceipts = [];
       if (shared && reviewRunIds.size) {
         for (const record of writable) {
@@ -152,7 +157,7 @@
         }
       }
       try {
-        written = await StorageDb.putRecords('sessions', [...cleanedExisting, ...writable], {
+        written = await StorageDb.putRecords('sessions', [...cleanedExisting, ...writable, ...settlements], {
           reviewRunIds: options.reviewRunIds, reviewReceipts,
           submittedViews: new Map(sessionRecords.filter(record => writableIds.has(record.id)).map(record => [record.id, record]))
         });
@@ -173,6 +178,29 @@
     }
     if (shared && !single && !cleanupPending) confirmedDeletions.set(StorageDb, { accountScopeId, projectId, ids: deleted });
     return receipts;
+  }
+
+  // The stored row passed the revision check but is still busy. Start from
+  // that row, never from a deleted session's possibly stale draft or queue.
+  function pendingDeletionSettlement(stored, proposals, queueTombstones) {
+    const proposed = proposals?.find(record => record.id === stored.id && record.createdAt === stored.createdAt
+      && record.accountScopeId === stored.accountScopeId && record.projectId === stored.projectId);
+    // Only the scoped queue policy can authorize removal, including recovery
+    // of a removal whose tombstone committed before the session write.
+    const previousInputs = stored.pendingInputs || [];
+    const pendingInputs = previousInputs.filter(item => !item?.id || !Object.hasOwn(queueTombstones, item.id));
+    let changed = pendingInputs.length !== previousInputs.length;
+    const runs = (stored.runs || []).map(run => {
+      if (run?.status !== 'running' || !run.id || run.forkSnapshot || run.runProjectId !== stored.projectId) return run;
+      const next = proposed?.runs?.find(item => item.id === run.id);
+      if (!next || next.forkSnapshot || next.runProjectId !== stored.projectId || next.startedAt !== run.startedAt
+        || !['completed', 'failed', 'cancelled', 'interrupted'].includes(next.status)
+        || ['nativeRequestId', 'codexThreadId', 'codexTurnId', 'queueItemId'].some(key => run[key] && next[key] !== run[key])
+        || (next.nativeEventSeq || 0) < (run.nativeEventSeq || 0)) return run;
+      changed = true;
+      return next;
+    });
+    return changed ? { ...stored, pendingInputs, runs } : null;
   }
 
   function hasClaim(record, claim) {

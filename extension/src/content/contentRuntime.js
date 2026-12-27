@@ -576,8 +576,11 @@
         contextUsageView?.close();
       }
       const ready = composerPanelInstance?.setSessionTransition(pending);
-      // Also cover paused-queue Resume and other non-text composer controls.
-      if (deletingActive && panelRendererInstance?.composerSlot) panelRendererInstance.composerSlot.inert = pending;
+      // The subagent viewer owns inert on the slot. Lock its children
+      // independently so the transition also covers paused-queue Resume.
+      if (deletingActive) {
+        for (const child of panelRendererInstance?.composerSlot?.children || []) child.inert = pending;
+      }
       syncComposerSendAvailability();
       if (!pending && deferredSessionStart) {
         const deferred = deferredSessionStart;
@@ -4941,6 +4944,7 @@
   window.codexOverleafDeriveAccountScopeId = () => cachedAccountScopeId;
   var sharedSessionViewSync = Modules.SharedSessionViewSync.install({
     Bridge: Modules.SharedSessionBridge, StorageDb: Modules.StorageDb,
+    getDeletedSessionIds: Modules.SessionPersistence.getDeletedSessionIds,
     getScope: () => ({ accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId(), generation: spaRouteGeneration }),
     getState: () => state, setState: next => { state = next; },
     isDashboard: () => panel?.dataset.view === 'recent-projects',

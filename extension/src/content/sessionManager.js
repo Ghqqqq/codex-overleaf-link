@@ -191,8 +191,11 @@
   }
 
   async function deleteSessionWithConfirm(sessionId) {
-    if (StorageDb?.sharedSessionsEnabled?.() !== true) return deleteFromView(sessionId, false);
-    return withSessionTransition(() => deleteFromView(sessionId, true), getState().activeSessionId === sessionId);
+    const cleanup = StorageDb?.sharedSessionsEnabled?.() === true
+      ? await withSessionTransition(() => deleteFromView(sessionId, true), getState().activeSessionId === sessionId)
+      : await deleteFromView(sessionId, false);
+    // Release the replacement composer before independent Native cleanup.
+    if (cleanup?.inScope()) await clearDeletedHistory(sessionId, cleanup);
   }
 
   async function deleteFromView(sessionId, shared) {
@@ -268,7 +271,7 @@
 
       assertCurrent();
       if (localOnly) {
-        await StorageDb.discardUnstoredSession(sessionId, { ...scope, assertCurrent });
+        await StorageDb.discardUnstoredSession(sessionId, { ...scope, createdAt, assertCurrent });
       } else if (shared) {
         // saveState fences the deletion with local tombstones before writing sessions.
         // Only enter that path once the shared transaction has committed.
@@ -299,7 +302,10 @@
       showPluginToast(tr('deleteSessionDeletedToast'), { status: 'info' });
       return;
     }
+    return { threadId, assertScope, inScope };
+  }
 
+  async function clearDeletedHistory(sessionId, { threadId, assertScope, inScope }) {
     try {
       const response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',

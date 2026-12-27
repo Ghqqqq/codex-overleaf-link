@@ -62,14 +62,17 @@
       const capturedVersion = version, capturedSignature = signature(local);
       pending = false; refreshing = true;
       try {
-        const records = await StorageDb.readSharedProjectSnapshot(scope.projectId);
+        const snapshot = await StorageDb.readSharedProjectSnapshot(scope.projectId);
+        // Hydration and passive refresh must hide the same pending deletions.
+        const deleted = new Set(await options.getDeletedSessionIds?.(scope.projectId));
+        const records = snapshot.filter(record => !deleted.has(record.id));
         if (!sameScope(scope, getScope())) return;
         if (saving || isBusy() || version !== capturedVersion || signature(getState()) !== capturedSignature) {
           pending = true; return;
         }
         const ids = new Set(records.map(record => record.id));
         const newLocal = (local.sessions || []).filter(session =>
-          !ids.has(session.id) && !StorageDb.wasSharedSessionStored(session.id));
+          !ids.has(session.id) && !deleted.has(session.id) && !StorageDb.wasSharedSessionStored(session.id));
         // Rendering may fail after only part of the composer was updated.
         // Keep the prior merge base until the complete view accepts the data.
         apply([...records, ...newLocal]);

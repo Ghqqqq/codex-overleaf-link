@@ -180,6 +180,8 @@ This operation spans compatibility tombstones, old blobs, the shared database, a
 
 After clearing storage, old session compatibility mirrors, drafts, and controller inputs are cleared together before a blank session is created. With an account and project, complete-success feedback requires durable confirmation of the new state. Name-cache cleanup or save failure displays partial completion while the old in-memory state stays cleared. See [state after clearing history](run-state-and-recovery.md#clear-history-state).
 
+During [shared session deletion](run-state-and-recovery.md#session-lifecycle), the transition makes the composer slot's children inert. The subagent viewer controls the slot itself. The transition releases the replacement composer before Native cleanup, so closing a child conversation cannot restore an expired deletion lock.
+
 [RunTimelineView.renderRunCard](../../extension/src/content/runTimelineView.js) assembles result-card buttons through [RunResultActions.configureResultActions](../../extension/src/content/runResultActions.js).
 `configureForkButton` enables the button when the record has a `codexTurnId`, is neither running nor a forkSnapshot, and has a callback; it then calls [SessionForkController.forkRunFromNode](../../extension/src/content/sessionForkController.js).
 Forking copies history from the selected node and creates a new Native thread. For source-thread priority, removal of Undo material, compensation after save failure, and persistence-field gaps, see [session forks and recovery-material isolation](run-state-and-recovery.md#61-session-forks-and-recovery-material-isolation).
