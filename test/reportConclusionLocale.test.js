@@ -133,8 +133,8 @@ test('unsupported text creates explain why the local file was withheld and when 
   const change = { type: 'unsupported-local-file', path: 'scripts/plot.py', reason: 'unsupported_non_text_file',
     detail: 'overleaf_text_type_unsupported' };
   for (const [locale, explanation] of [
-    ['en', /Overleaf cannot create this file type as a text file.*not uploaded.*local copy until the next full refresh/],
-    ['zh', /Overleaf 无法以文本文件形式创建此类型.*未上传.*保留在本地副本中.*下一次完整刷新/]
+    ['en', /Overleaf cannot create this file as a text file \(unsupported file type or name\).*not uploaded.*local copy until the next full refresh/],
+    ['zh', /Overleaf 无法以文本文件形式创建此文件（文件类型或名称不受支持）.*未上传.*保留在本地副本中.*下一次完整刷新/]
   ]) {
     const summary = writeback.formatUnsupportedLocalChangeSummary([change], locale);
     assert.ok(summary.includes(change.path));
