@@ -1344,6 +1344,31 @@ test('a provider writer resuming after abandonment cannot finish or roll back a 
   assert.equal(providerLaunch.apiKey, 'synthetic-b');
 });
 
+test('a late provider journal cannot undo a completed key removal at the same revision', t => {
+  const { env } = createTestHarness(t);
+  const otherStore = loadSecondProviderStore();
+  const { savedProviderId: providerId } = saveCustomProvider(providerStore, env, 'seed');
+  const { lockFile, transactionFile } = providerStore.getProviderStorePaths(env);
+  const rename = fs.renameSync;
+  let successor;
+  // Pause A between checking ownership and publishing its journal.
+  t.mock.method(fs, 'renameSync', (source, target) => {
+    assert.equal(target, transactionFile);
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    fs.utimesSync(lockFile, old, old);
+    successor = otherStore.clearProviderSecret({ providerId, expectedRevision: 1 }, env);
+    rename(source, target);
+  }, { times: 1 });
+  assert.throws(() => saveCustomProvider(providerStore, env, 'a', providerId), { code: 'provider_store_unavailable' });
+  assert.equal(successor?.storeRevision, 2);
+  assert.equal(fs.existsSync(transactionFile), true);
+  const recovered = providerStore.loadProviderState(env);
+  assert.equal(recovered.secrets.secrets[providerId], undefined);
+  assert.equal(recovered.public.storeRevision, successor.storeRevision);
+  assert.equal(recovered.public.activeProviderId, 'builtin');
+  assert.equal(fs.existsSync(transactionFile), false);
+});
+
 test('a live provider lock remains exclusive until the abandonment bound even without hard links', t => {
   const { env } = createTestHarness(t);
   const { lockFile } = providerStore.getProviderStorePaths(env);
@@ -1357,6 +1382,64 @@ test('a live provider lock remains exclusive until the abandonment bound even wi
   assert.equal(fs.readFileSync(lockFile, 'utf8'), token);
   now += 2 * 60 * 1000;
   assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('a provider save uses exclusive creation when Windows reports EISDIR for hard links', t => {
+  const { env } = createTestHarness(t);
+  t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('unsupported'), { code: 'EISDIR' }); });
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(providerStore.listProviders(env).storeRevision, 1);
+});
+
+test('a provider lock hostname failure is reported as store unavailability', t => {
+  const { env } = createTestHarness(t);
+  t.mock.method(os, 'hostname', () => { throw Object.assign(new Error('lookup failed'), { code: 'EIO' }); });
+  assert.throws(() => providerStore.listProviders(env), { code: 'provider_store_unavailable' });
+});
+
+test('a stranded cleanup marker cannot renew an empty provider lock after its abandonment deadline', t => {
+  const { env } = createTestHarness(t);
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  fs.writeFileSync(lockFile, '');
+  const deadline = fs.statSync(lockFile).mtimeMs + 10 * 60 * 1000;
+  let now = deadline + 1;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(Atomics, 'wait', () => { now += 3000; });
+  // A failed cleanup leaves a marker with a still-live or reused PID.
+  const nonce = crypto.createHash('sha256').update('').digest('hex');
+  const marker = `${lockFile}.reap-${nonce}-${process.pid}-${crypto.randomUUID()}`;
+  fs.writeFileSync(marker, '');
+  fs.utimesSync(marker, new Date(now), new Date(now));
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.equal(now, deadline + 1);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.existsSync(lockFile), false);
+});
+
+test('only one live provider cleanup can pass the final check on an abandoned lock', t => {
+  const { env } = createTestHarness(t);
+  const otherStore = loadSecondProviderStore();
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  fs.writeFileSync(lockFile, '');
+  let now = fs.statSync(lockFile).mtimeMs + 10 * 60 * 1000;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(Atomics, 'wait', () => { now += 3000; });
+  const unlink = fs.unlinkSync;
+  let competingCleanup;
+  t.mock.method(fs, 'unlinkSync', target => {
+    if (target === lockFile && !competingCleanup) {
+      competingCleanup = 'acquired';
+      try {
+        otherStore.listProviders(env);
+      } catch (error) {
+        competingCleanup = error.code;
+      }
+    }
+    unlink(target);
+  });
+  assert.equal(providerStore.listProviders(env).storeRevision, 0);
+  assert.equal(competingCleanup, 'provider_store_busy');
   assert.equal(fs.existsSync(lockFile), false);
 });
 
@@ -1392,10 +1475,12 @@ test('a torn provider pair at the same revision fails closed or recovers the jou
   afterFirstSecretReplacement(t, env, () => { journal = fs.readFileSync(transactionFile); });
   const saved = saveCustomProvider(providerStore, env, 'a', providerId);
   const resolve = providerRevision => resolveRunProvider({ providerSelection: { providerId, providerRevision } }, env);
-  oldSecrets.storeRevision = saved.storeRevision;
-  fs.writeFileSync(secretFile, JSON.stringify(oldSecrets));
+  fs.writeFileSync(secretFile, JSON.stringify({ ...oldSecrets, storeRevision: saved.storeRevision }));
   assert.throws(() => resolve(2), { code: 'provider_store_corrupt' });
   fs.writeFileSync(transactionFile, journal);
+  // The old ID at the new revision belongs to neither side of this journal.
+  assert.throws(() => resolve(2), { code: 'provider_store_corrupt' });
+  fs.writeFileSync(secretFile, JSON.stringify(oldSecrets));
   const { providerLaunch } = resolve(1);
   assert.equal(providerLaunch.baseUrl, 'https://seed.example');
   assert.equal(providerLaunch.apiKey, 'synthetic-seed');

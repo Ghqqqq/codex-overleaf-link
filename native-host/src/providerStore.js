@@ -466,11 +466,20 @@ function recoverInterruptedTransaction(paths) {
   }
   const currentPublic = readJson(paths.publicFile, defaultPublicStore());
   const currentSecrets = readJson(paths.secretFile, defaultSecretStore());
+  const hasTransactionId = journal.nextTransactionId !== undefined;
+  // A late journal can follow another writer's complete commit, even at the
+  // same revision. Legacy journals still use the revision-only commit test.
   if (isMatchingStorePair(currentPublic, currentSecrets)
-    && currentPublic.storeRevision === journal.nextRevision
-    && (journal.nextTransactionId === undefined || currentPublic.transactionId === journal.nextTransactionId)) {
+    && (hasTransactionId || currentPublic.storeRevision === journal.nextRevision)) {
     clearProviderTransaction(paths);
     return;
+  }
+  if (hasTransactionId) {
+    const next = { storeRevision: journal.nextRevision, transactionId: journal.nextTransactionId };
+    const belongsToJournal = file => isMatchingStorePair(file, journal.previousPublic) || isMatchingStorePair(file, next);
+    if (!belongsToJournal(currentPublic) || !belongsToJournal(currentSecrets)) {
+      throw providerError('provider_store_corrupt', 'Provider transaction does not match the stored files.');
+    }
   }
   serializeStoreJson(paths.secretFile, journal.previousSecrets, journal.compactSecrets === true);
   serializeStoreJson(paths.publicFile, journal.previousPublic, journal.compactPublic === true);
@@ -673,7 +682,8 @@ function publishProviderStoreLock(pending, lockFile, token) {
     fs.linkSync(pending, lockFile);
     return;
   } catch (error) {
-    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code)) throw error;
+    // Windows can report ERROR_INVALID_FUNCTION as EISDIR on volumes without hard links.
+    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR'].includes(error.code)) throw error;
   }
   // Exclusive create still respects another writer. A crash before the token
   // is complete leaves a lock recoverable only after the abandonment bound.
@@ -688,10 +698,11 @@ function publishProviderStoreLock(pending, lockFile, token) {
 
 function acquireProviderStoreLock(lockFile) {
   const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS;
-  const nonce = crypto.randomBytes(16).toString('hex');
-  const token = `${process.pid}:${Date.now()}:${nonce}:${os.hostname()}`;
+  const attemptId = crypto.randomUUID();
+  const nonce = attemptId.replaceAll('-', '');
   const pending = `${lockFile}.tmp-${nonce}`;
   try {
+    const token = `${process.pid}:${Date.now()}:${nonce}:${os.hostname()}`;
     // Prefer publishing the complete token atomically.
     fs.writeFileSync(pending, token, { flag: 'wx', mode: 0o600, flush: true });
     while (true) {
@@ -702,7 +713,7 @@ function acquireProviderStoreLock(lockFile) {
         if (error.code !== 'EEXIST') throw error;
       }
       try {
-        if (reapStaleStoreLock(lockFile)) continue;
+        if (reapStaleStoreLock(lockFile, attemptId)) continue;
       } catch (error) {
         if (error.code === 'ENOENT') continue;
         throw error;
@@ -728,14 +739,22 @@ function isDeadLocalProcess(pid) {
   }
 }
 
-function reapStaleStoreLock(lockFile) {
+function overlappingLockAttempts(lockFile, attemptId, otherId) {
+  // A pending token exists throughout acquisition. Compare the starts of
+  // the two acquisition windows, never the creation time of a cleanup marker.
+  const pending = id => `${lockFile}.tmp-${id.replaceAll('-', '')}`;
+  const other = fs.statSync(pending(otherId), { throwIfNoEntry: false });
+  return other && fs.statSync(pending(attemptId)).mtimeMs - other.mtimeMs <= STORE_LOCK_TIMEOUT_MS;
+}
+
+function reapStaleStoreLock(lockFile, attemptId) {
   const age = Date.now() - fs.statSync(lockFile).mtimeMs;
   if (age <= STORE_LOCK_STALE_MS) return false;
   const token = fs.readFileSync(lockFile, 'utf8');
   // The legacy local lock used a 16-hex nonce and omitted the host.
   const owner = /^([1-9]\d*):\d+:([a-f0-9]{16}|[a-f0-9]{32})(?::(.+))?$/.exec(token);
   // PID reuse, foreign hosts and partial tokens cannot block the store forever.
-  const abandoned = age > STORE_LOCK_ABANDONED_MS;
+  const abandoned = age >= STORE_LOCK_ABANDONED_MS;
   if (!abandoned && (!owner || (owner[3] && owner[3] !== os.hostname())
     || !isDeadLocalProcess(Number(owner[1])))) return false;
 
@@ -745,21 +764,21 @@ function reapStaleStoreLock(lockFile) {
   const root = path.dirname(lockFile);
   const nonce = owner?.[2] || crypto.createHash('sha256').update(token).digest('hex');
   const prefix = `${path.basename(lockFile)}.reap-${nonce}-`;
-  const marker = `${prefix}${process.pid}-${crypto.randomUUID()}`;
+  const marker = `${prefix}${process.pid}-${attemptId}`;
   const markerPath = path.join(root, marker);
   fs.writeFileSync(markerPath, '', { flag: 'wx', mode: 0o600 });
   try {
     for (const entry of fs.readdirSync(root)) {
       if (entry === marker || !entry.startsWith(prefix)) continue;
-      const contender = /^([1-9]\d*)-[a-f0-9-]{36}$/.exec(entry.slice(prefix.length));
-      const otherMarker = path.join(root, entry);
-      if (Date.now() - fs.statSync(otherMarker).mtimeMs <= STORE_LOCK_ABANDONED_MS
-        && (!contender || !isDeadLocalProcess(Number(contender[1])))) return false;
-      fs.rmSync(otherMarker, { force: true });
+      const contender = /^([1-9]\d*)-([a-f0-9-]{36})$/.exec(entry.slice(prefix.length));
+      if (!contender || !isDeadLocalProcess(Number(contender[1]))) {
+        if (!abandoned || (contender && overlappingLockAttempts(lockFile, attemptId, contender[2]))) return false;
+      }
+      fs.rmSync(path.join(root, entry), { force: true });
     }
-    const minimumAge = abandoned ? STORE_LOCK_ABANDONED_MS : STORE_LOCK_STALE_MS;
-    if (!fs.existsSync(markerPath) || Date.now() - fs.statSync(lockFile).mtimeMs <= minimumAge
-      || fs.readFileSync(lockFile, 'utf8') !== token) return false;
+    const currentAge = Date.now() - fs.statSync(lockFile).mtimeMs;
+    if ((abandoned ? currentAge < STORE_LOCK_ABANDONED_MS : currentAge <= STORE_LOCK_STALE_MS)
+      || fs.readFileSync(lockFile, 'utf8') !== token || !fs.existsSync(markerPath)) return false;
     fs.unlinkSync(lockFile);
     return true;
   } finally {
