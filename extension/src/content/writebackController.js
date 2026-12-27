@@ -255,6 +255,11 @@
         : 'LaTeX 构建产物，默认不写回。';
     }
     if (reason === 'unsupported_non_text_file') {
+      if (change.detail === 'overleaf_text_type_unsupported') {
+        return isEnglish
+          ? 'Overleaf cannot create this file type as a text file, so it was not uploaded. It stays in the local copy until the next full refresh.'
+          : 'Overleaf 无法以文本文件形式创建此类型，未上传；它会保留在本地副本中，直到下一次完整刷新。';
+      }
       return isEnglish
         ? 'Non-text file; automatic writeback is not supported yet.'
         : '非文本文件，暂不支持自动写回。';

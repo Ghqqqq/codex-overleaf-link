@@ -108,6 +108,31 @@ test('an agent-created link is withheld, never followed, and unlinked by the nex
     [[], [['Sections', 'mirror_symlink_unsupported']]]);
 });
 
+for (const [variant, directory, linkName] of [
+  ['Unicode normalization', 'café', 'cafe\u0301'],
+  ['case', 'sections', 'Sections']
+]) {
+  test('a separate link differing by ' + variant + ' leaves real directory edits visible', async context => {
+    const location = workspace(context);
+    const file = directory + '/a.tex';
+    const project = { files: [{ path: file, content: 'before' }, { path: 'main.tex', content: 'original' }] };
+    const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
+    fs.writeFileSync(path.join(workspacePath, file), 'edited');
+    fs.writeFileSync(path.join(workspacePath, 'main.tex'), 'updated');
+    try {
+      fs.symlinkSync(outsideDirectory(context), path.join(workspacePath, linkName), DIRECTORY_LINK);
+    } catch (error) {
+      if (error.code === 'EEXIST') return context.skip('This filesystem does not distinguish names differing by ' + variant);
+      throw error;
+    }
+    const { changes, unsupportedChanges } = await Mirror.collectMirrorChangesDetailed(location);
+    assert.deepEqual(changes.map(change => [change.type, change.path, change.content]).sort(),
+      [['write', file, 'edited'], ['write', 'main.tex', 'updated']].sort());
+    assert.deepEqual(unsupportedChanges.map(change => [change.path, change.reason]),
+      [[linkName, 'mirror_symlink_unsupported']]);
+  });
+}
+
 test('links with equivalent Unicode spellings withhold baseline paths and preserve file identity', {
   skip: process.platform === 'win32' && 'POSIX links only'
 }, async context => {

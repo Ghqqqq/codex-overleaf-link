@@ -250,16 +250,12 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
   const currentPaths = new Set(workspace.files);
   const currentByPath = new Map();
   const unsupportedChanges = [];
-  // Filesystems can resolve different case or Unicode spellings to the same
-  // link. Folding only for link checks can withhold paths, never add deletions.
+  // Fold only for baseline lookup and missing paths. A distinct spelling
+  // in the workspace inventory may be a real file alongside the link.
   // Lowercasing can itself produce decomposed text (e.g. J + caron).
   const linkIdentity = filePath => filePath.normalize('NFC').toLowerCase().normalize('NFC');
   const linkKeys = workspace.links.map(linkIdentity);
-  const isLinkedPath = filePath => {
-    if (!linkKeys.length) return false;
-    const key = linkIdentity(filePath);
-    return linkKeys.some(link => key === link || key.startsWith(link + '/'));
-  };
+  const isLinkedPath = (filePath, links) => links.some(link => filePath === link || filePath.startsWith(link + '/'));
 
   // A link is never followed. Paths at or below it are withheld, not deleted.
   for (const linkPath of workspace.links) {
@@ -277,7 +273,7 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
 
   for (const filePath of currentPaths) {
     // Listing never descends into a link; this also holds if that ever changes.
-    if (isLinkedPath(filePath)) {
+    if (isLinkedPath(filePath, workspace.links)) {
       continue;
     }
     const previous = baselineByPath.get(filePath);
@@ -404,7 +400,7 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
   }
 
   for (const [filePath, previous] of baselineByPath) {
-    if (isLinkedPath(filePath)) {
+    if (linkKeys.length && !currentPaths.has(filePath) && isLinkedPath(linkIdentity(filePath), linkKeys)) {
       continue;
     }
     if (unreadPaths.has(filePath)) {

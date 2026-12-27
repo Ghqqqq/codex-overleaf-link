@@ -128,6 +128,22 @@ test('new refresh reports distinguish Ask zero writes from Auto uncertainty thro
   }
 });
 
+test('unsupported text creates explain why the local file was withheld and when it disappears', () => {
+  const writeback = require('../extension/src/content/writebackController');
+  const change = { type: 'unsupported-local-file', path: 'scripts/plot.py', reason: 'unsupported_non_text_file',
+    detail: 'overleaf_text_type_unsupported' };
+  for (const [locale, explanation] of [
+    ['en', /Overleaf cannot create this file type as a text file.*not uploaded.*local copy until the next full refresh/],
+    ['zh', /Overleaf 无法以文本文件形式创建此类型.*未上传.*保留在本地副本中.*下一次完整刷新/]
+  ]) {
+    const summary = writeback.formatUnsupportedLocalChangeSummary([change], locale);
+    assert.ok(summary.includes(change.path));
+    assert.match(summary, explanation);
+    assert.equal(writeback.formatUnsupportedLocalChangeReason({ ...change, detail: 'invalid_utf8' }, locale),
+      writeback.formatUnsupportedLocalChangeReason(change.reason, locale));
+  }
+});
+
 async function autoWriteback(locale, rules, changes, project, overrides = {}, assistantMessage = '') {
   const tx = (en, zh) => locale === 'zh' ? zh : en;
   const tr = (key, values) => I18n.t(locale, key, values);
