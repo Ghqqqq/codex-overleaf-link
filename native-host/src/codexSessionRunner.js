@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -762,11 +763,12 @@ function defaultMatplotlibConfigDir() {
     const uid = process.getuid?.();
     if (Number.isInteger(uid)) return `${base}-${uid}`;
   } catch { /* Try the account name when UID lookup fails. */ }
+  let username;
   try {
-    const username = os.userInfo().username.replace(/[^A-Za-z0-9_-]/g, '');
-    if (username) return `${base}-${username}`;
-  } catch { /* Some environments expose neither identity. */ }
-  return base;
+    username = os.userInfo().username;
+  } catch { return base; }
+  if (!username) return base;
+  return `${base}-u${createHash('sha256').update(username).digest('hex').slice(0, 12)}`;
 }
 
 function runCodexAppServerProcess(input) {

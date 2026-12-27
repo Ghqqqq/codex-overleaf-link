@@ -601,7 +601,7 @@ test('the app-server child gets a per-user temp matplotlib cache unless one is c
   };
   await checkCache('/configured/mpl', '/configured/mpl');
   const unavailable = () => { throw new Error('No user information'); };
-  const userInfo = t.mock.method(os, 'userInfo', () => ({ username: 'a.b/c D_2-3' }));
+  const userInfo = t.mock.method(os, 'userInfo', () => ({ username: 'a.b' }));
   if (typeof process.getuid === 'function') {
     const uid = t.mock.method(process, 'getuid', () => 0);
     await checkCache(defaultCache + '-0');
@@ -611,7 +611,14 @@ test('the app-server child gets a per-user temp matplotlib cache unless one is c
     await checkCache(defaultCache + '-501', '');
     uid.mock.mockImplementation(unavailable);
   }
-  await checkCache(defaultCache + '-abcD_2-3');
+  // Hash the original username, including punctuation and non-ASCII characters.
+  await checkCache(defaultCache + '-u2e7336dc8eba');
+  userInfo.mock.mockImplementation(() => ({ username: 'ab' }));
+  await checkCache(defaultCache + '-ufb8e20fc2e4c');
+  userInfo.mock.mockImplementation(() => ({ username: '小明' }));
+  await checkCache(defaultCache + '-udf3ea25a4369', '');
+  userInfo.mock.mockImplementation(() => ({ username: '' }));
+  await checkCache(defaultCache);
   userInfo.mock.mockImplementation(unavailable);
   await checkCache(defaultCache);
 });

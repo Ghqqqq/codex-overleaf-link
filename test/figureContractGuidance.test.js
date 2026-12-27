@@ -5,18 +5,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { formatFigureGuidance } = require('../native-host/src/codexPromptAssembly');
+const { buildCodexDeveloperInstructions, formatFigureGuidance } = require('../native-host/src/codexPromptAssembly');
 const { buildCodexTurnPrompt, runCodexSession } = require('../native-host/src/codexSessionRunner');
 
 test('both figure workflows guard the PDF reference and describe which sources and data reach Overleaf', () => {
   const codex = formatFigureGuidance({ provider: 'codex' });
   const antigravity = formatFigureGuidance({ provider: 'antigravity', figureRendering: { available: true } });
-  const guarded = '\\IfFileExists{figures/<name>.pdf}{\\includegraphics{figures/<name>.pdf}}{\\fbox{Figure figures/<name>.pdf is not available}}';
+  const guarded = '\\IfFileExists{figures/<name>.pdf}{\\includegraphics{figures/<name>.pdf}}{\\fbox{Figure not available}}';
   for (const guidance of [codex, antigravity]) {
     assert.ok(guidance.includes(guarded));
     assert.doesNotMatch(guidance.replace(guarded, ''), /\\includegraphics/);
     assert.match(guidance, /graphicx/);
     assert.match(guidance, /upload can fail or be declined/i);
+    assert.match(guidance, /when the turn says only the focus files are written back.*separate figure files and PDFs are not uploaded.*inline as TikZ\/pgfplots in a focus file/i);
   }
   assert.doesNotMatch(antigravity, /\.(csv|dat|tsv)\b|uploads both/i);
   assert.match(antigravity, /\.txt files in the same directory/);
@@ -26,6 +27,17 @@ test('both figure workflows guard the PDF reference and describe which sources a
   assert.match(codex, /\.txt.*data.*Overleaf/i);
   assert.match(codex, /root PDF.*only if.*root \.tex.*existed before the turn.*or.*main\.pdf.*output\.pdf/i);
   assert.match(codex, /excludes .*\.aux.*\.log/i);
+});
+
+test('the developer instructions keep the focus exception across turns for both providers', () => {
+  for (const providerId of ['codex', 'antigravity']) {
+    const build = restrictToFocusFiles => buildCodexDeveloperInstructions({
+      params: { providerSelection: { providerId }, restrictToFocusFiles },
+      figureRendering: { available: true }
+    });
+    assert.equal(build(true), build(false));
+    assert.match(build(true), /separate figure files and PDFs are not uploaded/i);
+  }
 });
 
 test('only a focus-restricted turn adds the inline figure rule to the existing prompt', () => {

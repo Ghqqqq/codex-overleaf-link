@@ -61,7 +61,8 @@ function buildCodexDeveloperInstructions(options = {}) {
  */
 function formatFigureGuidance({ provider = 'codex', figureRendering = null } = {}) {
   const heading = 'Figures (Auto mode only; in Ask mode just describe or sketch the figure):';
-  const guardedReference = '- Load graphicx. The upload can fail or be declined, so guard the reference with \\IfFileExists{figures/<name>.pdf}{\\includegraphics{figures/<name>.pdf}}{\\fbox{Figure figures/<name>.pdf is not available}}.';
+  const guardedReference = '- Load graphicx. The upload can fail or be declined, so guard the reference with \\IfFileExists{figures/<name>.pdf}{\\includegraphics{figures/<name>.pdf}}{\\fbox{Figure not available}}.';
+  const focusException = '- When the turn says only the focus files are written back, separate figure files and PDFs are not uploaded. Write any figure inline as TikZ/pgfplots in a focus file instead.';
   if (provider === 'antigravity') {
     if (!figureRendering?.available) {
       return `${heading}\n- Figure rendering is unavailable on this machine, so write TikZ/pgfplots code directly in the document.`;
@@ -72,7 +73,8 @@ function formatFigureGuidance({ provider = 'codex', figureRendering = null } = {
       '- Put all data the figure reads in .txt files in the same directory. Other data file types are not uploaded to Overleaf. From the project root, pgfplots reads \\addplot table {figures/<name>-data.txt}. In the standalone source use \\addplot table {<name>-data.txt} because the compiler runs beside the data.',
       '- After your turn, the plugin compiles the source with pdflatex (no shell escape) into figures/<name>.pdf. The source syncs as text and the PDF is uploaded after the user confirms.',
       guardedReference,
-      '- In a figure source, do not \\input files from other directories, and do not write .pdf files yourself.'
+      '- In a figure source, do not \\input files from other directories, and do not write .pdf files yourself.',
+      focusException
     ].join('\n');
   }
   return [
@@ -83,7 +85,8 @@ function formatFigureGuidance({ provider = 'codex', figureRendering = null } = {
     guardedReference,
     '- For PNG output, replace .pdf with .png throughout the guarded reference.',
     '- Rendered files are uploaded to Overleaf as binary assets after the user confirms. A project-root PDF is excluded as compile output only if it matches a root .tex file that already existed before the turn or is named main.pdf or output.pdf. The plugin also excludes .aux/.log files. Build byproducts need no cleanup.',
-    '- If a needed tool (LaTeX, Python, a plotting library) is missing, write TikZ/pgfplots code in the document instead. Do not install packages.'
+    '- If a needed tool (LaTeX, Python, a plotting library) is missing, write TikZ/pgfplots code in the document instead. Do not install packages.',
+    focusException
   ].join('\n');
 }
 
