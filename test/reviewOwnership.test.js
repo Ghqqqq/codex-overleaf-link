@@ -744,6 +744,26 @@ test('a successful Retry of another file leaves a withheld path failed in the pe
   assert.deepEqual(report.detailStructured.meta.find(row => row.key === 'writeResult').value.match(/\d+/g).map(Number), [1, 2]);
 });
 
+test('Retry sync offers an untouched identity skip and its dependent edit, but not anchor or stale-source skips', async context => {
+  const harness = await retryEditor(context, 'A');
+  const edit = (path, sequence, from, to) => ({ type: 'edit', path, sequence, patches: computeTextPatches(from, to) });
+  const skip = (operation, code, evidence) => ({ operation, result: { ok: false, code, changedDocument: false,
+    failure: { code, stage: 'preflight', file: operation.path, changedDocument: false, evidence } } });
+  const receipt = { applied: [], skipped: [
+    skip(edit('main.tex', 0, 'A', 'AB'), 'document_identity_mismatch', { writeStarted: false,
+      identityReason: 'navigation_conflict', identityState: 'unavailable', elapsedMs: 9000, reopenAttempted: true }),
+    skip(edit('main.tex', 1, 'AB', 'ABC'), 'prior_edit_failed', { writeStarted: false,
+      predecessorPath: 'main.tex', predecessorCode: 'document_identity_mismatch' }),
+    skip(edit('anchor.tex', 2, 'A', 'AB'), 'patch_anchor_not_found', { writeStarted: false }),
+    skip(edit('stale.tex', 3, 'A', 'AB'), 'stale_source_changed', { writeStarted: false })] };
+  harness.run().settlement = Settlement.settle({ operations: receipt.skipped.map(entry => entry.operation), applyResult: receipt }).facts;
+  await harness.settle(receipt, ['main.tex', 'anchor.tex', 'stale.tex'].map(path => ({ path, content: 'A' })));
+  assert.deepEqual(Array.from(harness.run().retryWriteback.operations, item => item.path), ['main.tex', 'main.tex']);
+  await harness.retry();
+  assert.deepEqual(harness.dispatches, ['AB', 'ABC']);
+  assert.equal(harness.text, 'ABC');
+});
+
 test('Retry never pairs a rebased editor post-image with Native offsets after two failed opens', async context => {
   const path = 'main.tex', base = 'Header\nB\nC\nD\n', source = base.replace('D', 'Done');
   const edited = source.replace('Header', 'Header!'), final = source.replace('C', 'New\nC');

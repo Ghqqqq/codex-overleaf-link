@@ -36,6 +36,8 @@
   const POST_WRITE_REFRESH_ZIP_TIMEOUT_MS = 30000;
   const STREAM_RENDER_FLUSH_MS = 80;
   const REVIEWING_CONFIRM_TIMEOUT_MS = 120000;
+  // Page wait for Overleaf to confirm a Reviewing/Editing switch.
+  const MODE_SWITCH_CONFIRM_WAIT_MS = 5000;
   const STREAM_SAVE_DELAY_MS = 1000;
   const MAX_RUN_EVENTS = 300;
   const MAX_SAFE_UNDO_REPLACEALL_CHARS = 2000;
@@ -3262,7 +3264,7 @@
       ensureMode: async required => {
         try {
           return await callPageBridge(required ? 'ensureReviewing' : 'ensureEditing', {
-            waitMs: 1800, runProjectId: owner.runProjectId
+            waitMs: MODE_SWITCH_CONFIRM_WAIT_MS, runProjectId: owner.runProjectId
           });
         } catch (error) {
           assertCurrent();
@@ -5545,7 +5547,7 @@
     // Editing in a different project than the run is bound to.
     const owner = currentRunView;
     const result = await callPageBridge(method, {
-      waitMs: 1800,
+      waitMs: MODE_SWITCH_CONFIRM_WAIT_MS,
       runProjectId: currentRunView?.runProjectId || ''
     });
     throwIfRunCancellationRequested();

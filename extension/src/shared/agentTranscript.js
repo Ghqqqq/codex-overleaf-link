@@ -2269,10 +2269,52 @@
     lines.push(`${pad}${sectionHeading}: ${failure.userMessage || ''}`);
     lines.push(`${pad}${sectionStage}: ${failure.stage || ''}`);
     lines.push(`${pad}${sectionCode}: ${failure.code || ''}`);
+    const identity = formatIdentityEvidence(failure, locale);
+    if (identity) {
+      lines.push(`${pad}${headingKey('identityCheckLabel')}: ${identity}`);
+    }
     if (failure.nextAction) {
       lines.push(`${pad}${sectionNext}: ${failure.nextAction}`);
     }
     return lines.join('\n');
+  }
+
+  const IDENTITY_TOKEN = /^[a-z][a-z0-9_-]{0,63}$/i;
+
+  /**
+   * Content-free summary of a `document_identity_mismatch` failure's identity
+   * check, e.g. "navigation_conflict (first: identity_unavailable), state
+   * unavailable, waited 19.0 s, reopened". Each field is read from
+   * `failure.diagnostic` when present there, otherwise from `failure.evidence`.
+   * Only code tokens, a wait time and the reopen flag are rendered; any other
+   * value renders nothing. Returns '' for other codes or without a reason.
+   * @param {object} failure
+   * @param {string} locale - 'en' or 'zh'.
+   * @returns {string}
+   */
+  function formatIdentityEvidence(failure, locale) {
+    if (!failure || failure.code !== 'document_identity_mismatch') return '';
+    const sources = [failure.diagnostic, failure.evidence].filter(source => source && typeof source === 'object');
+    const field = key => sources.find(source => source[key] !== undefined)?.[key];
+    const token = key => {
+      const value = field(key);
+      return typeof value === 'string' && IDENTITY_TOKEN.test(value) ? value : '';
+    };
+    const reason = token('identityReason');
+    const i18nModule = getI18nModule();
+    if (!reason || !i18nModule || !i18nModule.t) return '';
+    const zh = locale === 'zh';
+    const first = token('firstIdentityReason');
+    const state = token('identityState');
+    const elapsedMs = field('elapsedMs');
+    const parts = [first && first !== reason
+      ? `${reason}${zh ? '（' : ' ('}${i18nModule.t(locale, 'identityCheckFirst', { reason: first })}${zh ? '）' : ')'}` : reason];
+    if (state) parts.push(i18nModule.t(locale, 'identityCheckState', { state }));
+    if (typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0) {
+      parts.push(i18nModule.t(locale, 'identityCheckWaited', { seconds: (elapsedMs / 1000).toFixed(1) }));
+    }
+    if (field('reopenAttempted') === true) parts.push(i18nModule.t(locale, 'identityCheckReopened'));
+    return parts.join(zh ? '，' : ', ');
   }
 
   function defaultSectionHeading(key, locale) {
@@ -2280,13 +2322,15 @@
       failureReason_section_heading: 'Reason',
       failureReason_section_stage: 'Stage',
       failureReason_section_code: 'Code',
-      failureReason_section_next: 'Next'
+      failureReason_section_next: 'Next',
+      identityCheckLabel: 'Identity check'
     };
     const zh = {
       failureReason_section_heading: '原因',
       failureReason_section_stage: '阶段',
       failureReason_section_code: '代码',
-      failureReason_section_next: '下一步'
+      failureReason_section_next: '下一步',
+      identityCheckLabel: '身份核对'
     };
     const dict = locale === 'zh' ? zh : en;
     return dict[key] || key;
@@ -2441,6 +2485,9 @@
     add('baseHash', debug.base?.hash);
     add('elapsed', debug.elapsedMs);
     add('opened', debug.openedMethod);
+    add('identityState', debug.identityState);
+    add('firstReason', debug.firstIdentityReason);
+    add('reopened', debug.reopenAttempted);
     return parts.join(', ');
   }
 
@@ -2495,6 +2542,7 @@
     buildStructuredHumanReport,
     formatFallbackFinalReport,
     formatFailureBlock,
+    formatIdentityEvidence,
     formatHumanReport,
     mapAgentEventToActivity,
     stripEmptyHtmlCommentPlaceholders,

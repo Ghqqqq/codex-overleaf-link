@@ -889,6 +889,7 @@
         && !(outcome.noWrites && ['writeResult', 'undo'].includes(row.key)));
     if (outcome.failure?.code) rows.unshift({ label: tr('runOutcomeCode'), value: outcome.failure.code });
     if (outcome.failure?.stage) rows.push({ label: tr('runOutcomeStage'), value: outcome.failure.stage });
+    if (outcome.identityCheck) rows.push({ label: tr('identityCheckLabel'), value: outcome.identityCheck });
     if (outcome.noWrites) rows.push({ label: tr('runOutcomeWrites'), value: tr('runOutcomeNoneAttempted') });
     const meta = document.createElement('dl');
     meta.className = 'run-final-answer__meta';

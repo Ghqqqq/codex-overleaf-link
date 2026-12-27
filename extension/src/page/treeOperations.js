@@ -179,14 +179,25 @@
     return { status: 'known', projectId, path, documentId: targetId, source: matches[0].source };
   }
 
+  const navigationIds = values => values.filter(value => typeof value === 'string' && value.length).map(value => value.toLowerCase());
+  const legacyNavigationDocumentIds = () => navigationIds([window._ide?.editor?.open_doc_id, window._ide?.editor?.openDocId]);
+
+  // Returns the navigation hints that can veto a capture. Newer Overleaf UIs can
+  // leave the legacy `_ide.editor` ID at the document open at page load, so it
+  // vetoes only when the store reports no hint.
   function readNavigationDocumentIds() {
     const store = window.overleaf?.unstable?.store || window.Overleaf?.unstable?.store;
-    const values = [window._ide?.editor?.open_doc_id, window._ide?.editor?.openDocId];
+    const values = [];
     for (const key of ['editor.open_doc_id', 'editor.openDocId']) {
       try { values.push(store?.get?.(key)); } catch (_error) { /* No positive evidence from a store hint. */ }
     }
-    return values.filter(value => typeof value === 'string' && value.length).map(value => value.toLowerCase());
+    const storeIds = navigationIds(values);
+    return storeIds.length ? storeIds : legacyNavigationDocumentIds();
   }
+
+  // A replaced EditorView can stay referenced after its DOM is detached; it
+  // cannot be the mounted editor, so it never makes a capture ambiguous.
+  const connectedEditorViews = () => [...new Set(getCodeMirrorEditorViews())].filter(view => view?.dom?.isConnected !== false);
 
   function captureEditorDocument({ path, projectId = getProjectId() } = {}) {
     const fail = (identityState, reason) => ({ ok: false, code: 'document_identity_mismatch', identityState, reason });
@@ -196,7 +207,7 @@
       const hints = readNavigationDocumentIds();
       if (new Set(hints).size > 1 || (target.status === 'known' && hints.some(id => id !== target.documentId)))
         return fail('unavailable', 'navigation_conflict');
-      const views = [...new Set(getCodeMirrorEditorViews())];
+      const views = connectedEditorViews();
       if (views.length > 1) return fail('mismatch', 'identity_ambiguous');
       const view = views[0], state = view?.state, doc = state?.doc;
       if (!view || view.dom?.isConnected === false || typeof view.dispatch !== 'function' || !doc)
@@ -224,11 +235,14 @@
         return fail('unavailable', 'unread_document');
       // The target resolution and text read are synchronous. Emission and
       // dispatch resolve again; retain the cheap local capture checks here.
-      const currentViews = [...new Set(getCodeMirrorEditorViews())];
+      const currentViews = connectedEditorViews();
       if (currentViews.length !== 1 || currentViews[0] !== view || view.state !== state || state.doc !== doc
         || getProjectId() !== projectId
         || readNavigationDocumentIds().some(id => id !== documentId)) return fail('unavailable', 'capture_changed');
-      return { ok: true, identityState: 'match', text, documentIdentity, view, state, doc };
+      // A disagreeing legacy hint that the store overrode is kept as evidence.
+      const legacyHintIgnored = legacyNavigationDocumentIds().some(id => id !== documentId);
+      return { ok: true, identityState: 'match', text, documentIdentity, view, state, doc,
+        ...(legacyHintIgnored ? { legacyHintIgnored: true } : {}) };
     } catch (_error) {
       return fail('unavailable', 'unread_document');
     }

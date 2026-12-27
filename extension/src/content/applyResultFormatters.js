@@ -241,6 +241,9 @@
     add('baseHash', debug.base?.hash);
     add('elapsed', debug.elapsedMs);
     add('opened', debug.openedMethod);
+    add('identityState', debug.identityState);
+    add('firstReason', debug.firstIdentityReason);
+    add('reopened', debug.reopenAttempted);
     return parts.join(', ');
   }
 

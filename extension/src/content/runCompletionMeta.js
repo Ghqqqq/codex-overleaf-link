@@ -158,7 +158,12 @@
     const savedNext = localizeMetaRow({ key: 'nextStep', value: value('nextStep') }, {
       tx, getLocale: () => locale, tr: t, brand
     }).value;
-    const base = { failure, file, wrote, skipped, noWrites, unconfirmed,
+    // Content-free identity evidence for the Details disclosure; the report
+    // event's own failure serves when the settlement failure has none.
+    const identityOf = candidate => AgentTranscript?.formatIdentityEvidence?.(candidate, locale) || '';
+    const identityCheck = identityOf(failure) || (event.failure !== failure && event.failure?.code === failure?.code
+      && event.failure?.file === failure?.file ? identityOf(event.failure) : '');
+    const base = { failure, file, wrote, skipped, noWrites, unconfirmed, identityCheck,
       nextStep: display?.nextAction || savedNext || t('runOutcomeNext'), files: [] };
     if (unconfirmed) return { ...base, kind: 'check-overleaf', tone: 'error',
       status: t('runOutcomeCheck'), title: ['undo', 'accept'].includes(failure?.stage)
@@ -183,10 +188,14 @@
         }
         return result;
       });
+      // Same availability as the run's Retry sync button (runTimelineView.configureWritebackButton).
+      const retrySync = !run.forkSnapshot && run.retryWriteback?.operations?.length > 0
+        && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
       return { ...base, kind: 'partly-written', tone: 'warning', status: t('runOutcomePartial'),
         title: t('runOutcomePartialTitle', { wrote, total: wrote + skipped }), body: '',
         files: entries.sort((a, b) => Number(b.written) - Number(a.written)),
-        nextStep: retryStale(failure) || failure?.code === 'ambiguous_retry_history' ? base.nextStep : t('runOutcomePartialNext') };
+        nextStep: retryStale(failure) || failure?.code === 'ambiguous_retry_history' ? base.nextStep
+          : t(retrySync ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext') };
     }
     if (wrote === 0 && skipped > 0 && retryStale(failure)) return { ...base, kind: 'not-written', tone: 'warning',
       status: t('runOutcomeIncomplete'), title: t('retrySourceChanged', { file }), body: '' };

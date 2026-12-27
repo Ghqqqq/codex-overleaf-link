@@ -9,6 +9,8 @@
   const { fileTreeMethodNames } = TreeOperations;
   const EDITOR_READY_MS = 9000;
   const REOPEN_ALLOWANCE_MS = 10000;
+  // Overleaf can take several seconds to confirm a Reviewing/Editing switch.
+  const MODE_SWITCH_CONFIRM_WAIT_MS = 5000;
 
   function create(deps = {}) {
     const window = deps.window || (typeof globalThis !== 'undefined' ? globalThis : {});
@@ -379,12 +381,12 @@
     const trackReviewingChanges = options.requireReviewing === true && hasOperations;
     let reviewingPolicy = null;
     if (options.requireReviewing === true && hasOperations) {
-      const reviewing = await ensureReviewing({ waitMs: 1800, runProjectId: options.runProjectId });
+      const reviewing = await ensureReviewing({ waitMs: MODE_SWITCH_CONFIRM_WAIT_MS, runProjectId: options.runProjectId });
       if (!reviewing.ok) {
         return buildReviewingRequiredBlockedResult(operations, reviewing);
       }
     } else if (options.requireEditing === true && hasOperations) {
-      const editing = await ensureEditing({ waitMs: 1800, runProjectId: options.runProjectId });
+      const editing = await ensureEditing({ waitMs: MODE_SWITCH_CONFIRM_WAIT_MS, runProjectId: options.runProjectId });
       if (!editing.ok) {
         return buildEditingRequiredBlockedResult(operations, editing);
       }
@@ -440,7 +442,7 @@
       const blocked = options.reviewGuard?.();
       if (blocked) return blocked;
       if (!isEditingConfirmedForNoTraceUndo(getReviewingState({}))) {
-        toggle = await setReviewingEnabled(false, { waitMs: 1800 });
+        toggle = await setReviewingEnabled(false, { waitMs: MODE_SWITCH_CONFIRM_WAIT_MS });
         if (!toggle.ok && (!['editing_not_confirmed', 'reviewing_disable_failed'].includes(toggle.code)
           || !isEditingConfirmedForNoTraceUndo(getReviewingState({})))) return toggle;
         changed = changed || toggle.changed === true;
@@ -605,7 +607,7 @@
         }
         const navigation = { identityContext: documentIdentityContext(operation.path, runProjectId) };
         result = await applyEditOperation(operation, editOptions(navigation));
-        if (isUntouchedNavigationFailure(result)) {
+        if (isUntouchedNavigationFailure(result) || isRetryableIdentityFailure(result)) {
           navigation.reopening = true;
           reopenQueue.set(operation.path, { head: operation, operations: new Set([operation]), navigation, result });
           continue;
@@ -664,10 +666,18 @@
             reopenBlock = blocked?.skipped[0].result || checkReopenBlock();
           }
           if (!reopenBlock) {
+            // Edits queued behind a confirmed head start a fresh identity trace.
+            if (operation !== entry.head) delete entry.navigation.firstIdentityReason;
             result = await applyEditOperation(operation, editOptions(entry.navigation));
             if (operation === entry.head && entry.result.code === 'editor_document_not_switched'
               && result.code === entry.result.code && result.failure.code !== entry.result.failure.code) {
               result = entry.result;
+            } else if (operation === entry.head && isRetryableIdentityFailure(entry.result)
+              && result.code === 'editor_document_not_switched') {
+              // The reopen never confirmed identity either; keep the identity cause.
+              result = withReopenWait(entry.result, entry.result, result);
+            } else if (operation === entry.head && result.failure?.code === 'document_identity_mismatch') {
+              result = withReopenWait(result, entry.result, result);
             }
           } else if (operation !== entry.head) result = reopenBlock;
         }
@@ -702,6 +712,21 @@
     && ['target_file_open_failed', 'target_file_not_active', 'target_editor_not_ready'].includes(result.failure.code)
     && result.failure.changedDocument === false && result.failure.evidence?.writeStarted === false;
 
+  // Unconfirmed identity can be a slow Overleaf switch and gets the same single
+  // reopen. A changed target document at the path is a real change and does not.
+  const isRetryableIdentityFailure = result => result?.ok === false && result.failure?.code === 'document_identity_mismatch'
+    && result.failure.changedDocument === false && result.failure.evidence?.writeStarted === false
+    && result.failure.evidence.identityReason !== 'target_changed';
+
+  // A reopened identity failure reports the editor wait of both attempts
+  // (without the shared reopen delay) in evidence and debug.
+  function withReopenWait(identity, first, reopen) {
+    const elapsedMs = Math.max(0, Math.round((Number(first.failure?.evidence?.elapsedMs) || 0)
+      + (Number(reopen.failure?.evidence?.elapsedMs) || 0)));
+    return { ...identity, debug: { ...identity.debug, elapsedMs, reopenAttempted: true },
+      failure: { ...identity.failure, evidence: { ...identity.failure.evidence, elapsedMs, reopenAttempted: true } } };
+  }
+
   function priorEditFailed(filePath, predecessor) {
     const failure = buildPageFailure('prior_edit_failed', { file: filePath, operationType: 'edit', changedDocument: false,
       evidence: { writeStarted: false, predecessorPath: filePath,
@@ -717,20 +742,23 @@
   function documentProvenance(filePath, text, references, context = documentIdentityContext(filePath)) {
     const capture = (deps.captureEditorDocument || treeOperations.captureEditorDocument)?.({ path: filePath, projectId: context.projectId });
     const target = (deps.resolveTargetDocument || treeOperations.resolveTargetDocument)?.(filePath, { projectId: context.projectId });
-    if ((target?.status === 'known' && context.targetDocumentId && target.documentId !== context.targetDocumentId)
-      || (context.projectId && treeOperations.getProjectId?.() !== context.projectId))
-      return { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch' };
+    // `reason` keeps the internal identity cause for failure evidence.
+    const mismatch = reason => ({ ok: false, code: 'document_identity_mismatch', identityState: 'mismatch', reason });
+    if (target?.status === 'known' && context.targetDocumentId && target.documentId !== context.targetDocumentId)
+      return mismatch('target_changed');
+    if (context.projectId && treeOperations.getProjectId?.() !== context.projectId) return mismatch('project_changed');
     if (capture?.identityState === 'mismatch' || capture?.reason === 'navigation_conflict') return capture;
     if (capture?.ok) {
       const id = capture.documentIdentity.documentId;
-      if (context.targetDocumentId && context.targetDocumentId !== id)
-        return { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch' };
+      if (context.targetDocumentId && context.targetDocumentId !== id) return mismatch('target_changed');
       context.targetDocumentId = id;
       return { ok: true, identityState: 'match', capture };
     }
-    if (typeof text !== 'string') return { ok: false, code: 'document_identity_mismatch', identityState: 'fallback' };
-    return window.CodexOverleafStaleGuard?.assessDocumentProvenance?.({ path: filePath, text, references })
+    if (typeof text !== 'string')
+      return { ok: false, code: 'document_identity_mismatch', identityState: 'fallback', reason: capture?.reason || 'unread_document' };
+    const fallback = window.CodexOverleafStaleGuard?.assessDocumentProvenance?.({ path: filePath, text, references })
       || { ok: true, identityState: 'fallback' };
+    return { ...fallback, reason: fallback.ok ? capture?.reason || 'identity_unavailable' : 'fallback_text_match' };
   }
 
   async function settleDocumentProvenance(filePath, references, context, deadlineAt = Infinity) {
@@ -744,11 +772,24 @@
     return result;
   }
 
-  function documentMismatchResult(filePath, provenance = { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch' }) {
+  // Evidence carries only identity causes, state and timing: never editor text or hashes.
+  // `firstReason` is the first unconfirmed identity cause seen for this edit,
+  // so a transient switch state is distinguishable from a persistent one.
+  function documentMismatchResult(filePath, provenance = { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch' },
+    { elapsedMs = 0, reopening = false, firstReason } = {}) {
+    const identityReason = typeof provenance.reason === 'string' && provenance.reason ? provenance.reason : 'unknown';
+    const identityState = ['mismatch', 'unavailable', 'fallback'].includes(provenance.identityState) ? provenance.identityState : 'mismatch';
+    const evidence = { ...(provenance.matchedPath !== undefined ? { matchedPath: provenance.matchedPath } : {}), writeStarted: false,
+      identityReason, firstIdentityReason: typeof firstReason === 'string' && firstReason ? firstReason : identityReason,
+      identityState, elapsedMs: Math.max(0, Math.round(Number(elapsedMs) || 0)), reopenAttempted: reopening === true };
     const failure = buildPageFailure('document_identity_mismatch', { file: filePath,
-      operationType: 'edit', changedDocument: false,
-      evidence: { matchedPath: provenance.matchedPath, writeStarted: false } });
-    return { ...provenance, reason: failure.userMessage, failure };
+      operationType: 'edit', changedDocument: false, evidence });
+    // The run card's skipped-file Debug line renders `debug`; keep it content-free.
+    const debug = { stage: 'document_identity_mismatch:' + identityReason, revision: diagnosticsRevision,
+      operationPath: filePath, activePath: getActiveFilePath(), elapsedMs: evidence.elapsedMs, identityState,
+      ...(evidence.firstIdentityReason !== identityReason ? { firstIdentityReason: evidence.firstIdentityReason } : {}),
+      reopenAttempted: evidence.reopenAttempted };
+    return { ...provenance, changedDocument: false, reason: failure.userMessage, debug, failure };
   }
 
   function hasMountedEditorRead(capture, text) {
@@ -777,6 +818,9 @@
     if (options.retryReplay && (!replay || (replay.previous && !replay.previous.confirmed))) return retrySourceChanged(operation.path);
     const currentPath = getActiveFilePath();
     const identityContext = options.navigation.identityContext;
+    const startedAt = now(), reopening = options.navigation.reopening === true;
+    const identityMismatch = provenance => documentMismatchResult(operation.path, provenance,
+      { elapsedMs: now() - startedAt, reopening, firstReason: options.navigation.firstIdentityReason });
     const editorReady = await awaitReview(options, () => ensureEditorReadyForOperation(operation, currentPath, identityContext, options));
     if (!editorReady.ok) return editorReady;
 
@@ -934,9 +978,13 @@
     const observedText = readActiveEditorText();
     const provenance = documentProvenance(operation.path, observedText, options.provenanceReferences, identityContext);
     const dispatchText = provenance.capture?.text ?? observedText;
-    if (!provenance.ok) return documentMismatchResult(operation.path, provenance);
+    if (!provenance.ok) return identityMismatch(provenance);
     if (editorReady.documentId && (provenance.identityState !== 'match'
-      || provenance.capture?.documentIdentity.documentId !== editorReady.documentId)) return documentMismatchResult(operation.path);
+      || provenance.capture?.documentIdentity.documentId !== editorReady.documentId)) {
+      const lostBinding = provenance.identityState !== 'match';
+      return identityMismatch({ ok: false, code: 'document_identity_mismatch', identityState: lostBinding ? 'unavailable' : 'mismatch',
+        reason: lostBinding ? provenance.reason || 'identity_unavailable' : 'target_changed' });
+    }
     if (getActiveFilePath() !== operation.path || dispatchText !== current) {
       if (replay) return retrySourceChanged(operation.path);
       const reason = 'The editor changed before the edit could be applied; the document was not overwritten.';
@@ -946,7 +994,8 @@
     }
     if (freshness.alreadyPresent) {
       if (!hasMountedEditorRead(provenance.capture, dispatchText)) {
-        return documentMismatchResult(operation.path, { ok: false, code: 'document_identity_mismatch', identityState: 'unavailable' });
+        return identityMismatch({ ok: false, code: 'document_identity_mismatch', identityState: 'unavailable',
+          reason: provenance.reason || 'unread_document' });
       }
       if (replay) replay.confirmed = true;
       const sourceContent = intended.text;
@@ -959,7 +1008,9 @@
       ? replaceActiveEditorPatches(preparedPatches.patches, nextContent, { expectedCapture: provenance.capture })
       : replaceActiveEditorText(nextContent, { expectedCapture: provenance.capture });
     if (!result.ok) {
-      return result;
+      // The editor adapter refuses before dispatch when the capture went stale.
+      return result.code === 'document_identity_mismatch' && !result.failure
+        ? identityMismatch({ ...result, identityState: 'unavailable', reason: 'capture_changed' }) : result;
     }
 
     const verifyWaitMs = Math.min(deps.writeVerifyWaitMs ?? 2500, Number.isFinite(options.deadlineAt)
@@ -1129,11 +1180,13 @@
     }
 
     const { reopening } = navigation;
+    const startedAt = now();
     const navigationDeadline = reopening ? Math.min(deadlineAt, now() + REOPEN_ALLOWANCE_MS + EDITOR_READY_MS) : deadlineAt;
     if (reopening) {
       const { targetDocumentId } = documentIdentityContext(filePath, identityContext.projectId);
       if (targetDocumentId && identityContext.targetDocumentId && targetDocumentId !== identityContext.targetDocumentId)
-        return documentMismatchResult(filePath);
+        return documentMismatchResult(filePath, { ok: false, code: 'document_identity_mismatch', identityState: 'mismatch',
+          reason: 'target_changed' }, { elapsedMs: now() - startedAt, reopening, firstReason: navigation.firstIdentityReason });
       identityContext.targetDocumentId ||= targetDocumentId;
     }
     const currentText = readActiveEditorText();
@@ -1184,12 +1237,16 @@
       };
     }
 
-    return waitForEditorContentForPath(filePath, previousEditorIdentity, baseFileLookup, EDITOR_READY_MS, {
+    // A reopen gives a slow switch the rest of its navigation window.
+    return waitForEditorContentForPath(filePath, previousEditorIdentity, baseFileLookup,
+      reopening ? REOPEN_ALLOWANCE_MS + EDITOR_READY_MS : EDITOR_READY_MS, {
       identityContext,
       deadlineAt: navigationDeadline,
       initialActivePath,
       initialProvenance,
       reopening,
+      navigation,
+      attemptStartedAt: startedAt,
       provenanceReferences,
       previousSignature,
       forceSettledOpen: true,
@@ -1218,6 +1275,7 @@
       const settledLongEnough = sampledAt - startedAt >= minSettleMs;
       const provenance = documentProvenance(filePath, lastText, options.provenanceReferences, options.identityContext);
       lastText = provenance.capture?.text ?? lastText;
+      if (!provenance.ok && options.navigation) options.navigation.firstIdentityReason ||= provenance.reason || 'unknown';
       if (!provenance.ok || !finalSample) mismatch = provenance.ok ? null : provenance;
       // Confirm navigation independently of source freshness. A stale target
       // can be correctly open; identical baseline bytes alone cannot prove a
@@ -1236,7 +1294,8 @@
       const remaining = deadline - now();
       if (remaining > 0) await delay(Math.min(100, remaining));
     } while (sampledAt < deadline);
-    if (mismatch) return documentMismatchResult(filePath, mismatch);
+    if (mismatch) return documentMismatchResult(filePath, mismatch, { elapsedMs: now() - (options.attemptStartedAt ?? startedAt),
+      reopening: options.reopening, firstReason: options.navigation?.firstIdentityReason });
     // §9.1: if the active file ended up on a different document, this is
     // target_file_not_active; if the file did become active but the editor
     // document never settled, this is target_editor_not_ready.
@@ -1282,13 +1341,14 @@
     let lastText = readActiveEditorText();
     let lastActivePath = getActiveFilePath();
     const identityContext = options.identityContext || documentIdentityContext(filePath);
-    let mismatch = null;
+    let mismatch = null, firstReason;
     while (Date.now() < deadline) {
       lastActivePath = getActiveFilePath();
       lastText = readActiveEditorText();
       const provenance = documentProvenance(filePath, lastText, options.references, identityContext);
       lastText = provenance.capture?.text ?? lastText;
       mismatch = provenance.ok ? null : provenance;
+      if (mismatch) firstReason ||= mismatch.reason || 'unknown';
       const activeFileMatches = lastActivePath === filePath;
       const identityChanged = Boolean(previousEditorIdentity) && activeEditorIdentityChanged(previousEditorIdentity);
       const settledLongEnough = Date.now() - startedAt >= minSettleMs;
@@ -1304,7 +1364,7 @@
       }
       await delay(Math.max(0, Math.min(100, deadline - Date.now())));
     }
-    if (mismatch) return documentMismatchResult(filePath, mismatch);
+    if (mismatch) return documentMismatchResult(filePath, mismatch, { elapsedMs: Date.now() - startedAt, firstReason });
     return {
       ok: false,
       code: 'editor_document_not_switched',
