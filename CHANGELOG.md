@@ -11,6 +11,12 @@
 - Auto no longer reports "completed, 0 skipped" when edits were held back because the response was too large. Each held-back edit is listed by file with the size limit in the run report, the finished card, the copied report and the audit record; a very large batch names up to 32 files and counts the rest. A run whose oversized response held back no edits, for example one that only produced build artifacts, still completes normally.
 - Unchanged EPS, GIF and other binary files that Codex cannot sync are no longer listed as local changes after every turn.
 - Saving a draft in one Overleaf tab no longer resets the auto-recompile setting or the panel width that you changed in another tab. Only ticking the checkbox, dragging the panel edge or double-clicking it to reset saves these settings. A narrow window no longer saves its squeezed width, and a click on the panel edge without dragging saves nothing.
+- Deleting a chat session no longer removes it while another Overleaf tab is running a turn on it or has a queued message for it. The panel says the session is busy, and the session and its local Codex history are kept. A deletion confirmed in one tab is also no longer undone by an older copy of the session saved from another tab.
+- The sensitive-content confirmation no longer shows part of a credential when two patterns overlap, for example `password=Bearer …`, or when a quoted value contains spaces.
+- A large local Codex skill catalog, for example several hundred skills with long descriptions, no longer fails with `native_response_too_large`. Long descriptions are shortened in the list, and skills can still be selected and sent.
+- Custom providers that use Chat Completions record token usage again when the gateway sends it after the finish reason. Codex waits up to 1.5 seconds for the usage report and still finishes if the gateway keeps the connection open.
+- Saving provider settings from two Native Host processes at the same time can no longer pair one profile's endpoint with the other save's API key. A save that is still running keeps its lock; a lock left by a process that exited is reclaimed, and any lock is reclaimed after 10 minutes.
+- `install-managed` refuses a symbolic link or other non-file entry at the Native Host bridge or browser registration path instead of writing through it. A first installation that fails cleans up so you can retry it straight away.
 
 ## v2.8.2 - 2026-12-27
 
