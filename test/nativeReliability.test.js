@@ -583,11 +583,13 @@ test('Windows app-server, fork and skills pass batch paths and dynamic TOML with
   }
 });
 
-test('the app-server child gets a temp matplotlib cache unless one is configured', async () => {
-  const defaultCache = path.join(require('node:os').tmpdir(), 'codex-overleaf-matplotlib');
-  for (const [configured, expected] of [[undefined, defaultCache], ['/configured/mpl', '/configured/mpl']]) {
+test('the app-server child gets a per-user temp matplotlib cache unless one is configured', async t => {
+  const os = require('node:os');
+  const defaultCache = path.join(os.tmpdir(), 'codex-overleaf-matplotlib');
+  const checkCache = async (expected, configured) => {
     const { child, launches, load } = fakeProcess();
-    const env = { CODEX_OVERLEAF_CODEX_PATH: process.execPath, ...(configured ? { MPLCONFIGDIR: configured } : {}) };
+    const env = { CODEX_OVERLEAF_CODEX_PATH: process.execPath };
+    if (configured !== undefined) env.MPLCONFIGDIR = configured;
     const running = load('codexSessionRunner').runCodexAppServerSession({ env, emit() {} });
     await nextTick();
     try {
@@ -596,7 +598,22 @@ test('the app-server child gets a temp matplotlib cache unless one is configured
       child.emit('error', new Error('end fixture'));
       await assert.rejects(running);
     }
+  };
+  await checkCache('/configured/mpl', '/configured/mpl');
+  const unavailable = () => { throw new Error('No user information'); };
+  const userInfo = t.mock.method(os, 'userInfo', () => ({ username: 'a.b/c D_2-3' }));
+  if (typeof process.getuid === 'function') {
+    const uid = t.mock.method(process, 'getuid', () => 0);
+    await checkCache(defaultCache + '-0');
+    uid.mock.mockImplementation(() => 501);
+    await checkCache(defaultCache + '-501');
+    // An empty value is unset for matplotlib, so it gets the per-user default too.
+    await checkCache(defaultCache + '-501', '');
+    uid.mock.mockImplementation(unavailable);
   }
+  await checkCache(defaultCache + '-abcD_2-3');
+  userInfo.mock.mockImplementation(unavailable);
+  await checkCache(defaultCache);
 });
 
 test('executable search skips POSIX directories and non-executable files', () => {

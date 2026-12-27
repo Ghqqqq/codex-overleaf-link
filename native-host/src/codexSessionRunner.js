@@ -9,6 +9,7 @@ const { SUBAGENT_QUEUE_DIR, collectMirrorChangesDetailed, getProjectMirror, mark
 const { computeLineDiff } = require('./diffEngine');
 const { prepareSelectionScope, filterSelectionChanges } = require('./selectionScope');
 const ChatQuotes = require('../../extension/src/shared/chatQuotes');
+const { redactLocalPaths } = require('../../extension/src/shared/pathRedaction');
 const { normalizeSafeProjectPath } = require('../../extension/src/shared/projectFiles');
 const WritingStyleRuntime = require('./writingStyleRuntime');
 const { createRecoveringStyleRunner } = require('./codexModelRecovery');
@@ -336,12 +337,19 @@ async function runCodexSession({ params = {}, env = process.env, emit = () => {}
     });
   }
 
-  if (figureRendering?.available && params.mode !== 'ask') {
+  if (figureRendering?.available && params.mode !== 'ask' && params.restrictToFocusFiles !== true) {
     // Failures are warnings: the .tex source still syncs as text.
-    await figureRenderer.renderChangedFigures({
-      projectId, rootDir, signal, env, availability: figureRendering,
-      emit: (type, title, detail, status) => emitCodexEvent(emit, type, title, detail, status)
-    });
+    try {
+      await figureRenderer.renderChangedFigures({
+        projectId, rootDir, signal, env, availability: figureRendering,
+        emit: (type, title, detail, status) => emitCodexEvent(emit, type, title, detail, status)
+      });
+    } catch (error) {
+      throwIfAborted(signal);
+      emitCodexEvent(emit, 'overleaf.figure.render_error', 'Figure rendering failed', {
+        message: redactLocalPaths(String(error?.message || error || 'Unknown rendering error')).slice(0, 240)
+      }, 'warning');
+    }
     throwIfAborted(signal);
   }
 
@@ -748,6 +756,19 @@ async function runCodexAppServerSession(input) {
   }
 }
 
+function defaultMatplotlibConfigDir() {
+  const base = path.join(os.tmpdir(), 'codex-overleaf-matplotlib');
+  try {
+    const uid = process.getuid?.();
+    if (Number.isInteger(uid)) return `${base}-${uid}`;
+  } catch { /* Try the account name when UID lookup fails. */ }
+  try {
+    const username = os.userInfo().username.replace(/[^A-Za-z0-9_-]/g, '');
+    if (username) return `${base}-${username}`;
+  } catch { /* Some environments expose neither identity. */ }
+  return base;
+}
+
 function runCodexAppServerProcess(input) {
   return new Promise((resolve, reject) => {
     if (input.signal?.aborted) {
@@ -766,7 +787,7 @@ function runCodexAppServerProcess(input) {
     }), input.providerLaunch);
     // Commands in the workspace-write sandbox can write under $TMPDIR but not
     // the default matplotlib cache in the home directory.
-    if (!childEnv.MPLCONFIGDIR) childEnv.MPLCONFIGDIR = path.join(os.tmpdir(), 'codex-overleaf-matplotlib');
+    if (!childEnv.MPLCONFIGDIR) childEnv.MPLCONFIGDIR = defaultMatplotlibConfigDir();
     const codexCommand = resolveCodexCommand(childEnv);
     if (!codexCommand) {
       reject(new Error('Codex CLI was not found. Install Codex or make sure the `codex` command is available in your login shell.'));

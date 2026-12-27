@@ -61,24 +61,28 @@ function buildCodexDeveloperInstructions(options = {}) {
  */
 function formatFigureGuidance({ provider = 'codex', figureRendering = null } = {}) {
   const heading = 'Figures (Auto mode only; in Ask mode just describe or sketch the figure):';
+  const guardedReference = '- Load graphicx. The upload can fail or be declined, so guard the reference with \\IfFileExists{figures/<name>.pdf}{\\includegraphics{figures/<name>.pdf}}{\\fbox{Figure figures/<name>.pdf is not available}}.';
   if (provider === 'antigravity') {
     if (!figureRendering?.available) {
       return `${heading}\n- Figure rendering is unavailable on this machine, so write TikZ/pgfplots code directly in the document.`;
     }
     return [
       heading,
-      '- You cannot run compilers. To add a figure, write a self-contained standalone source in a subdirectory, e.g. figures/<name>.tex with \\documentclass[tikz,border=2pt]{standalone}; pgfplots is allowed. Data files may sit in the same directory as .csv, .dat, .tsv or .txt.',
-      '- After your turn, the plugin compiles it with pdflatex (no shell escape) into figures/<name>.pdf and uploads both.',
-      '- Reference it with \\includegraphics{figures/<name>} and make sure graphicx is loaded.',
+      '- You cannot run compilers. To add a figure, write a self-contained standalone source in a subdirectory, e.g. figures/<name>.tex with \\documentclass[tikz,border=2pt]{standalone}.',
+      '- Put all data the figure reads in .txt files in the same directory. Other data file types are not uploaded to Overleaf. From the project root, pgfplots reads \\addplot table {figures/<name>-data.txt}. In the standalone source use \\addplot table {<name>-data.txt} because the compiler runs beside the data.',
+      '- After your turn, the plugin compiles the source with pdflatex (no shell escape) into figures/<name>.pdf. The source syncs as text and the PDF is uploaded after the user confirms.',
+      guardedReference,
       '- In a figure source, do not \\input files from other directories, and do not write .pdf files yourself.'
     ].join('\n');
   }
   return [
     heading,
     '- When the user asks for a figure or plot, you may render it yourself. Put the source in a subdirectory such as figures/: a standalone TikZ/pgfplots .tex (\\documentclass[tikz,border=2pt]{standalone}) or a plotting script.',
+    '- Plotting scripts and other source or data files that are not Overleaf text documents (e.g. .py, .csv, .dat) stay in the local workspace and are not uploaded. Use .txt for data that must live in Overleaf.',
     '- Compile or run it there to produce a PDF (preferred) or PNG of at most 10 MB, and keep the source.',
-    '- Include it with \\includegraphics{figures/<name>} and make sure graphicx is loaded.',
-    '- Rendered files are uploaded to Overleaf as binary assets after the user confirms. Compile output is not uploaded: a project-root PDF named after a root .tex file, a root main.pdf or output.pdf, and .aux/.log files. Build byproducts need no cleanup.',
+    guardedReference,
+    '- For PNG output, replace .pdf with .png throughout the guarded reference.',
+    '- Rendered files are uploaded to Overleaf as binary assets after the user confirms. A project-root PDF is excluded as compile output only if it matches a root .tex file that already existed before the turn or is named main.pdf or output.pdf. The plugin also excludes .aux/.log files. Build byproducts need no cleanup.',
     '- If a needed tool (LaTeX, Python, a plotting library) is missing, write TikZ/pgfplots code in the document instead. Do not install packages.'
   ].join('\n');
 }
@@ -102,6 +106,9 @@ function buildCodexTurnPrompt(options = {}) {
   }
   if (context.focusFiles.length) {
     sections.push(['Focus files:', formatFocusFiles(context.focusFiles)].join('\n'));
+  }
+  if (context.restrictToFocusFiles && !isSkillInstallerInvocation(context.skillInvocation)) {
+    sections.push('Only the focus files are written back this turn, so write any figure inline as TikZ/pgfplots inside a focus file. Separate figure files and PDFs will not be uploaded.');
   }
   if (String(context.compileLog || '').trim()) {
     sections.push(['Compilation context (@compile-log):', formatCompileLogContext(context)].join('\n'));
@@ -190,6 +197,7 @@ function normalizePromptOptions(options = {}) {
     codexSkillInvocationContext: options.codexSkillInvocationContext || null,
     attachments: options.turnAttachments || options.attachments || [],
     focusFiles: focusFiles.slice(0, 8),
+    restrictToFocusFiles: (options.restrictToFocusFiles ?? params.restrictToFocusFiles) === true,
     compileLog: compileContext.logSummary !== undefined ? compileContext.logSummary : params.compileLog,
     compileErrors: compileContext.errors !== undefined ? compileContext.errors : params.compileErrors,
     compileWarnings: compileContext.warnings !== undefined ? compileContext.warnings : params.compileWarnings,
