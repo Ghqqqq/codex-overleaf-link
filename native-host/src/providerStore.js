@@ -22,8 +22,9 @@ const STORE_FILE_MAX_BYTES = 1024 * 1024;
 const STORE_TRANSACTION_MAX_BYTES = 2 * STORE_FILE_MAX_BYTES + 1024;
 const STORE_LOCK_TIMEOUT_MS = 2500;
 const STORE_LOCK_STALE_MS = 30000;
+const STORE_LOCK_ABANDONED_MS = 10 * 60 * 1000;
 const STORE_LOCK_RETRY_MS = 25;
-const heldStoreLocks = new Set();
+const heldStoreLocks = new Map();
 
 function listProviders(env = process.env) {
   return withProviderStoreLock(env, () => listProvidersUnlocked(env));
@@ -58,12 +59,12 @@ function loadProviderState(env = process.env) {
 }
 
 function listProvidersUnlocked(env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   return buildCatalog(state);
 }
 
 function upsertProviderUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const now = Date.now();
   const requestedId = normalizeId(params.profileId);
   if (requestedId === 'builtin' || requestedId === 'antigravity') {
@@ -176,19 +177,19 @@ function upsertProviderUnlocked(params = {}, env = process.env) {
     },
     secrets: { ...state.secrets, secrets }
   });
-  const next = loadProviderState(env);
+  const next = loadProviderStateUnlocked(env);
   return { ...buildCatalog(next), savedProviderId: id };
 }
 
 function activateProviderUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const providerId = normalizeId(params.providerId) || 'builtin';
   if (providerId === 'builtin' || providerId === 'antigravity') {
     commitProviderState(state, {
       public: { ...state.public, activeProviderId: providerId },
       secrets: state.secrets
     });
-    return buildCatalog(loadProviderState(env));
+    return buildCatalog(loadProviderStateUnlocked(env));
   }
   const profile = state.public.profiles.find(item => item.id === providerId);
   if (!profile) {
@@ -223,11 +224,11 @@ function activateProviderUnlocked(params = {}, env = process.env) {
     },
     secrets: state.secrets
   });
-  return buildCatalog(loadProviderState(env));
+  return buildCatalog(loadProviderStateUnlocked(env));
 }
 
 function clearProviderSecretUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const providerId = normalizeId(params.providerId);
   const profile = state.public.profiles.find(item => item.id === providerId);
   if (!profile) {
@@ -257,11 +258,11 @@ function clearProviderSecretUnlocked(params = {}, env = process.env) {
     },
     secrets: { ...state.secrets, secrets }
   });
-  return buildCatalog(loadProviderState(env));
+  return buildCatalog(loadProviderStateUnlocked(env));
 }
 
 function recordProviderDiagnosticUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const providerId = normalizeId(params.profileId);
   const profile = state.public.profiles.find(item => item.id === providerId);
   if (!profile || profile.revision !== normalizeRevision(params.expectedRevision)) {
@@ -315,7 +316,7 @@ function recordProviderDiagnosticUnlocked(params = {}, env = process.env) {
 }
 
 function deleteProviderUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const providerId = normalizeId(params.providerId);
   if (!providerId || providerId === 'builtin' || providerId === 'antigravity') {
     throw providerError('provider_not_found', `${providerId === 'antigravity' ? 'Antigravity' : 'Built-in Codex'} cannot be deleted.`);
@@ -337,11 +338,11 @@ function deleteProviderUnlocked(params = {}, env = process.env) {
     },
     secrets: { ...state.secrets, secrets }
   });
-  return buildCatalog(loadProviderState(env));
+  return buildCatalog(loadProviderStateUnlocked(env));
 }
 
 function resolveDraftSecretUnlocked(params = {}, env = process.env) {
-  const state = loadProviderState(env);
+  const state = loadProviderStateUnlocked(env);
   const id = normalizeId(params.profileId);
   const existing = id ? state.public.profiles.find(profile => profile.id === id) : null;
   if (existing && existing.revision !== normalizeRevision(params.expectedRevision)) {
@@ -350,13 +351,24 @@ function resolveDraftSecretUnlocked(params = {}, env = process.env) {
   return applySecretMutation(id ? state.secrets.secrets[id] || '' : '', params.secretMutation);
 }
 
+function isMatchingStorePair(publicStore, secretStore) {
+  // Legacy stores have no transaction ID on either side. A revision alone
+  // cannot distinguish two writers that both started from the same snapshot.
+  const id = publicStore?.transactionId;
+  return Number.isSafeInteger(publicStore?.storeRevision)
+    && publicStore.storeRevision >= 0
+    && publicStore.storeRevision === secretStore?.storeRevision
+    && id === secretStore.transactionId
+    && (id === undefined || (typeof id === 'string' && id.trim() !== ''));
+}
+
 function loadProviderStateUnlocked(env = process.env) {
   const paths = getProviderStorePaths(env);
   ensurePrivateDirectory(paths.root);
   recoverInterruptedTransaction(paths);
   const publicStore = readJson(paths.publicFile, defaultPublicStore());
   const secretStore = readJson(paths.secretFile, defaultSecretStore());
-  if (publicStore.storeRevision !== secretStore.storeRevision) {
+  if (!isMatchingStorePair(publicStore, secretStore)) {
     throw providerError('provider_store_corrupt', 'Provider profile and secret stores are out of sync.');
   }
   const profiles = Array.isArray(publicStore.profiles)
@@ -380,37 +392,43 @@ function loadProviderStateUnlocked(env = process.env) {
 }
 
 function commitProviderState(previous, next) {
+  const { paths } = previous;
   const revision = previous.public.storeRevision + 1;
+  const transactionId = crypto.randomUUID();
   const previousPublic = previous.stored.public;
   const previousSecrets = previous.stored.secrets;
-  const nextPublic = { ...mergeStoredChanges(previousPublic, previous.public, next.public), schemaVersion: SCHEMA_VERSION, storeRevision: revision };
-  const nextSecrets = { ...mergeStoredChanges(previousSecrets, previous.secrets, next.secrets), schemaVersion: SCHEMA_VERSION, storeRevision: revision };
+  const version = { schemaVersion: SCHEMA_VERSION, storeRevision: revision, transactionId };
+  const nextPublic = { ...mergeStoredChanges(previousPublic, previous.public, next.public), ...version };
+  const nextSecrets = { ...mergeStoredChanges(previousSecrets, previous.secrets, next.secrets), ...version };
   const compactPublic = Buffer.byteLength(`${JSON.stringify(previousPublic, null, 2)}\n`) > STORE_FILE_MAX_BYTES;
   const compactSecrets = Buffer.byteLength(`${JSON.stringify(previousSecrets, null, 2)}\n`) > STORE_FILE_MAX_BYTES;
   const journal = {
     schemaVersion: SCHEMA_VERSION,
     nextRevision: revision,
+    nextTransactionId: transactionId,
     previousPublic,
     previousSecrets,
     compactPublic,
     compactSecrets
   };
   // Validate every write, including rollback copies, before replacing any file.
-  serializeStoreJson(previous.paths.publicFile, nextPublic, compactPublic);
-  serializeStoreJson(previous.paths.secretFile, nextSecrets, compactSecrets);
-  serializeStoreJson(previous.paths.publicFile, previousPublic, compactPublic);
-  serializeStoreJson(previous.paths.secretFile, previousSecrets, compactSecrets);
-  serializeStoreJson(previous.paths.transactionFile, journal);
-  atomicWriteJson(previous.paths.transactionFile, journal);
+  serializeStoreJson(paths.publicFile, nextPublic, compactPublic);
+  serializeStoreJson(paths.secretFile, nextSecrets, compactSecrets);
+  serializeStoreJson(paths.publicFile, previousPublic, compactPublic);
+  serializeStoreJson(paths.secretFile, previousSecrets, compactSecrets);
+  serializeStoreJson(paths.transactionFile, journal);
+  atomicWriteJson(paths, paths.transactionFile, journal);
   try {
-    atomicWriteJson(previous.paths.secretFile, nextSecrets, compactSecrets);
-    atomicWriteJson(previous.paths.publicFile, nextPublic, compactPublic);
-    fs.rmSync(previous.paths.transactionFile, { force: true });
+    atomicWriteJson(paths, paths.secretFile, nextSecrets, compactSecrets);
+    atomicWriteJson(paths, paths.publicFile, nextPublic, compactPublic);
+    clearProviderTransaction(paths);
   } catch (error) {
     try {
-      atomicWriteJson(previous.paths.secretFile, previousSecrets, compactSecrets);
-      atomicWriteJson(previous.paths.publicFile, previousPublic, compactPublic);
-      fs.rmSync(previous.paths.transactionFile, { force: true });
+      // Leave the journal for the successor if this writer was paused too long.
+      assertProviderStoreLock(paths.lockFile);
+      atomicWriteJson(paths, paths.secretFile, previousSecrets, compactSecrets);
+      atomicWriteJson(paths, paths.publicFile, previousPublic, compactPublic);
+      clearProviderTransaction(paths);
     } catch (_restoreError) {
       // The journal remains the recovery source on the next Native Host start.
     }
@@ -443,19 +461,35 @@ function recoverInterruptedTransaction(paths) {
     return;
   }
   const journal = readJson(paths.transactionFile, null);
-  if (!journal?.previousPublic || !journal?.previousSecrets) {
+  if (!isMatchingStorePair(journal?.previousPublic, journal?.previousSecrets)) {
     throw providerError('provider_store_corrupt', 'Provider transaction journal is invalid.');
   }
   const currentPublic = readJson(paths.publicFile, defaultPublicStore());
   const currentSecrets = readJson(paths.secretFile, defaultSecretStore());
-  if (currentPublic.storeRevision === journal.nextRevision && currentSecrets.storeRevision === journal.nextRevision) {
-    fs.rmSync(paths.transactionFile, { force: true });
+  const hasTransactionId = journal.nextTransactionId !== undefined;
+  // A late journal can follow another writer's complete commit, even at the
+  // same revision. Legacy journals still use the revision-only commit test.
+  if (isMatchingStorePair(currentPublic, currentSecrets)
+    && (hasTransactionId || currentPublic.storeRevision === journal.nextRevision)) {
+    clearProviderTransaction(paths);
     return;
+  }
+  if (hasTransactionId) {
+    const next = { storeRevision: journal.nextRevision, transactionId: journal.nextTransactionId };
+    const belongsToJournal = file => isMatchingStorePair(file, journal.previousPublic) || isMatchingStorePair(file, next);
+    if (!belongsToJournal(currentPublic) || !belongsToJournal(currentSecrets)) {
+      throw providerError('provider_store_corrupt', 'Provider transaction does not match the stored files.');
+    }
   }
   serializeStoreJson(paths.secretFile, journal.previousSecrets, journal.compactSecrets === true);
   serializeStoreJson(paths.publicFile, journal.previousPublic, journal.compactPublic === true);
-  atomicWriteJson(paths.secretFile, journal.previousSecrets, journal.compactSecrets === true);
-  atomicWriteJson(paths.publicFile, journal.previousPublic, journal.compactPublic === true);
+  atomicWriteJson(paths, paths.secretFile, journal.previousSecrets, journal.compactSecrets === true);
+  atomicWriteJson(paths, paths.publicFile, journal.previousPublic, journal.compactPublic === true);
+  clearProviderTransaction(paths);
+}
+
+function clearProviderTransaction(paths) {
+  assertProviderStoreLock(paths.lockFile);
   fs.rmSync(paths.transactionFile, { force: true });
 }
 
@@ -624,11 +658,13 @@ function getProviderStorePaths(env = process.env) {
 function withProviderStoreLock(env, callback) {
   const paths = getProviderStorePaths(env);
   ensurePrivateDirectory(paths.root);
+  // Only internal reads use loadProviderStateUnlocked. Another public
+  // operation must never borrow this writer's token or recover its journal.
   if (heldStoreLocks.has(paths.lockFile)) {
-    return callback();
+    throw providerStoreBusy();
   }
   const lock = acquireProviderStoreLock(paths.lockFile);
-  heldStoreLocks.add(paths.lockFile);
+  heldStoreLocks.set(paths.lockFile, lock);
   try {
     return callback();
   } finally {
@@ -637,43 +673,134 @@ function withProviderStoreLock(env, callback) {
   }
 }
 
-function acquireProviderStoreLock(lockFile) {
-  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS;
-  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(8).toString('hex')}`;
-  while (true) {
-    try {
-      const fd = fs.openSync(lockFile, 'wx', 0o600);
-      fs.writeFileSync(fd, token, 'utf8');
-      fs.fsyncSync(fd);
-      return { fd, token };
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        throw providerError('provider_store_unavailable', 'Provider settings could not be locked.', { cause: error });
-      }
-      try {
-        if (Date.now() - fs.statSync(lockFile).mtimeMs > STORE_LOCK_STALE_MS) {
-          fs.rmSync(lockFile, { force: true });
-          continue;
-        }
-      } catch (statError) {
-        if (statError?.code === 'ENOENT') continue;
-      }
-      if (Date.now() >= deadline) {
-        throw providerError('provider_store_busy', 'Provider settings are being updated by another Native Host. Retry shortly.');
-      }
-      sleepSync(STORE_LOCK_RETRY_MS);
-    }
+function providerStoreBusy() {
+  return providerError('provider_store_busy', 'Provider settings are being updated by another Native Host. Retry shortly.');
+}
+
+function publishProviderStoreLock(pending, lockFile, token) {
+  try {
+    // The link shares the pending inode. Start the lock's age at publication,
+    // not when a long wait for the previous owner began.
+    const now = new Date();
+    fs.utimesSync(pending, now, now);
+    fs.linkSync(pending, lockFile);
+    return;
+  } catch (error) {
+    // Windows can report ERROR_INVALID_FUNCTION as EISDIR on volumes without hard links.
+    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR'].includes(error.code)) throw error;
+  }
+  // Exclusive create still respects another writer. A crash before the token
+  // is complete leaves a lock recoverable only after the abandonment bound.
+  const fd = fs.openSync(lockFile, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, token, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
-function releaseProviderStoreLock(lockFile, lock) {
+function acquireProviderStoreLock(lockFile) {
+  const deadline = Date.now() + STORE_LOCK_TIMEOUT_MS;
+  const attemptId = crypto.randomUUID();
+  const nonce = attemptId.replaceAll('-', '');
+  const pending = `${lockFile}.tmp-${nonce}`;
   try {
-    fs.closeSync(lock.fd);
-  } catch (_error) {}
-  try {
-    if (fs.readFileSync(lockFile, 'utf8') === lock.token) {
-      fs.rmSync(lockFile, { force: true });
+    const token = `${process.pid}:${Date.now()}:${nonce}:${os.hostname()}`;
+    // Prefer publishing the complete token atomically.
+    fs.writeFileSync(pending, token, { flag: 'wx', mode: 0o600, flush: true });
+    while (true) {
+      try {
+        publishProviderStoreLock(pending, lockFile, token);
+        return token;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+      try {
+        if (reapStaleStoreLock(lockFile, attemptId)) continue;
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      if (Date.now() >= deadline) throw providerStoreBusy();
+      sleepSync(STORE_LOCK_RETRY_MS);
     }
+  } catch (error) {
+    if (error.code === 'provider_store_busy') throw error;
+    throw providerError('provider_store_unavailable', 'Provider settings could not be locked.', { cause: error });
+  } finally {
+    try { fs.unlinkSync(pending); } catch (_error) {}
+  }
+}
+
+function isDeadLocalProcess(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
+
+function overlappingLockAttempts(lockFile, attemptId, otherId) {
+  // A pending token exists throughout acquisition and is touched before each
+  // publication attempt. Compare those times, never a cleanup marker's.
+  const pending = id => `${lockFile}.tmp-${id.replaceAll('-', '')}`;
+  const other = fs.statSync(pending(otherId), { throwIfNoEntry: false });
+  return other && fs.statSync(pending(attemptId)).mtimeMs - other.mtimeMs <= STORE_LOCK_TIMEOUT_MS;
+}
+
+function reapStaleStoreLock(lockFile, attemptId) {
+  const age = Date.now() - fs.statSync(lockFile).mtimeMs;
+  if (age <= STORE_LOCK_STALE_MS) return false;
+  const token = fs.readFileSync(lockFile, 'utf8');
+  // The legacy local lock used a 16-hex nonce and omitted the host.
+  const owner = /^([1-9]\d*):\d+:([a-f0-9]{16}|[a-f0-9]{32})(?::(.+))?$/.exec(token);
+  // PID reuse, foreign hosts and partial tokens cannot block the store forever.
+  const abandoned = age >= STORE_LOCK_ABANDONED_MS;
+  if (!abandoned && (!owner || (owner[3] && owner[3] !== os.hostname())
+    || !isDeadLocalProcess(Number(owner[1])))) return false;
+
+  // Two reapers could both check the old token, then one could unlink the
+  // other's replacement lock. Advertise before checking for competing reapers
+  // and keep the unique marker until the final token check and unlink finish.
+  const root = path.dirname(lockFile);
+  const nonce = owner?.[2] || crypto.createHash('sha256').update(token).digest('hex');
+  const prefix = `${path.basename(lockFile)}.reap-${nonce}-`;
+  const marker = `${prefix}${process.pid}-${attemptId}`;
+  const markerPath = path.join(root, marker);
+  fs.writeFileSync(markerPath, '', { flag: 'wx', mode: 0o600 });
+  try {
+    for (const entry of fs.readdirSync(root)) {
+      if (entry === marker || !entry.startsWith(prefix)) continue;
+      const contender = /^([1-9]\d*)-([a-f0-9-]{36})$/.exec(entry.slice(prefix.length));
+      if (!contender || !isDeadLocalProcess(Number(contender[1]))) {
+        if (!abandoned || (contender && overlappingLockAttempts(lockFile, attemptId, contender[2]))) return false;
+      }
+      fs.rmSync(path.join(root, entry), { force: true });
+    }
+    const currentAge = Date.now() - fs.statSync(lockFile).mtimeMs;
+    if ((abandoned ? currentAge < STORE_LOCK_ABANDONED_MS : currentAge <= STORE_LOCK_STALE_MS)
+      || fs.readFileSync(lockFile, 'utf8') !== token || !fs.existsSync(markerPath)) return false;
+    fs.unlinkSync(lockFile);
+    return true;
+  } finally {
+    fs.rmSync(markerPath, { force: true });
+  }
+}
+
+function assertProviderStoreLock(lockFile) {
+  const token = heldStoreLocks.get(lockFile);
+  try {
+    if (token && fs.readFileSync(lockFile, 'utf8') === token) return;
+  } catch (_error) {}
+  throw providerError('provider_store_unavailable', 'Provider settings could not be locked.');
+}
+
+function releaseProviderStoreLock(lockFile, token) {
+  try {
+    if (fs.readFileSync(lockFile, 'utf8') === token) fs.unlinkSync(lockFile);
   } catch (_error) {}
 }
 
@@ -691,20 +818,26 @@ function ensurePrivateDirectory(directory) {
   }
 }
 
-function atomicWriteJson(target, value, compact = false) {
+function atomicWriteJson(paths, target, value, compact = false) {
   const serialized = serializeStoreJson(target, value, compact);
   const temp = `${target}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const fd = fs.openSync(temp, 'w', 0o600);
+  const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    fs.writeFileSync(fd, serialized, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      fs.writeFileSync(fd, serialized, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.chmodSync(temp, 0o600);
+    } catch (_error) {}
+    assertProviderStoreLock(paths.lockFile);
+    fs.renameSync(temp, target);
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch (_error) {}
+    throw error;
   }
-  try {
-    fs.chmodSync(temp, 0o600);
-  } catch (_error) {}
-  fs.renameSync(temp, target);
 }
 
 function getStoreFileMaxBytes(target) {
