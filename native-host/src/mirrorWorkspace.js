@@ -335,6 +335,9 @@ async function collectMirrorChangesDetailed({ projectId, rootDir, markDirtyReaso
       }
     }
     if (previous?.kind === 'binary') {
+      if (unsupportedBinaryMatchesBaseline(target, stat.size, previous)) {
+        continue;
+      }
       unsupportedChanges.push({
         type: 'unsupported-local-file',
         path: filePath,
@@ -633,6 +636,33 @@ function workspaceFileMatchesBaseline(target, baselineFile = {}) {
     return false;
   }
   return hashBytes(fs.readFileSync(target)) === baselineFile.hash;
+}
+
+function unsupportedBinaryMatchesBaseline(target, size, previous) {
+  if (size !== previous.size || size > MAX_BINARY_FILE_BYTES) return false;
+  try {
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    const fd = fs.openSync(target, flags);
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size !== size) return false;
+      // Probe one byte beyond the baseline in case the file grows after fstat.
+      const buffer = Buffer.alloc(size + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
+        if (!count) break;
+        offset += count;
+      }
+      return offset === size && hashBytes(buffer.subarray(0, size)) === previous.hash
+        && fs.fstatSync(fd).size === size;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // An unverified binary must still be reported without losing other changes.
+    return false;
+  }
 }
 
 function mergePartialBaselineFiles(previousFiles, overlayFiles) {
