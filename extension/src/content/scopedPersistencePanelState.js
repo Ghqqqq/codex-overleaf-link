@@ -204,6 +204,10 @@
           ? {} : { [projectId]: currentPreferences[name] };
       }
     }
+    // A panel snapshot can be stale or viewport-clamped. Only explicit control
+    // actions write these two shared fields.
+    delete prefs.autoRecompile;
+    delete prefs.panelWidth;
     var savedPrefs = await Migration.savePrefs(prefs, accountScopeId, projectId);
     if (savedPrefs) {
       var fields = preferenceWrite ? Migration.completeProjectPreferenceWrite(preferenceWrite, savedPrefs)

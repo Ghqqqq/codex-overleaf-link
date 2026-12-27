@@ -1075,6 +1075,10 @@
   let runInputCoordinator = null;
   const activeTurnControl = ActiveTurnControl.create({ chrome });
   let saveStateTimer = null;
+  // Panel width and auto-recompile are global. A choice made while stored
+  // state was loading is newer than that snapshot, so hydration keeps it.
+  let panelPreferenceEditSeq = 0;
+  const explicitPanelEdits = new Map();
   const DRAFT_SAVE_DELAY_MS = 800;
   const DRAFT_SAVE_MAX_WAIT_MS = 4000;
   let draftSaveTimer = null;
@@ -1242,7 +1246,8 @@
     await refreshAccountScopeId();
     storageKey = getProjectStorageKey(LEGACY_STORAGE_KEY, window.location.href);
     const projectScope = { accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId() };
-    state = normalizeLoadedPanelState(await loadStoredState());
+    const panelEditSeq = panelPreferenceEditSeq;
+    state = keepExplicitPanelEditsSince(panelEditSeq, normalizeLoadedPanelState(await loadStoredState()));
     chatQuoteHistoryScope = projectScope;
     composerDraftEditedHere = false;
     await getRunReviewController().recoverInterruptedUndoStatuses();
@@ -1393,12 +1398,9 @@
           onChangeHistory: () => openChangeHistory(),
           onSettingsClick: () => toggleCustomInstructionsSettings(),
           onWidthChange: (width, options = {}) => {
-            if (state) {
-              state.panelWidth = width;
-            }
-            if (options.persist !== false) {
-              saveStateSoon();
-            }
+            if (options.persist === true) return persistPanelPreference('panelWidth', width);
+            // A viewport resize may have clamped the last displayed width.
+            applyPanelWidth(state?.panelWidth || PANEL_DEFAULT_WIDTH);
           }
         }
       });
@@ -5043,8 +5045,9 @@
     try {
       const projectScope = { accountScopeId: cachedAccountScopeId, projectId: newProjectId };
       storageKey = getProjectStorageKey(LEGACY_STORAGE_KEY, window.location.href);
+      const panelEditSeq = panelPreferenceEditSeq;
       const reloaded = await loadStoredState();
-      state = normalizeLoadedPanelState(reloaded);
+      state = keepExplicitPanelEditsSince(panelEditSeq, normalizeLoadedPanelState(reloaded));
       chatQuoteHistoryScope = projectScope;
       composerDraftEditedHere = false;
       await getRunReviewController().recoverInterruptedUndoStatuses();
@@ -6885,9 +6888,33 @@
     return localizeVisibleReason(error?.message || String(error));
   }
 
+  function keepExplicitPanelEditsSince(seq, target) {
+    for (const [name, edit] of explicitPanelEdits) {
+      if (edit.seq > seq && target) target[name] = edit.value;
+    }
+    return target;
+  }
+
+  async function persistPanelPreference(name, value) {
+    explicitPanelEdits.set(name, { value, seq: ++panelPreferenceEditSeq });
+    if (state) state[name] = value;
+    try {
+      await Modules.StorageMigration.savePanelPreference(name, value, cachedAccountScopeId, getCurrentProjectId());
+    } catch (error) {
+      appendStorageNoticeOnce('panel-preference-save-failed', tx(
+        `Failed to save panel preferences: ${formatStateSaveError(error)}`,
+        `保存面板偏好设置失败：${formatStateSaveError(error)}`));
+    }
+  }
+
   async function persistPanelInputs(event) {
     const globalWrite = getGlobalPreferences().handleInput(event);
     if (globalWrite) return globalWrite;
+    if (event?.target?.matches?.('[data-auto-recompile]')) {
+      // The composer forwards both input and change for a single click.
+      if (event.type === 'change') return persistPanelPreference('autoRecompile', event.target.checked);
+      return;
+    }
     // Draft edits retain run/event identity. Composition updates also capture the
     // current text; compositionend captures its committed value if no final input fires.
     if (event?.target?.matches?.('[data-task]')) {
@@ -6973,7 +7000,6 @@
     if (state.session) {
       state.session.providerId = state.providerId;
     }
-    state.autoRecompile = panel.querySelector('[data-auto-recompile]')?.checked !== false;
     const experimentalOtCheckbox = panel.querySelector('[data-experimental-ot]');
     if (experimentalOtCheckbox) {
       setExperimentalOtEnabledForProject(projectId, experimentalOtCheckbox.checked);
@@ -7162,7 +7188,7 @@
     if (typeof syncProjectSettingsEditorForProject === 'function') {
       syncProjectSettingsEditorForProject();
     }
-    applyPanelWidth(state.panelWidth || PANEL_DEFAULT_WIDTH, { persist: false });
+    applyPanelWidth(state.panelWidth || PANEL_DEFAULT_WIDTH);
     renderModelConfigChoices();
     updateModelDisplay();
     syncModeControls();
@@ -7781,15 +7807,8 @@
   }
 
 
-  function applyPanelWidth(width, options = {}) {
-    const nextWidth = PanelRenderer.setWidth(panelRendererInstance, width, { notify: false });
-    if (state) {
-      state.panelWidth = nextWidth;
-    }
-    if (options.persist !== false) {
-      saveStateSoon();
-    }
-    return nextWidth;
+  function applyPanelWidth(width) {
+    return PanelRenderer.setWidth(panelRendererInstance, width, { notify: false });
   }
 
   const TRANSPORT_SKIP_AUDIT_REASONS = new Set(['text_payload_exceeds_native_message_limit',
