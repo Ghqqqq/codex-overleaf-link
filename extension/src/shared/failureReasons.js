@@ -186,6 +186,12 @@
       fallbackUserMessage: 'Codex tried to write unsupported binary content.',
       fallbackNextAction: 'Upload the file manually or attach a supported text file.'
     },
+    // The pre-overwrite read timed out or failed; a real hash mismatch stays binary_asset_baseline_changed.
+    binary_asset_baseline_unavailable: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: true,
+      fallbackUserMessage: 'Overleaf did not return the original file in time, so Codex did not replace it.',
+      fallbackNextAction: 'Check the connection, then run the task again. The original file was not changed.'
+    },
 
     // 9.3 Write/verify
     write_operation_failed: {
@@ -1017,6 +1023,11 @@
     if (failure.code === 'unknown_legacy_failure') {
       const stage = explicit.stage || result.stage;
       if (FAILURE_STAGES.has(stage)) failure.stage = stage;
+    }
+    // A baseline read that failed once the upload may have started is not a safe preflight retry.
+    if (failure.code === 'binary_asset_baseline_unavailable' && failure.changedDocument === true) {
+      failure.stage = 'write';
+      failure.retryable = false;
     }
     return failure;
   }

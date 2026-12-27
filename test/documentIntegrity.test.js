@@ -646,8 +646,11 @@ test('two-file write, server save verification and persisted Undo restore and sa
   assert.equal(result.ok, true, JSON.stringify(result));
   for (const [path, content] of Object.entries(initial)) assert.equal(h.files.get(path), content + '% unique edit\n');
   const check = JSON.parse(JSON.stringify(await Writeback.buildSaveCheck(result, before, { projectId: PROJECT })));
-  assert.equal((await Writeback.confirmSaveCheck(check, { assertCurrent() {}, readSnapshot: async () => before })).ok, false,
+  const pauses = [];
+  assert.equal((await Writeback.confirmSaveCheck(check, { assertCurrent() {}, readSnapshot: async () => before,
+    delay: async ms => { pauses.push(ms); h.advance(ms); } })).ok, false,
     'editor readback alone cannot prove the server saved the new content');
+  assert.deepEqual(pauses, [2000, 5000], 'later server reads wait for a late save instead of reading back to back');
   assert.equal((await Writeback.confirmSaveCheck(check, { assertCurrent() {}, readSnapshot: async () => h.snapshot() })).ok, true);
   const checkpoint = JSON.parse(JSON.stringify(Undo.buildUndoCheckpoint(before, result.applied.map(entry => entry.operation))));
   const restored = Undo.buildSnapshotRestoreUndo(checkpoint);
@@ -710,6 +713,51 @@ test('two-file write, server save verification and persisted Undo restore and sa
     readSnapshot: async () => { guardedReads++; guarded = true; throw new Error('Overleaf ZIP download failed'); } });
   assert.deepEqual([guardedReads, Date.now() - guardStarted, stopped.saveVerification.state], [1, 0, 'unknown_timeout'],
     'a tripped review guard ends the check without waiting for a read that cannot start');
+});
+
+test('post-write save checks pause between ZIP reads only while the deadline still leaves a read', async () => {
+  const project = { id: PROJECT, files: [{ path: 'main.tex', content: 'before\n' }] };
+  const applied = { ok: true, skipped: [], applied: [{ operation: { type: 'edit', path: 'main.tex', replaceAll: 'after\n' },
+    result: { ok: true, verified: true, verifiedContent: 'after\n' } }] };
+  const zipTiming = read => ({ totalMs: 400 + read, timeoutBudgetMs: 30000,
+    attempts: [{ endpoint: `/project/${PROJECT}/download/zip`, status: 200, elapsedMs: 400 + read, timeToHeadersMs: 90 }] });
+  const timings = [];
+  const server = (content, read) => {
+    timings.push(zipTiming(read));
+    const diagnostics = { zipTiming: timings.at(-1) };
+    // The first read finds the export unavailable, as the Page reports it, with its timing.
+    return read === 1 ? { id: PROJECT, files: [], capabilities: { fullProjectSnapshot: false, method: 'overleaf-zip-unavailable', diagnostics } }
+      : { id: PROJECT, capabilities: { fullProjectSnapshot: true, method: 'overleaf-zip', skipped: [], diagnostics },
+        files: [{ path: 'main.tex', content, source: 'overleaf-zip' }] };
+  };
+  const confirm = async (readMs, savedOnRead) => {
+    let clock = 0, reads = 0;
+    const pauses = [];
+    timings.length = 0;
+    const { verification } = await Writeback.confirmPostWriteSave({ applied, project, runProjectId: PROJECT, assertCurrent() {},
+      now: () => clock, delay: async ms => { pauses.push(ms); clock += ms; },
+      readSaveState: async () => ({ ok: false, state: 'unavailable', signal: 'unavailable' }),
+      readSnapshot: async params => {
+        assert.ok(params.zipTimeoutMs >= 1 && params.zipTimeoutMs <= 30000 && params.serverOnly === true);
+        clock += readMs;
+        return server(++reads >= savedOnRead ? 'after\n' : 'before\n', reads);
+      } });
+    return { verification, pauses, reads };
+  };
+  const late = await confirm(500, 3);
+  assert.equal(late.verification.state, 'verified_saved', 'the third read catches a save that landed late');
+  assert.deepEqual(late.pauses, [2000, 5000]);
+  assert.equal(late.verification.attempts.length, 3);
+  assert.deepEqual(late.verification.attempts.map(({ result, pauseMs }) => [result, pauseMs]),
+    [['authoritative_snapshot_unavailable', 0], ['server_content_mismatch', 2000], ['matched', 5000]]);
+  late.verification.attempts.forEach((attempt, index) => assert.equal(attempt.zipTiming, timings[index],
+    'each attempt keeps the ZIP timing its read returned, unchanged, for the diagnostics export'));
+  // 42 s reads leave 4 s before the third read: its 5 s pause is skipped, the read is not.
+  const slow = await confirm(42000, Infinity);
+  assert.equal(slow.verification.ok, false);
+  assert.deepEqual(slow.pauses, [2000]);
+  assert.equal(slow.reads, 3);
+  assert.deepEqual(slow.verification.attempts.map(attempt => attempt.pauseMs), [0, 2000, 0], 'a skipped pause records 0');
 });
 
 test('line-ending conversion still writes and undoes the exact editor bytes', async t => {

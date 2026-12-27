@@ -6,6 +6,10 @@
   'use strict';
 
   const BINARY_TYPES = new Set(['binary-create', 'overwrite-binary']);
+  // Status reads settle a commit the Page may still be confirming. The window
+  // follows the Page's commit budget; once the Page reports completion only
+  // the original reconciliation window remains.
+  const BINARY_STATUS_WINDOW_MS = Object.freeze({ min: 30000, max: 300000, afterCompletion: 30000, pause: 500 });
 
   function create(deps = {}) {
     const { callPageBridge, sendBackgroundNative } = deps;
@@ -148,20 +152,27 @@
       const assetRef = operation.assetRef || null;
       const safeOperation = sanitizeOperation(operation);
       let beginAttempted = false, pageBegun = false, commitAttempted = false;
+      let statusWindowMs = BINARY_STATUS_WINDOW_MS.min, commitBudgetMs;
       try {
         beginAttempted = true;
+        const overwrite = operation.type === 'overwrite-binary';
         const begin = await callPageBridge('binaryUploadBegin', {
           transferId,
           path: operation.path,
           size: Number(operation.size || assetRef?.size || 0),
           sha256: assetRef?.sha256 || operation.sha256 || '',
           mimeType: assetRef?.mimeType || operation.mimeType || 'application/octet-stream',
-          overwrite: operation.type === 'overwrite-binary',
-          previousSha256: operation.type === 'overwrite-binary' ? await binaryBaselineHash(operation, input.baseFiles) : undefined,
+          overwrite,
+          previousSha256: overwrite ? await binaryBaselineHash(operation, input.baseFiles) : undefined,
+          ...(overwrite && Number.isSafeInteger(operation.previousSize) ? { previousSize: operation.previousSize } : {}),
           runProjectId: input.runProjectId || ''
         });
         if (!begin?.ok) throw responseError(begin, 'binary_upload_begin_failed');
         pageBegun = true;
+        if (Number.isFinite(begin.commitBudgetMs)) {
+          commitBudgetMs = begin.commitBudgetMs;
+          statusWindowMs = Math.min(BINARY_STATUS_WINDOW_MS.max, Math.max(BINARY_STATUS_WINDOW_MS.min, commitBudgetMs));
+        }
         if (assetRef?.token) {
           await streamNativeAsset(assetRef, transferId, input.runProjectId || '');
         } else if (typeof operation.contentBase64 === 'string' && operation.contentBase64) {
@@ -176,9 +187,11 @@
           throw codedError('binary_asset_payload_missing', 'Binary asset payload is unavailable.');
         }
         commitAttempted = true;
+        // The commit RPC waits for the Page's own commit budget (pageRpcContract).
         const committed = await callPageBridge('binaryUploadCommit', {
           transferId,
-          runProjectId: input.runProjectId || ''
+          runProjectId: input.runProjectId || '',
+          ...(commitBudgetMs === undefined ? {} : { commitBudgetMs })
         });
         if (!committed?.ok) throw responseError(committed, committed?.code || 'binary_upload_failed');
         return { ok: true, applied: [{ operation: safeOperation, result: committed }], skipped: [] };
@@ -187,12 +200,25 @@
         if (error.requestDispatched === false) commitAttempted = false;
         let changedDocument = error?.changedDocument === true
           || (commitAttempted && error?.changedDocument !== false);
+        // A completed receipt that changed nothing reports the Page's own failure.
+        let settled = error;
         if (commitAttempted && changedDocument) {
-          const deadline = now() + 30000;
+          // Status reads never upload again. A transient read failure keeps
+          // polling inside the bounded window; a missing or foreign receipt stops.
+          let deadline = now() + statusWindowMs;
           do {
-            const receipt = await callPageBridge('binaryUploadStatus', {
-              transferId, runProjectId: input.runProjectId || ''
-            }).catch(() => null);
+            let receipt;
+            try {
+              receipt = await callPageBridge('binaryUploadStatus', { transferId, runProjectId: input.runProjectId || '' });
+            } catch (statusError) {
+              if (!isTransientReceiptFailure(statusError)) break;
+              receipt = null;
+            }
+            if (receipt === null || (!receipt?.ok && isTransientReceiptFailure(receipt))) {
+              if (now() >= deadline) break;
+              await delay(Math.min(BINARY_STATUS_WINDOW_MS.pause, Math.max(1, deadline - now())));
+              continue;
+            }
             if (!receipt?.ok || receipt.transferId !== transferId
               || receipt.runProjectId !== input.runProjectId) break;
             if (receipt.result?.ok === true) {
@@ -202,21 +228,27 @@
             }
             if (receipt.state === 'completed' && receipt.changedDocument === false) {
               changedDocument = false;
+              if (receipt.result?.ok === false && receipt.result.code) {
+                settled = responseError({ ...receipt.result, changedDocument: false }, receipt.result.code);
+              }
               break;
             }
+            if (receipt.state === 'completed') deadline = Math.min(deadline, now() + BINARY_STATUS_WINDOW_MS.afterCompletion);
             if (now() >= deadline) break;
-            await delay(Math.min(500, Math.max(1, deadline - now())));
+            await delay(Math.min(BINARY_STATUS_WINDOW_MS.pause, Math.max(1, deadline - now())));
           } while (now() <= deadline);
         }
         const uncertainBegin = beginAttempted && error.code === 'codex_cancelled' && error.requestDispatched !== false;
         if (!commitAttempted && (pageBegun || uncertainBegin)) {
           await callPageBridge('binaryUploadAbort', { transferId, runProjectId: input.runProjectId || '' }).catch(() => null);
         }
-        const code = error.code || 'binary_upload_failed';
+        const code = settled.code || 'binary_upload_failed';
         return {
           ok: false,
           receiptUnconfirmed: changedDocument,
-          error: error.message || 'Binary asset upload failed.',
+          // A Page failure adopted from the receipt must not hide the user's cancel.
+          ...(settled !== error && (error.code === 'codex_cancelled' || error.cancelled === true) ? { cancelled: true } : {}),
+          error: settled.message || 'Binary asset upload failed.',
           code,
           applied: [],
           skipped: [{
@@ -225,11 +257,12 @@
             result: {
               ok: false,
               code,
-              reason: error.message || 'Binary asset upload failed.',
-              ...(Array.isArray(error.createdDirectories) ? { createdDirectories: error.createdDirectories,
-                folderChanged: error.folderChanged === true, fileUploadAttempted: error.fileUploadAttempted === true,
-                directoryCleanupRequired: error.createdDirectories.length > 0 } : {}),
+              reason: settled.message || 'Binary asset upload failed.',
+              ...(Array.isArray(settled.createdDirectories) ? { createdDirectories: settled.createdDirectories,
+                folderChanged: settled.folderChanged === true, fileUploadAttempted: settled.fileUploadAttempted === true,
+                directoryCleanupRequired: settled.createdDirectories.length > 0 } : {}),
               changedDocument,
+              ...(changedDocument ? {} : { evidence: { writeStarted: false } }),
               failure: { code, stage: 'write', file: operation.path, changedDocument }
             }
           }]

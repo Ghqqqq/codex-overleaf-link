@@ -8,6 +8,12 @@
   'use strict';
 
   const ZIP_FETCH_TIMEOUT_MS = 30000;
+  // Save checks give an endpoint that has not answered at all at most this
+  // share of the budget, so the next endpoint can still be tried. A response
+  // that is already downloading keeps the whole budget.
+  const ZIP_FIRST_RESPONSE_SHARE = 0.65;
+  // After a timeout, another endpoint is tried only with at least this much left.
+  const ZIP_FALLBACK_MIN_MS = 5000;
   const MAX_BINARY_FILE_BYTES = 10 * 1024 * 1024;
   // Keep below Native's 32 MiB decoded project-binary quota (nativeQuotas.js),
   // so oversized projects skip assets instead of failing the whole request.
@@ -708,16 +714,20 @@
     const deadline = startedAt + timeoutMs;
     const errors = [];
     const attempts = [];
-    for (const endpoint of orderedEndpoints) {
+    const writeback = !reference && (params.writebackVerification === true || params.serverOnly === true);
+    for (const [index, endpoint] of orderedEndpoints.entries()) {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
         errors.push(`Overleaf ZIP download exhausted its ${timeoutMs}ms total timeout budget`);
         break;
       }
+      const hasFallback = index < orderedEndpoints.length - 1;
+      const responseTimeoutMs = writeback && hasFallback
+        ? Math.min(remainingMs, Math.floor(timeoutMs * ZIP_FIRST_RESPONSE_SHARE)) : remainingMs;
       const attemptStartedAt = Date.now();
       try {
         const { response, contentType, buffer, timing } = await fetchZipEndpoint(endpoint, remainingMs,
-          reference?.signal || params.signal, !reference && (params.writebackVerification === true || params.serverOnly === true));
+          reference?.signal || params.signal, writeback, responseTimeoutMs);
         if (reference?.signal?.aborted) throw new Error('Reference reading was cancelled');
         if (!response.ok) {
           attempts.push({
@@ -781,6 +791,7 @@
         errors.push(`${endpoint} failed: ${error.message}`);
         if (reference?.signal?.aborted) break;
         if (error?.code === 'zip_timeout') {
+          if (hasFallback && deadline - Date.now() >= ZIP_FALLBACK_MIN_MS) continue;
           errors.push(`Overleaf ZIP download exhausted its ${timeoutMs}ms total timeout budget`);
           break;
         }
@@ -798,10 +809,11 @@
     };
   }
 
-  function fetchZipEndpoint(endpoint, timeoutMs, parentSignal, writeback = false) {
+  function fetchZipEndpoint(endpoint, timeoutMs, parentSignal, writeback = false, responseTimeoutMs = timeoutMs) {
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     if (writeback && controller) writebackReads.add(controller);
     const started = Date.now(), observedTiming = {};
+    let responseTimer = null;
     const abort = () => controller?.abort();
     if (controller && parentSignal) {
       if (parentSignal.aborted) controller.abort();
@@ -832,12 +844,24 @@
       };
     })();
 
-    return withTimeout(request, timeoutMs, () => {
+    // An endpoint without response headers by responseTimeoutMs is abandoned.
+    const unanswered = responseTimeoutMs < timeoutMs ? new Promise((_resolve, reject) => {
+      responseTimer = window.setTimeout(() => {
+        if (observedTiming.timeToHeadersMs !== undefined) return;
+        const error = new Error(`Overleaf ZIP endpoint sent no response within ${responseTimeoutMs}ms`);
+        error.code = 'zip_timeout';
+        reject(error);
+        controller?.abort();
+      }, responseTimeoutMs);
+    }) : null;
+
+    return withTimeout(unanswered ? Promise.race([request, unanswered]) : request, timeoutMs, () => {
       controller?.abort();
     }, `Overleaf ZIP download timed out after ${timeoutMs}ms`).catch(error => {
       error.timing = { ...observedTiming, downloadMs: Date.now() - started };
       throw error;
     }).finally(() => {
+      if (responseTimer) window.clearTimeout(responseTimer);
       if (controller) writebackReads.delete(controller);
       parentSignal?.removeEventListener?.('abort', abort);
     });

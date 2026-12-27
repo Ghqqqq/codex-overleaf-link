@@ -81,6 +81,81 @@ test('a figure set under the cap is read in full', async t => {
   assertWithinNativeQuota(snapshot.files);
 });
 
+test('a save check tries the second ZIP endpoint when the first sends nothing, only while 5 s remain', async t => {
+  const zip = storedZip([['main.tex', Buffer.from('saved text\n')]]);
+  let clock = 1000, requested = [], serve;
+  t.mock.method(Date, 'now', () => clock);
+  const archive = () => new Response(zip, { headers: { 'content-type': 'application/zip' } });
+  const silent = init => new Promise((_resolve, reject) =>
+    init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))));
+  // By default the first endpoint never answers; any later one serves the archive.
+  const firstSilent = (count, init) => count > 1 ? archive() : silent(init);
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requested.push(new URL(url).pathname);
+    return serve(requested.length, init);
+  });
+  const start = (zipTimeoutMs, serverOnly = true, serveWith = firstSilent) => {
+    const timers = [];
+    requested = [];
+    serve = serveWith;
+    const router = Snapshot.create({
+      window: { location: { origin: 'https://fixture.invalid' }, CodexOverleafProjectFiles: Files,
+        setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+        clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; } },
+      treeOperations: { getProjectId: () => PROJECT }
+    });
+    const pending = router.fetchProjectZipSnapshot({ serverOnly, saveCheckId: 'check', zipTimeoutMs });
+    // Expire the earliest live timer: an endpoint's response wait, or its whole budget.
+    const expire = async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      const next = timers.filter(timer => !timer.cleared && !timer.fired).sort((a, b) => a.ms - b.ms)[0];
+      next.fired = true;
+      clock += next.ms;
+      next.fn();
+      return next.ms;
+    };
+    return { pending, expire };
+  };
+  const run = async (zipTimeoutMs, serverOnly = true) => {
+    const { pending, expire } = start(zipTimeoutMs, serverOnly);
+    const waited = await expire();
+    return { read: await pending, requested, waited };
+  };
+  const fallback = await run(30000);
+  assert.equal(fallback.waited, 19500, 'an unanswered first endpoint gets at most 65% of the budget');
+  assert.equal(fallback.read.ok, true);
+  assert.deepEqual(fallback.requested, ['/project/' + PROJECT + '/download/zip', '/download/project/' + PROJECT]);
+  assert.deepEqual(fallback.read.diagnostics.attempts.map(({ endpoint, elapsedMs }) => [new URL(endpoint).pathname, elapsedMs]),
+    [['/project/' + PROJECT + '/download/zip', 19500], ['/download/project/' + PROJECT, 0]]);
+  const short = await run(10000);
+  assert.equal(short.read.ok, false, 'a 3.5 s remainder is too short for another endpoint');
+  assert.equal(short.requested.length, 1);
+  const ordinary = await run(30000, false);
+  assert.equal(ordinary.waited, 30000, 'other reads keep the whole budget for their first endpoint');
+  assert.equal(ordinary.requested.length, 1);
+
+  // Headers before the 65% mark: the download keeps going past it and is not abandoned.
+  let body;
+  const streaming = start(30000, true, () => new Response(new ReadableStream({ start(controller) { body = controller; } }),
+    { headers: { 'content-type': 'application/zip' } }));
+  assert.equal(await streaming.expire(), 19500);
+  body.enqueue(new Uint8Array(zip));
+  body.close();
+  const streamed = await streaming.pending;
+  assert.equal(streamed.ok, true, 'a response that is already downloading keeps the whole budget');
+  assert.equal(requested.length, 1);
+  assert.equal(streamed.diagnostics.attempts[0].elapsedMs, 19500);
+
+  // Both endpoints silent: the second only gets what remains, so the total stays inside the budget.
+  const exhausted = start(30000, true, (_count, init) => silent(init));
+  assert.deepEqual([await exhausted.expire(), await exhausted.expire()], [19500, 10500]);
+  const none = await exhausted.pending;
+  assert.equal(none.ok, false);
+  assert.equal(requested.length, 2);
+  assert.ok(none.diagnostics.totalMs <= 30000, `took ${none.diagnostics.totalMs} ms`);
+  assert.deepEqual(none.diagnostics.attempts.map(attempt => attempt.elapsedMs), [19500, 10500]);
+});
+
 function projectTree(paths) {
   const root = { docs: [], folders: [] };
   for (const path of paths) {

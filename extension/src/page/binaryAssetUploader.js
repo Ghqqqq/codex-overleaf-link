@@ -6,6 +6,15 @@
   'use strict';
 
   const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+  // Page waits scale with the bytes Overleaf must serve. The baseline read
+  // downloads the original file; confirmation re-reads the uploaded bytes.
+  const BASELINE_READ_MS = Object.freeze({ base: 8000, perStep: 1000, stepBytes: 512 * 1024, cap: 30000 });
+  const CONFIRMATION_MS = Object.freeze({ base: 12000, perStep: 2000, stepBytes: 1024 * 1024, cap: 45000 });
+  // Upload-parent preparation, the file input and the Replace dialog.
+  const COMMIT_DOM_ALLOWANCE_MS = 30000;
+  // Each parent folder may need creating (dialog, input, confirmation) and
+  // expanding before the upload can target it; deep paths stay bounded.
+  const PARENT_FOLDER_MS = Object.freeze({ perLevel: 25000, cap: 100000 });
 
   function create(deps = {}) {
     const windowRef = deps.window || globalThis.window;
@@ -52,10 +61,14 @@
       if (transfers.size >= 32 || receipts.size >= 32) {
         return failure('binary_upload_busy', 'Too many asset transfers are pending.');
       }
+      const previousSize = Number(params.previousSize);
       transfers.set(transferId, {
         id: transferId,
         path: projectPath,
         size,
+        // Content may supply the captured original size; otherwise the new size stands in.
+        baselineBytes: params.overwrite === true && Number.isSafeInteger(previousSize) && previousSize >= 0
+          ? Math.min(previousSize, MAX_ASSET_BYTES) : size,
         sha256: String(params.sha256).toLowerCase(),
         previousSha256: params.overwrite === true ? String(params.previousSha256).toLowerCase() : '',
         mimeType: String(params.mimeType || 'application/octet-stream'),
@@ -65,7 +78,9 @@
         chunks: [],
         received: 0
       });
-      return { ok: true, transferId };
+      // Content keeps polling a commit receipt for at least this long.
+      return { ok: true, transferId, commitBudgetMs: commitBudgetMs({ size, overwrite: params.overwrite === true,
+        baselineBytes: transfers.get(transferId).baselineBytes, path: projectPath }) };
     }
 
     function append(params = {}) {
@@ -164,7 +179,7 @@
           try {
             assertTransferProject(transfer);
             const result = await attempt();
-            const evidence = result?.ok ? await waitForPath(transfer, result, 12000) : null;
+            const evidence = result?.ok ? await waitForPath(transfer, result, confirmationTimeoutMs(transfer.size)) : null;
             const observed = evidence?.observed;
             const hashVerified = evidence?.hashVerified === true;
             assertTransferProject(transfer);
@@ -176,8 +191,12 @@
             if (result?.ok && observed && !overwriteVerified) errors.push('Overleaf did not expose enough evidence to verify the binary replacement.');
             if (result?.reason) errors.push(result.reason);
           } catch (error) {
+            // An unreadable baseline is safe to retry only before anything was
+            // submitted; afterwards it keeps the changed, needs-review result.
             if (error?.code?.startsWith('binary_asset_baseline_')) return {
-              ...failure(error.code, error.message), changedDocument: transfer.mutationAttempted === true
+              ...failure(error.code === 'binary_asset_baseline_unavailable' && transfer.mutationAttempted === true
+                ? 'binary_asset_baseline_changed' : error.code, error.message),
+              changedDocument: transfer.mutationAttempted === true
             };
             errors.push(error.message);
           }
@@ -185,7 +204,7 @@
           // or overwrite a successful upload. Reconcile the same attempt instead.
           if (transfer.mutationAttempted === true) {
             const evidence = transfer.fileUploadAttempted === true
-              ? await waitForPath(transfer, {}, 12000).catch(() => null) : null;
+              ? await waitForPath(transfer, {}, confirmationTimeoutMs(transfer.size)).catch(() => null) : null;
             if (evidence?.hashVerified === true) {
               return { ok: true, written: true, path: transfer.path,
                 method: 'remote-hash-reconciliation', changedDocument: true };
@@ -413,40 +432,53 @@
       transfer.previousEntityId = id;
     }
     function baselineError(message) { return Object.assign(new Error(message), { code: 'binary_asset_baseline_changed' }); }
+    // A slow or failed read proves nothing about the file, so nothing is replaced and the overwrite stays retryable.
+    function baselineUnavailable(message) { return Object.assign(new Error(message), { code: 'binary_asset_baseline_unavailable' }); }
     async function readBaselineDigest(transfer) {
       const controller = new AbortController();
+      const timeoutMs = baselineReadTimeoutMs(transfer.baselineBytes);
+      const timedOut = () => baselineUnavailable(`Reading the original binary file timed out after ${timeoutMs}ms.`);
       let timer, reader;
-      const timeout = new Promise((_resolve, reject) => { timer = setTimeout(() => {
+      const timeout = new Promise((_resolve, reject) => { timer = windowRef.setTimeout(() => {
         controller.abort(); reader?.cancel().catch(() => {});
-        reject(baselineError('Reading the original binary file timed out.'));
-      }, 8000); });
+        reject(timedOut());
+      }, timeoutMs); });
+      const transport = async (read, label) => {
+        try { return await read(); } catch (error) {
+          throw controller.signal.aborted ? timedOut() : baselineUnavailable(`${label}: ${error?.message || error}`);
+        }
+      };
       try {
         return await Promise.race([timeout, (async () => {
           const id = await binaryIdentity(transfer);
-          if (controller.signal.aborted) throw baselineError('Reading the original binary file timed out.');
+          if (controller.signal.aborted) throw timedOut();
           if (!id || (transfer.previousEntityId && transfer.previousEntityId !== id)) throw baselineError('The binary file identity changed before replacement.');
-          const response = await windowRef.fetch(`/project/${encodeURIComponent(transfer.projectId)}/file/${encodeURIComponent(id)}`, {
+          const response = await transport(() => windowRef.fetch(`/project/${encodeURIComponent(transfer.projectId)}/file/${encodeURIComponent(id)}`, {
             credentials: 'same-origin', cache: 'no-store', signal: controller.signal
-          });
-          if (!response.ok || Number(response.headers?.get?.('content-length')) > MAX_ASSET_BYTES) throw baselineError('The original binary file is unavailable or exceeds the read limit.');
+          }), 'The original binary file could not be read');
+          // A missing entity is a changed file; other failures say nothing about its bytes.
+          if (!response.ok) throw [404, 410].includes(response.status)
+            ? baselineError('The original binary file is no longer available.')
+            : baselineUnavailable(`Overleaf returned HTTP ${response.status} for the original binary file.`);
+          if (Number(response.headers?.get?.('content-length')) > MAX_ASSET_BYTES) throw baselineError('The original binary file exceeds the read limit.');
           let bytes;
           if (response.body?.getReader) {
             reader = response.body.getReader(); const chunks = []; let size = 0;
-            for (;;) { const chunk = await reader.read(); if (chunk.done) break;
+            for (;;) { const chunk = await transport(() => reader.read(), 'The original binary file download failed'); if (chunk.done) break;
               size += chunk.value.byteLength;
               if (size > MAX_ASSET_BYTES) throw baselineError('The original binary file exceeds the read limit.');
               chunks.push(chunk.value);
             }
             bytes = joinChunks(chunks, size);
-          } else bytes = new Uint8Array(await response.arrayBuffer());
+          } else bytes = new Uint8Array(await transport(() => response.arrayBuffer(), 'The original binary file download failed'));
           if (bytes.byteLength > MAX_ASSET_BYTES) throw baselineError('The original binary file exceeds the read limit.');
           const digest = await sha256Hex(bytes, windowRef.crypto);
           if (await binaryIdentity(transfer) !== id) throw baselineError('The binary file identity changed while its original bytes were read.');
           assertTransferProject(transfer);
-          if (controller.signal.aborted) throw baselineError('Reading the original binary file timed out.');
+          if (controller.signal.aborted) throw timedOut();
           return { id, digest };
         })()]);
-      } finally { clearTimeout(timer); controller.abort(); reader?.cancel().catch(() => {}); }
+      } finally { windowRef.clearTimeout(timer); controller.abort(); reader?.cancel().catch(() => {}); }
     }
     function readTreeEntityId(node) {
       const owner = node?.closest?.('[data-entity-id], [data-file-id], [data-folder-id], [data-id]');
@@ -536,6 +568,22 @@
     return { abort, append, begin, commit, status };
   }
 
+  function scaledWaitMs(budget, bytes) {
+    const size = Number(bytes);
+    const steps = Number.isFinite(size) && size > 0 ? Math.ceil(Math.min(size, MAX_ASSET_BYTES) / budget.stepBytes) : 0;
+    return Math.min(budget.cap, budget.base + budget.perStep * steps);
+  }
+  function baselineReadTimeoutMs(bytes) { return scaledWaitMs(BASELINE_READ_MS, bytes); }
+  function confirmationTimeoutMs(bytes) { return scaledWaitMs(CONFIRMATION_MS, bytes); }
+  // The DOM path reads the baseline before submission and again at the Replace
+  // dialog; confirmation can wait once for the attempt and once to reconcile it.
+  // Every parent folder of the path may have to be created and expanded first.
+  function commitBudgetMs({ size, overwrite = false, baselineBytes = size, path = '' } = {}) {
+    const parentLevels = Math.max(0, String(path || '').split('/').filter(Boolean).length - 1);
+    return COMMIT_DOM_ALLOWANCE_MS + 2 * confirmationTimeoutMs(size)
+      + (overwrite ? 2 * baselineReadTimeoutMs(baselineBytes) : 0)
+      + Math.min(PARENT_FOLDER_MS.cap, PARENT_FOLDER_MS.perLevel * parentLevels);
+  }
   function normalizePath(value) {
     const path = String(value || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     if (!path || path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Asset path is invalid.');
@@ -611,5 +659,6 @@
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
   }
   function failure(code, reason) { return { ok: false, code, reason, changedDocument: false }; }
-  return { assignFilesToInput, chooseOverleafFileInput, create, formatUploadHttpError, joinChunks, normalizePath };
+  return { assignFilesToInput, baselineReadTimeoutMs, chooseOverleafFileInput, commitBudgetMs, confirmationTimeoutMs, create,
+    formatUploadHttpError, joinChunks, normalizePath };
 });

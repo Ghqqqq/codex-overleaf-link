@@ -5,6 +5,10 @@
   'use strict';
 
   const MAX_CONFIRMATION_OBSERVATIONS = 8;
+  // Overleaf's file tree can lag on slow connections. A new folder row
+  // appears only after the server round trip, so it gets the longer wait.
+  const DOM_WAIT_MS = 10000;
+  const FOLDER_VISIBLE_WAIT_MS = 15000;
   const FILE_TREE = '#ide-rail-tabs-tabpane-file-tree, #ide-redesign-file-tree, .ide-redesign-file-tree, .file-tree';
   const ADD_BUTTON = '#file-tree-add-dropdown-btn';
   const ADD_MENU = '[role="menu"][aria-labelledby="file-tree-add-dropdown-btn"]';
@@ -314,8 +318,8 @@
       };
       const visible = node => Boolean(node && !node.disabled && node.getClientRects?.().length);
       const dialogs = () => Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible);
-      const waitFor = async read => {
-        const deadline = Date.now() + 5000;
+      const waitFor = async (read, timeoutMs = DOM_WAIT_MS) => {
+        const deadline = Date.now() + timeoutMs;
         do {
           assertCurrent();
           invalidateDomProjectPathCache();
@@ -387,7 +391,7 @@
         publishProof();
         await waitFor(() => !dialogs().length);
         await expandParent();
-        await waitFor(() => findFolder(target));
+        await waitFor(() => findFolder(target), FOLDER_VISIBLE_WAIT_MS);
         publishProof();
       } finally {
         publishProof();
@@ -419,7 +423,7 @@
       const assertCurrent = () => assertVerificationOwner(projectId, options.isCurrent);
       const visible = node => Boolean(node && !node.disabled && node.getClientRects?.().length);
       const dialogs = () => Array.from(document.querySelectorAll('[role="dialog"]')).filter(visible);
-      const waitFor = async (read, timeoutMs = 5000) => {
+      const waitFor = async (read, timeoutMs = DOM_WAIT_MS) => {
         const until = Date.now() + timeoutMs;
         do {
           assertCurrent();
@@ -543,7 +547,7 @@
           const reason = directoryCleanup?.ok ? 'File upload did not start. The new empty folders were removed.'
             : 'File upload did not start. Some new folders remain and need review.';
           result.reason = reason; result.code = 'file_tree_operation_unverified';
-          result.failure = { ...result.failure, code: result.code, stage: 'directory-preparation', userMessage: reason,
+          result.failure = { ...result.failure, code: result.code, stage: 'write', userMessage: reason,
             nextAction: directoryCleanup?.ok ? 'Retry sync to create the file.' : 'Review the remaining folders before retrying.' };
         }
         return { ...result, createdDirectories: directoryCleanup?.remaining || createdDirectories,
@@ -621,7 +625,7 @@
         const toggle = node.querySelector('.folder-expand-collapse-button');
         if (!toggle) throw new Error('The upload parent cannot be expanded safely.');
         toggle.click();
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + DOM_WAIT_MS;
         do {
           assertCurrent();
           invalidateDomProjectPathCache();
@@ -755,7 +759,7 @@
         assertVerificationOwner(projectId, options.isCurrent);
         if (now() >= (mutationAttempted ? deadlineAt : preflightDeadlineAt)) throw budgetExpired();
       };
-      const waitFor = async (read, timeoutMs = 5000) => {
+      const waitFor = async (read, timeoutMs = DOM_WAIT_MS) => {
         const deadline = Math.min(now() + timeoutMs, preflightDeadlineAt);
         while (now() < deadline) {
           assertCurrent();

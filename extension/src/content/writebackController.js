@@ -409,6 +409,22 @@
     return { matched: true };
   }
 
+  // A save can land seconds after the first ZIP read, and a slow server export
+  // needs time to recover, so later reads wait first. A pause that would leave
+  // less than SAVE_CHECK_MIN_READ_MS of the deadline is skipped. Returns the
+  // pause waited, 0 when none.
+  const SAVE_CHECK_PAUSE_MS = Object.freeze([0, 2000, 5000]);
+  const SAVE_CHECK_MIN_READ_MS = 1000;
+
+  async function pauseBeforeSaveRead(attempt, deadline, options) {
+    const pauseMs = SAVE_CHECK_PAUSE_MS[attempt] || 0;
+    const now = options.now || Date.now;
+    if (!pauseMs || deadline - now() - pauseMs < SAVE_CHECK_MIN_READ_MS) return 0;
+    const delay = options.delay || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    await delay(pauseMs);
+    return pauseMs;
+  }
+
   async function confirmPostWriteSave(options = {}) {
     const { applied, project, runProjectId, assertCurrent, readSaveState, readSnapshot } = options;
     if (!runProjectId || typeof assertCurrent !== 'function') {
@@ -444,10 +460,18 @@
     const expectations = buildSavedWritebackExpectations(applied, project);
     let lastReason = '';
     if (primary.signal !== 'offline' && expectations.expected.size && !expectations.unsupported.length) {
-      for (let attempt = 0; attempt < 3 && deadline - now() > 1000; attempt++) {
+      for (let attempt = 0; attempt < 3 && deadline - now() > SAVE_CHECK_MIN_READ_MS; attempt++) {
+        const pauseMs = await pauseBeforeSaveRead(attempt, deadline, options);
         assertCurrent();
+        // The read's ZIP timing, kept as returned for the diagnostics export,
+        // also when the snapshot itself was unavailable.
+        let snapshot;
+        const timing = () => {
+          const zipTiming = snapshot?.capabilities?.diagnostics?.zipTiming;
+          return zipTiming ? { zipTiming } : {};
+        };
         try {
-          const snapshot = await readSnapshot({
+          snapshot = await readSnapshot({
             force: true, maxAgeMs: 0, zipOnly: true, serverOnly: true,
             includeBinaryFiles: true, allowEditorNavigation: false, requireFullProject: true,
             zipTimeoutMs: Math.max(1, Math.min(30000, deadline - now())),
@@ -456,7 +480,8 @@
           assertCurrent();
           const match = await matchSavedWritebackSnapshot(snapshot, expectations, runProjectId);
           assertCurrent();
-          attempts.push({ attempt: attempt + 1, result: match.matched ? 'matched' : match.reason, path: match.path || '' });
+          attempts.push({ attempt: attempt + 1, result: match.matched ? 'matched' : match.reason, path: match.path || '',
+            pauseMs, ...timing() });
           if (match.matched) return {
             verification: { ok: true, state: 'verified_saved', source: 'overleaf-zip', recovered: true,
               primary: { state: primary.state, signal: primary.signal, reason: primary.reason }, attempts },
@@ -467,7 +492,7 @@
           if (isInterruption(error)) throw error;
           assertCurrent();
           lastReason = String(error?.message || error).slice(0, 800);
-          attempts.push({ attempt: attempt + 1, result: 'snapshot_unavailable', reason: lastReason });
+          attempts.push({ attempt: attempt + 1, result: 'snapshot_unavailable', reason: lastReason, pauseMs, ...timing() });
         }
       }
     }
@@ -566,6 +591,7 @@
     const now = options.now || Date.now, deadline = now() + 90000;
     let reason = 'server_snapshot_unavailable';
     for (let attempt = 0; attempt < 3 && now() < deadline; attempt++) {
+      await pauseBeforeSaveRead(attempt, deadline, options);
       options.assertCurrent();
       let snapshot;
       try {
