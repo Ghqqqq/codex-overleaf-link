@@ -27,6 +27,7 @@
   function scanSensitiveText(source, text, options = {}) {
     const content = typeof text === 'string' ? text : '';
     const findings = [];
+    const spans = [];
     const seen = new Set();
     const sourceKey = typeof source === 'string' && source ? source : 'text';
 
@@ -42,15 +43,17 @@
           continue;
         }
         seen.add(key);
-        findings.push({
+        const finding = {
           detectorId: detector.id,
           source: sourceKey,
-          path: typeof options.path === 'string' ? options.path : undefined,
-          preview: buildRedactedPreview(content, match.index, match[0])
-        });
+          path: typeof options.path === 'string' ? options.path : undefined
+        };
+        findings.push(finding);
+        spans.push({ start: match.index, end: previewEnd(content, detector.id, match), finding });
       }
     }
 
+    addRedactedPreviews(content, spans);
     return findings.map(removeUndefinedFields);
   }
 
@@ -80,23 +83,45 @@
     return findings;
   }
 
-  function buildRedactedPreview(content, index, matchedText) {
-    const lineStart = content.lastIndexOf('\n', index) + 1;
-    const nextNewline = content.indexOf('\n', index);
-    const lineEnd = nextNewline === -1 ? content.length : nextNewline;
-    const line = content.slice(lineStart, lineEnd);
-    const localIndex = Math.max(0, index - lineStart);
-    const redacted = line.slice(0, localIndex) + '[REDACTED]' + line.slice(localIndex + matchedText.length);
-    return trimPreview(redactPreviewLine(redacted).replace(/\s+/g, ' '));
+  function previewEnd(content, detectorId, match) {
+    const end = match.index + match[0].length;
+    if (detectorId !== 'secret-assignment') return end;
+    // The detector stops at the first word. Hide the rest of a quoted value
+    // in the preview without changing which assignments count as findings.
+    const opening = match[0].search(/["']/);
+    if (opening === -1) return end;
+    const quote = match[0][opening];
+    for (let i = match.index + opening + 1; i < content.length; i++) {
+      if (content[i] === quote || content[i] === '\n') return i;
+      if (content[i] === '\\' && content[i + 1] !== '\n') i++;
+    }
+    return content.length;
   }
 
-  function redactPreviewLine(line) {
-    let redacted = String(line || '');
-    for (const detector of DETECTORS) {
-      const pattern = new RegExp(detector.pattern.source, detector.pattern.flags);
-      redacted = redacted.replace(pattern, '[REDACTED]');
+  function addRedactedPreviews(content, spans) {
+    // Sort only the original offsets, keeping the findings in detector order.
+    spans.sort((a, b) => a.start - b.start);
+    let coveredUntil = 0;
+    for (let i = 0; i < spans.length;) {
+      const first = i;
+      const lineStart = content.lastIndexOf('\n', spans[i].start) + 1;
+      const nextNewline = content.indexOf('\n', spans[i].start);
+      const lineEnd = nextNewline === -1 ? content.length : nextNewline;
+      // A previous match can extend onto this line (e.g. Bearer followed by a newline).
+      let redacted = coveredUntil > lineStart ? '[REDACTED]' : '';
+      coveredUntil = Math.max(coveredUntil, lineStart);
+      while (i < spans.length && spans[i].start < lineEnd) {
+        const { start, end } = spans[i++];
+        // Overlapping or adjacent spans extend the same redaction.
+        if (!redacted || start > coveredUntil) {
+          redacted += content.slice(coveredUntil, start) + '[REDACTED]';
+        }
+        coveredUntil = Math.max(coveredUntil, end);
+      }
+      redacted += content.slice(coveredUntil, lineEnd);
+      const preview = trimPreview(redacted.replace(/\s+/g, ' '));
+      for (let j = first; j < i; j++) spans[j].finding.preview = preview;
     }
-    return redacted;
   }
 
   function trimPreview(value) {
