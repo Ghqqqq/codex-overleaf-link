@@ -12,6 +12,8 @@ const Db = require('../extension/src/shared/storageDb');
 const State = require('../extension/src/shared/sessionState');
 const WritebackSettlement = require('../extension/src/shared/writebackSettlement');
 const SettlementFacts = require('../extension/src/shared/settlementFacts');
+const ProjectFiles = require('../extension/src/shared/projectFiles');
+const Snapshot = require('../extension/src/page/snapshotRouter');
 
 class CaptureBlob {
   static last;
@@ -540,6 +542,32 @@ test('diagnostics export summarizes writeback skips, save checks and ZIP timings
       { attempt: 2, result: 'server_content_mismatch' }
     ] });
   assert.deepEqual(writeback.zip, zip);
+});
+
+test('a save-check ZIP endpoint that sends no response exports its attempt as a timeout', async t => {
+  const projectId = '65f0c0ffee0123456789abcd';
+  const timers = [];
+  let requests = 0;
+  // The first endpoint never answers; the fallback endpoint answers 503.
+  t.mock.method(globalThis, 'fetch', async (_url, init) => ++requests > 1 ? new Response('', { status: 503 })
+    : new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))));
+  const router = Snapshot.create({
+    window: { location: { origin: 'https://www.overleaf.com' }, CodexOverleafProjectFiles: ProjectFiles,
+      setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {} },
+    treeOperations: { getProjectId: () => projectId }
+  });
+  const read = router.fetchProjectZipSnapshot({ serverOnly: true, saveCheckId: 'check', zipTimeoutMs: 30000 });
+  await new Promise(resolve => setImmediate(resolve));
+  timers.sort((a, b) => a.ms - b.ms)[0].fn(); // the first endpoint's response wait expires
+  const zipTiming = (await read).diagnostics;
+  // As WritebackController.confirmPostWriteSave records an unavailable read.
+  const detail = { ok: false, state: 'unknown_timeout', signal: 'unavailable', recoveryReason: 'authoritative_snapshot_unavailable',
+    attempts: [{ attempt: 1, result: 'authoritative_snapshot_unavailable', path: '', pauseMs: 0, zipTiming }] };
+  const { bundle } = await exportBundle({ mirror: { status: 'ready' }, runOverrides: { errorCode: '',
+    events: [{ kind: 'technical', title: 'Post-write save confirmation', status: 'info', detail }] } });
+  const [attempt] = bundle.run.writeback.saveVerification.attempts;
+  assert.deepEqual(attempt.zip.attempts.map(({ endpoint, status, errorCategory }) => [endpoint, status, errorCategory]),
+    [['project-download-zip', undefined, 'timeout'], ['download-project', 503, undefined]]);
 });
 
 test('writeback diagnostics are omitted without writeback evidence and capped for large runs', () => {

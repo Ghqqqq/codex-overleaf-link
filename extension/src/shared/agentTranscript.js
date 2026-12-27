@@ -2279,7 +2279,13 @@
     return lines.join('\n');
   }
 
-  const IDENTITY_TOKEN = /^[a-z][a-z0-9_-]{0,63}$/i;
+  // The export's code-token rule (AuditRecords.codeToken, SettlementFacts.isCodeToken):
+  // a letter, then letters, digits, `_` or `-`, and no run of 16+ hex
+  // characters or UUID anywhere (prefixed document or project IDs).
+  function isIdentityToken(value) {
+    return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value) && !/[a-f0-9]{16}/i.test(value)
+      && !/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i.test(value);
+  }
 
   /**
    * Content-free summary of a `document_identity_mismatch` failure's identity
@@ -2298,7 +2304,7 @@
     const field = key => sources.find(source => source[key] !== undefined)?.[key];
     const token = key => {
       const value = field(key);
-      return typeof value === 'string' && IDENTITY_TOKEN.test(value) ? value : '';
+      return isIdentityToken(value) ? value : '';
     };
     const reason = token('identityReason');
     const i18nModule = getI18nModule();

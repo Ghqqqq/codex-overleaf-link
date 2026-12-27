@@ -463,6 +463,14 @@ test('the identity check renders only code tokens, reading the diagnostic before
     const partial = format(identityFailure({ evidence: { ...identityFields, firstIdentityReason: text,
       identityState: { toString: () => 'unavailable' }, elapsedMs: '28000', reopenAttempted: 'yes' } }), locale);
     assert.equal(partial, 'navigation_conflict');
+    // The export's code-token rule: no 16+ hex run or UUID anywhere (prefixed document or project IDs).
+    const hexRun = 'doc-0123456789abcdef0123', uuid = 'x123e4567-e89b-12d3-a456-426614174000';
+    for (const identityReason of [hexRun, uuid])
+      assert.equal(format(identityFailure({ evidence: { ...identityFields, identityReason } }), locale), '');
+    const idsDropped = format(identityFailure({ diagnostic: { ...identityFields, firstIdentityReason: hexRun, identityState: uuid } }), locale);
+    assert.ok(idsDropped.startsWith('navigation_conflict'));
+    assert.equal(idsDropped,
+      format(identityFailure({ diagnostic: { ...identityFields, firstIdentityReason: undefined, identityState: undefined } }), locale));
     assert.equal(format({ code: 'stale_source_changed', evidence: identityFields }, locale), '');
     assert.equal(format(null, locale), '');
   }
@@ -485,26 +493,30 @@ test('the copied report failure block adds the identity check only for an identi
   }
 });
 
-test('the outcome projection carries the identity check for an identity skip from either failure source', () => {
+test('the outcome identity check reads the settled failure diagnostic first and the report failure as fallback', () => {
   const ops = ['intro.tex', 'main.tex'].map(path => ({ type: 'edit', path, replaceAll: 'new content' }));
-  const runFor = failure => {
+  // `settled` is the Router's skipped failure that Settlement stores; `reported` rides on the report event.
+  const runFor = (settled, reported = settled, store = facts => facts) => {
     const applyResult = { applied: [{ operation: ops[0], result: { ok: true, changedDocument: true, verified: true } }],
-      skipped: [{ operation: ops[1], result: { ok: false, code: failure.code, changedDocument: false, failure } }] };
-    return reportRun({ status: 'failed', failure, operations: ops, applyResults: [applyResult],
+      skipped: [{ operation: ops[1], result: { ok: false, code: settled.code, changedDocument: false, failure: settled } }] };
+    return outcomeRun({ status: 'failed', failure: reported, operations: ops, applyResults: [applyResult],
       conclusion: productText('partial_sync', 'en'),
       conclusionSource: { origin: 'product', key: 'writeback', outcome: 'partial_sync', prefixLength: 0 } },
-    { settlement: Settlement.settle({ operations: ops, applyResult }).facts });
+    { settlement: store(Settlement.settle({ operations: ops, applyResult }).facts) });
   };
-  const withPrimary = primaryFailure => run => ({ ...Settlement.projectRunSettlement(run), primaryFailure });
+  // The smallest budget forces compaction, which drops every failure diagnostic first.
+  const compacted = facts => Settlement.compactSettlementFacts(facts, 1);
+  const failure = identityFailure({ evidence: identityFields });
+  const changed = identityFailure({ evidence: { ...identityFields, identityReason: 'capture_changed' } });
   for (const locale of ['en', 'zh']) {
-    const evidence = identityFailure({ evidence: identityFields });
-    const expected = Transcript.formatIdentityEvidence(evidence, locale);
-    assert.ok(expected);
-    // This branch's settlement keeps no evidence; the report event's failure supplies it.
-    assert.equal(projectOutcome(runFor(evidence), locale).identityCheck, expected);
-    const diagnostic = identityFailure({ diagnostic: identityFields });
-    assert.equal(Completion.projectFinishedRun(runFor(identityFailure({})), locale,
-      { projectRunSettlement: withPrimary(diagnostic) }).identityCheck, expected);
+    const expected = Transcript.formatIdentityEvidence(failure, locale);
+    assert.ok(expected && expected !== Transcript.formatIdentityEvidence(changed, locale));
+    // The settlement's token-only diagnostic copy survives storage and wins over the report event's failure.
+    assert.equal(projectOutcome(runFor(failure, changed), locale).identityCheck, expected);
+    // A compacted (or pre-diagnostic) settlement failure has none: the report failure for the same code and file serves.
+    const fallback = runFor(changed, failure, compacted);
+    assert.equal('diagnostic' in Settlement.projectRunSettlement(fallback).primaryFailure, false);
+    assert.equal(projectOutcome(fallback, locale).identityCheck, expected);
     const other = identityFailure({ evidence: identityFields }, 'stale_source_changed');
     const otherOutcome = projectOutcome(runFor(other), locale);
     assert.equal(otherOutcome.kind, 'partly-written');

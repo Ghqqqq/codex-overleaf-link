@@ -848,7 +848,8 @@
     const unanswered = responseTimeoutMs < timeoutMs ? new Promise((_resolve, reject) => {
       responseTimer = window.setTimeout(() => {
         if (observedTiming.timeToHeadersMs !== undefined) return;
-        const error = new Error(`Overleaf ZIP endpoint sent no response within ${responseTimeoutMs}ms`);
+        // "timed out" keeps the export's categorizeError category `timeout`.
+        const error = new Error(`Overleaf ZIP endpoint timed out with no response within ${responseTimeoutMs}ms`);
         error.code = 'zip_timeout';
         reject(error);
         controller?.abort();
