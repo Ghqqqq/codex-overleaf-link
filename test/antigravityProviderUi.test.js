@@ -847,6 +847,10 @@ test('Antigravity failure codes, ENOENT handling, declined tool items, and compa
     assert.equal(en.status, 'warning');
     assert.notEqual(en.title, zh.title);
   }
+  // A skip with no listed sources (for example an unreadable baseline) gets a count-free title.
+  const wholeSkip = { type: 'overleaf.figure.skipped', status: 'warning', detail: { reason: 'baseline_unavailable', files: [] } };
+  assert.equal(AgentTranscript.mapAgentEventToActivity(wholeSkip, { locale: 'en' }).title, 'Figure rendering was skipped for this turn.');
+  assert.equal(AgentTranscript.mapAgentEventToActivity(wholeSkip, { locale: 'zh' }).title, '本轮未渲染图。');
   // A failed figure render stays a warning notice that keeps its source and redacted TeX log tail.
   const figureFailure = AgentTranscript.mapAgentEventToActivity({ type: 'overleaf.figure.failed', status: 'warning',
     detail: { source: 'figures/plot.tex', path: 'figures/plot.pdf', reason: 'compile_failed', logTail: '! Undefined control sequence.\nl.3 \\foo' } },

@@ -454,7 +454,9 @@
           ? textFor(locale, `已渲染图：${String(detail.path || source)}。`, `Rendered figure ${String(detail.path || source)}.`)
           : type === 'overleaf.figure.failed'
             ? textFor(locale, `图 ${source} 未能渲染；其源文件仍会同步。`, `Figure ${source} could not be rendered; its source still syncs.`)
-            : textFor(locale, `跳过了 ${count} 个图源文件，未渲染。`, `Skipped rendering ${count} figure source(s).`),
+            : count
+              ? textFor(locale, `跳过了 ${count} 个图源文件，未渲染。`, `Skipped rendering ${count} figure source(s).`)
+              : textFor(locale, '本轮未渲染图。', 'Figure rendering was skipped for this turn.'),
         status: type === 'overleaf.figure.rendered' ? 'completed' : 'warning',
         technicalDetail: normalizeRawEvent(event)
       };
