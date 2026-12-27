@@ -1392,6 +1392,26 @@ test('a provider save uses exclusive creation when Windows reports EISDIR for ha
   assert.equal(providerStore.listProviders(env).storeRevision, 1);
 });
 
+test('a provider lock counts its age from publication rather than from a long wait', t => {
+  const { env } = createTestHarness(t);
+  const { lockFile } = providerStore.getProviderStorePaths(env);
+  const realWrite = fs.writeFileSync, realLink = fs.linkSync;
+  const longAgo = new Date(Date.now() - 20 * 60 * 1000);
+  // Simulate a pending token prepared before a long suspension.
+  t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    const result = realWrite(file, ...args);
+    if (typeof file === 'string' && file.startsWith(`${lockFile}.tmp-`)) fs.utimesSync(file, longAgo, longAgo);
+    return result;
+  });
+  let publishedAge = null;
+  t.mock.method(fs, 'linkSync', (pending, target) => {
+    realLink(pending, target);
+    if (target === lockFile && publishedAge === null) publishedAge = Date.now() - fs.statSync(lockFile).mtimeMs;
+  });
+  assert.equal(saveCustomProvider(providerStore, env, 'seed').storeRevision, 1);
+  assert.ok(publishedAge !== null && publishedAge < 60 * 1000, `lock age at publication was ${publishedAge} ms`);
+});
+
 test('a provider lock hostname failure is reported as store unavailability', t => {
   const { env } = createTestHarness(t);
   t.mock.method(os, 'hostname', () => { throw Object.assign(new Error('lookup failed'), { code: 'EIO' }); });

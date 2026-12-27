@@ -679,6 +679,10 @@ function providerStoreBusy() {
 
 function publishProviderStoreLock(pending, lockFile, token) {
   try {
+    // The link shares the pending inode. Start the lock's age at publication,
+    // not when a long wait for the previous owner began.
+    const now = new Date();
+    fs.utimesSync(pending, now, now);
     fs.linkSync(pending, lockFile);
     return;
   } catch (error) {
@@ -740,8 +744,8 @@ function isDeadLocalProcess(pid) {
 }
 
 function overlappingLockAttempts(lockFile, attemptId, otherId) {
-  // A pending token exists throughout acquisition. Compare the starts of
-  // the two acquisition windows, never the creation time of a cleanup marker.
+  // A pending token exists throughout acquisition and is touched before each
+  // publication attempt. Compare those times, never a cleanup marker's.
   const pending = id => `${lockFile}.tmp-${id.replaceAll('-', '')}`;
   const other = fs.statSync(pending(otherId), { throwIfNoEntry: false });
   return other && fs.statSync(pending(attemptId)).mtimeMs - other.mtimeMs <= STORE_LOCK_TIMEOUT_MS;
