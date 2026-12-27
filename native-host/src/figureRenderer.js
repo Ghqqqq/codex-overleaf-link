@@ -1,7 +1,7 @@
 'use strict';
 
-// Renders standalone TikZ/pgfplots figure sources that an Antigravity Auto
-// turn created or changed. `agy` itself may run only read-only commands, so
+// Renders standalone TikZ/pgfplots figures whose source or sibling data an
+// Antigravity Auto turn created or changed. `agy` may run only read-only commands, so
 // Native compiles each figure once, after the turn, inside a macOS seatbelt
 // sandbox, from a private copy of the source. The resulting PDF is written
 // beside the source and then uploaded by the ordinary mirror collection.
@@ -235,7 +235,7 @@ function exceedsOutputLimit(root) {
     } catch {
       // A directory removed mid-walk counts as empty.
     } finally {
-      handle.closeSync();
+      try { handle.closeSync(); } catch { /* cleanup must not stop the watchdog */ }
     }
   }
   return false;
@@ -259,17 +259,17 @@ async function renderChangedFigures({
   for (let index = 0; index < queue.length; index += 1) {
     const candidate = queue[index];
     if (signal?.aborted) { summary.aborted = true; return summary; }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
+    if (Date.now() >= deadline) {
       summary.skipped.push(...queue.slice(index).map(item => ({ path: item.path, reason: 'time_budget' })));
       break;
     }
     const outcome = await renderFigure(candidate, {
-      projectId, rootDir, signal, texInstall: availability.texInstall, runCompiler,
-      timeoutMs: Math.min(timeoutMs, remaining)
+      projectId, rootDir, signal, texInstall: availability.texInstall, runCompiler, timeoutMs, deadline
     });
     if (outcome.aborted || signal?.aborted) { summary.aborted = true; return summary; }
-    if (outcome.ok) {
+    if (outcome.skipped) {
+      summary.skipped.push({ path: candidate.path, reason: outcome.reason });
+    } else if (outcome.ok) {
       summary.rendered.push(outcome.pdfPath);
       emit('overleaf.figure.rendered', `Rendered figure ${outcome.pdfPath}`,
         { source: candidate.path, path: outcome.pdfPath, size: outcome.size }, 'completed');
@@ -286,10 +286,22 @@ async function renderChangedFigures({
   return summary;
 }
 
-// New or changed `.tex` files below the project root whose first
-// \documentclass (outside % comments) is standalone, in path order.
+// Standalone sources below the project root, in path order. Data changes
+// invalidate every standalone source in the same directory.
 function selectFigureCandidates({ projectId, rootDir }) {
-  const { workspacePath, files, baselineHashes } = listWorkspaceFilesWithBaseline({ projectId, rootDir });
+  const { workspacePath, files, baselineHashes, unreadPaths } = listWorkspaceFilesWithBaseline({ projectId, rootDir });
+  const dataByDirectory = new Map();
+  // The workspace inventory is sorted. Include unread paths even when the
+  // last snapshot left no local copy, and never read their retained bytes.
+  for (const filePath of [...files, ...unreadPaths]) {
+    const name = path.posix.basename(filePath);
+    if (name.startsWith('.') || name.includes('\\') || !FIGURE_DATA_EXTENSIONS.has(path.posix.extname(name).toLowerCase())) continue;
+    const directory = path.posix.dirname(filePath);
+    if (!dataByDirectory.has(directory)) dataByDirectory.set(directory, { names: [], unavailable: false });
+    const data = dataByDirectory.get(directory);
+    if (unreadPaths.has(filePath)) data.unavailable = true;
+    else data.names.push(name);
+  }
   const candidates = [];
   const skipped = [];
   for (const filePath of files) {
@@ -300,10 +312,17 @@ function selectFigureCandidates({ projectId, rootDir }) {
     const read = readRegularFile(absolute, MAX_FIGURE_SOURCE_BYTES);
     if (!read || !declaresStandaloneClass(read.bytes.toString('utf8'))) continue;
     const whole = read.truncated ? readRegularFile(absolute, MAX_BINARY_FILE_BYTES) : read;
-    if (whole && !whole.truncated && baselineHashes.get(filePath) === sha256(whole.bytes)) continue;
+    const directory = path.posix.dirname(filePath);
+    const data = dataByDirectory.get(directory);
+    if (whole && !whole.truncated && baselineHashes.get(filePath) === sha256(whole.bytes)) {
+      if (!data) continue;
+      data.changed ??= hasChangedFigureData(path.dirname(absolute), directory, data.names, baselineHashes);
+      if (!data.changed) continue;
+    }
     if (read.truncated) skipped.push({ path: filePath, reason: 'source_too_large' });
     else if (!FIGURE_SOURCE_NAME_RE.test(path.posix.basename(filePath))) skipped.push({ path: filePath, reason: 'unsupported_name' });
-    else candidates.push({ path: filePath, workspacePath, absolute, bytes: read.bytes });
+    else if (data?.unavailable) skipped.push({ path: filePath, reason: 'figure_data_unavailable' });
+    else candidates.push({ path: filePath, workspacePath, absolute, bytes: read.bytes, dataNames: data?.names || [] });
   }
   return { candidates, skipped };
 }
@@ -331,7 +350,7 @@ function declaresStandaloneClass(source) {
   return Boolean(match) && match[1].trim() === 'standalone';
 }
 
-async function renderFigure(candidate, { projectId, rootDir, signal, texInstall, runCompiler, timeoutMs }) {
+async function renderFigure(candidate, { projectId, rootDir, signal, texInstall, runCompiler, timeoutMs, deadline }) {
   const sourceName = path.posix.basename(candidate.path);
   const stem = sourceName.slice(0, -'.tex'.length);
   const pdfPath = `${path.posix.dirname(candidate.path)}/${stem}.pdf`;
@@ -341,10 +360,15 @@ async function renderFigure(candidate, { projectId, rootDir, signal, texInstall,
     tempDir = fs.realpathSync(tempDir);
     // The compiler sees only these copies, never the mirror itself.
     fs.writeFileSync(path.join(tempDir, sourceName), candidate.bytes, { flag: 'wx' });
-    // Checked again: the directory is listed for data files only while it is still real.
+    // Recheck the directory before opening any sibling data.
     if (!hasRealParentDirectories(candidate.workspacePath, candidate.path)) return { ok: false, reason: 'unsafe_source', pdfPath, logTail: '' };
-    copyFigureDataFiles(path.dirname(candidate.absolute), tempDir);
-    const result = await runCompiler({ texInstall, tempDir, sourceName, timeoutMs, signal });
+    for (const { name, bytes } of readFigureDataFiles(path.dirname(candidate.absolute), candidate.dataNames)) {
+      fs.writeFileSync(path.join(tempDir, name), bytes, { flag: 'wx' });
+    }
+    if (signal?.aborted) return { aborted: true };
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { skipped: true, reason: 'time_budget' };
+    const result = await runCompiler({ texInstall, tempDir, sourceName, timeoutMs: Math.min(timeoutMs, remaining), signal });
     if (result?.aborted || signal?.aborted) return { aborted: true };
     const failure = reason => ({ ok: false, reason, pdfPath, logTail: readLogTail(tempDir, `${stem}.log`, result?.output) });
     if (result?.outputLimited) return failure('output_limit');
@@ -363,23 +387,33 @@ async function renderFigure(candidate, { projectId, rootDir, signal, texInstall,
   } catch (error) {
     return { ok: false, reason: 'render_error', pdfPath, logTail: redactFigureText(String(error?.message || ''), tempDir) };
   } finally {
-    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+    if (tempDir) {
+      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* cleanup must not replace the outcome */ }
+    }
   }
 }
 
-function copyFigureDataFiles(sourceDir, tempDir) {
-  let copied = 0;
-  const entries = fs.readdirSync(sourceDir, { withFileTypes: true })
-    .filter(entry => entry.isFile() && !entry.name.startsWith('.') && !entry.name.includes('\\')
-      && FIGURE_DATA_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
-    .map(entry => entry.name)
-    .sort();
-  for (const name of entries) {
-    if (copied >= MAX_FIGURE_DATA_FILES) break;
-    const read = readRegularFile(path.join(sourceDir, name), MAX_FIGURE_DATA_FILE_BYTES);
+function hasChangedFigureData(sourceDir, directory, names, baselineHashes) {
+  for (const { name, bytes } of readFigureDataFiles(sourceDir, names)) {
+    if (baselineHashes.get(`${directory}/${name}`) !== sha256(bytes)) return true;
+  }
+  return false;
+}
+
+// Selection and staging use the same bounded set, without retaining data
+// buffers for every directory while the queue waits for the compiler.
+function* readFigureDataFiles(sourceDir, names) {
+  let count = 0;
+  for (const name of names) {
+    if (count >= MAX_FIGURE_DATA_FILES) break;
+    const target = path.join(sourceDir, name);
+    let stat;
+    try { stat = fs.lstatSync(target); } catch { continue; }
+    if (!stat.isFile() || stat.size > MAX_FIGURE_DATA_FILE_BYTES) continue;
+    const read = readRegularFile(target, MAX_FIGURE_DATA_FILE_BYTES);
     if (!read || read.truncated) continue;
-    fs.writeFileSync(path.join(tempDir, name), read.bytes, { flag: 'wx' });
-    copied += 1;
+    yield { name, bytes: read.bytes };
+    count += 1;
   }
 }
 
@@ -407,13 +441,14 @@ function readRegularFile(filePath, maxBytes, { fromEnd = false } = {}) {
   } catch {
     return null;
   } finally {
-    fs.closeSync(descriptor);
+    try { fs.closeSync(descriptor); } catch { /* preserve the read outcome */ }
   }
 }
 
 function readLogTail(tempDir, logName, fallback = '') {
   const read = readRegularFile(path.join(tempDir, logName), 64 * 1024, { fromEnd: true });
-  const text = read ? read.bytes.toString('utf8') : String(fallback || '');
+  const log = read?.bytes.toString('utf8');
+  const text = log?.trim() ? log : String(fallback || '');
   const lines = text.split(/\r\n|\r|\n/);
   // Drop TeX's indented memory statistics so the tail keeps the error lines.
   const stats = lines.findLastIndex(line => line.startsWith('Here is how much of TeX\'s memory you used:'));

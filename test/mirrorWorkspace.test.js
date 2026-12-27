@@ -184,6 +184,7 @@ test('figure rendering compiles private copies of new or changed standalone sour
   const outside = outsideDirectory(context);
   const figure = body => `% \\documentclass{article}\n\\documentclass[tikz]{standalone}\n\\begin{document}${body}\\end{document}\n`;
   const project = { files: [{ path: 'main.tex', content: '\\documentclass{article}' },
+    { path: 'figures/data.csv', content: 'x,y\n1,2\n' },
     { path: 'figures/same.tex', content: figure('same') }, { path: 'figures/edited.tex', content: figure('old') }] };
   const { workspacePath } = await Mirror.syncOverleafToMirror({ ...location, project });
   const write = (file, text) => {
@@ -193,7 +194,6 @@ test('figure rendering compiles private copies of new or changed standalone sour
   write('root.tex', figure('root'));
   write('figures/edited.tex', figure('new'));
   write('figures/article.tex', '% \\documentclass{standalone}\n\\documentclass{article}\n');
-  write('figures/data.csv', 'x,y\n1,2\n');
   write('figures/notes.md', 'not copied');
   for (let index = 0; index < MAX_FIGURES_PER_TURN; index += 1) write(`plots/p${index}.tex`, figure(String(index)));
   if (process.platform !== 'win32') {
