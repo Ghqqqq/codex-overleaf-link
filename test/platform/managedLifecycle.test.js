@@ -85,6 +85,48 @@ function installerWithRename(f, renameSync) {
   return f.loadInstaller({ './managedInstallRecovery': recovery });
 }
 
+for (const name of ['bridge', 'manifest']) {
+  test('first Managed install can retry after a persistent busy ' + name, t => {
+    const f = managedFixture(t);
+    const files = [f.bridge, f.registration.manifestPath];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'previous ' + path.basename(file), { mode: 0o600 });
+    }
+    const busy = name === 'bridge' ? f.bridge : f.registration.manifestPath;
+    const faulty = installerWithRename(f, (source, target) => {
+      if (target === busy) throw Object.assign(new Error('Registration busy'), { code: 'EBUSY' });
+      return fs.renameSync(source, target);
+    });
+    let failure;
+    try { f.install(targetVersion, faulty); } catch (error) { failure = error; }
+    for (const file of files) {
+      assert.equal(fs.readFileSync(file, 'utf8'), 'previous ' + path.basename(file));
+      if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
+    assert.equal(f.install(targetVersion).action, 'installed');
+    assert.equal(failure?.code, 'EBUSY');
+  });
+}
+
+test('first Managed install can retry after a late registration symlink prevents recovery', t => {
+  const f = managedFixture(t);
+  const link = path.join(f.root, 'replacement');
+  const checkLink = linkToUserFile(t, f.root, link);
+  if (!checkLink) return;
+  const faulty = installerWithRename(f, (source, target) => {
+    if (target === f.registration.manifestPath) {
+      fs.renameSync(link, f.bridge);
+      throw new Error('Registration unavailable');
+    }
+    return fs.renameSync(source, target);
+  });
+  assert.throws(() => f.install(targetVersion, faulty), { code: 'managed_install_restore_failed' });
+  checkLink(f.bridge);
+  fs.unlinkSync(f.bridge);
+  assert.equal(f.install(targetVersion).action, 'installed');
+});
+
 test('Managed install atomically replaces regular registration files without modifying their old inodes', async t => {
   const f = managedFixture(t);
   const files = [f.bridge, f.registration.manifestPath];

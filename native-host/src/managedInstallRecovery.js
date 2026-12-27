@@ -63,7 +63,6 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
   let targetExisted = false;
   let snapshots = [];
   let lock = null;
-  let restored = false;
   try {
     lock = acquireInstallLock(nativeRoot);
     existed = fs.existsSync(path.join(nativeRoot, '.codex-overleaf-managed-native.json'));
@@ -97,21 +96,26 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
       for (const snapshot of snapshots) attempt(() => {
         if (snapshot.bytes === null) {
           if (checkInstallFile(snapshot.filename)) fs.unlinkSync(snapshot.filename);
-        } else replaceInstallFile(snapshot.filename, snapshot.bytes, snapshot.mode);
+          return;
+        }
+        // A failed rename can leave the original file intact and still busy.
+        const current = snapshotInstallFile(snapshot.filename);
+        if (current.mode === snapshot.mode && current.bytes?.equals(snapshot.bytes)) return;
+        replaceInstallFile(snapshot.filename, snapshot.bytes, snapshot.mode);
       });
       if (errors.length) throw updateError('managed_install_restore_failed',
         'Managed installation failed and the previous installation could not be fully restored.', { cause: errors[0] });
-      restored = true;
     },
-    finish() {
+    finish({ rollback = false } = {}) {
       let removeEmptyRoot = false;
       try {
-        fs.rmSync(backup, { recursive: true, force: true });
-        if (restored && !existed) {
+        // A successful restore consumes the backup by rename. Retain it if
+        // that failed, even when another part of compensation also failed.
+        if (!rollback) fs.rmSync(backup, { recursive: true, force: true });
+        else if (!existed) {
           assertInstallLock(lock);
-          // The root was created by this install. Keep its mutation lock while
-          // removing our remaining staging/directories, including after all
-          // filesystem and browser-registration compensation has completed.
+          // Clean up our first install under the lock even if restoring an
+          // external registration file or registry value failed.
           for (const name of fs.readdirSync(nativeRoot)) {
             if (name !== 'updates') fs.rmSync(path.join(nativeRoot, name), { recursive: true, force: true });
           }
@@ -130,8 +134,7 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
           catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
         }
       }
-    },
-    release() { if (lock) releaseInstallLock(lock); }
+    }
   };
 }
 

@@ -143,7 +143,7 @@ function installManagedDistribution(options = {}) {
           runRegistry(['add', registration.registryKey, '/ve', '/t', 'REG_SZ', '/d', previousRegistration.registeredManifestPath, '/f']);
         } catch (failure) { failures.push(failure); }
       }
-      try { failures.length ? restorePoint.release() : restorePoint.finish(); }
+      try { restorePoint.finish({ rollback: true }); }
       catch (failure) { failures.push(failure); }
     }
     if (failures.length) throw updateError('managed_install_restore_failed',
