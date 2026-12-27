@@ -4,7 +4,7 @@
 
 ### Added
 
-- Agents can deliver rendered figures in Auto mode. Codex may compile a standalone TikZ/pgfplots source or run a plotting script under a subdirectory such as `figures/`, and the PDF (or a PNG of at most 10 MB) is uploaded to Overleaf with its source after you confirm. On macOS, Antigravity writes a standalone `figures/<name>.tex`, and the Native Host compiles it with sandboxed `pdflatex` (no shell escape) after the turn and uploads the PDF beside the source. Compile output such as a root `main.pdf` or `.aux`/`.log` files is never uploaded.
+- Agents can deliver rendered figures in Auto mode. Codex may compile a standalone TikZ/pgfplots source or run a plotting script under a subdirectory such as `figures/`, and the PDF (or a PNG of at most 10 MB) is uploaded to Overleaf with its source after you confirm. On macOS, Antigravity writes a standalone `figures/<name>.tex`, and the Native Host compiles it with sandboxed `pdflatex` (no shell escape) after the turn and uploads the PDF beside the source after you confirm; a figure re-renders when its source or its data changes. Agents guard each figure reference with `\IfFileExists`, so the document still compiles if a PDF is not rendered or you decline the upload. Figure data that should live in Overleaf uses `.txt`; plotting scripts and other file types stay in the local copy and are listed as not uploaded. Compile output such as a root `main.pdf` or `.aux`/`.log` files is never uploaded.
 - When an edit is skipped because Codex could not confirm that the editor shows the target file, the run's Details and the copied report add an "Identity check" line with the reason, how long Codex waited and whether it reopened the file.
 - The diagnostics export includes a content-free writeback summary: failure codes and stages, identity reasons, editor wait times, save-check attempts and project download timings. File names, messages, IDs and document text are not included.
 
@@ -24,7 +24,7 @@
 
 ### Fixed
 
-- A full `install-managed` now records a stable Node path (for example Homebrew's `opt/node`) for the Native Host bridge instead of a versioned path that a Node upgrade removes.
+- A full `install-managed` now records a stable Node path (for example Homebrew's `opt/node`) for the Native Host bridge instead of a versioned path that a Node upgrade removes, and never a `node` link inside a project's `node_modules`.
 - Large messages to the Native Host are decoded in linear time.
 - Links and file names containing a backslash that an agent creates in the local project copy are reported as unsupported instead of failing the run, and the subagent queue refuses links.
 - A stopped run's sensitive-content check no longer carries into the next run, and background refresh skips the project download while the local copy is fenced off after an interrupted run.

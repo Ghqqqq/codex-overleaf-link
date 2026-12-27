@@ -268,7 +268,8 @@ Network and actual platform timing still require separate acceptance. Directory 
 
 | Local change | Handling in the main Auto chain | Boundary and maintenance entry point |
 |---|---|---|
-| Supported new text file | `write` becomes `create` | New paths are classified by `isTextMirrorPath`; existing text baselines retain their original branch |
+| Supported new text file | `write` becomes `create` | A new path must pass both `isTextMirrorPath` and the page's `ProjectFiles.isTextProjectPath`; existing text baselines retain their original branch |
+| New text-like file the page cannot create (for example `.csv`, `.py`, `.json`) | Added to `unsupportedChanges` with reason `unsupported_non_text_file` and `detail: 'overleaf_text_type_unsupported'` | Keeps a partial write from failing on `invalid_project_path`; the file stays in the local copy |
 | Text rename or move | Destination creation and source deletion are processed separately | Existing deletion confirmation decides only the deletion item. Content may migrate, but preservation of the original entity, comments, and tracked-change identity is not guaranteed. Rejecting deletion may leave two files |
 | Creation or replacement of supported binaries | `binary-create` or `overwrite-binary`, using existing asset confirmation | PDF, PNG, JPG/JPEG, and SVG are accepted, subject also to size limits and generated-artifact filtering |
 | Figure rendered by Native after an Antigravity Auto turn | `<dir>/<name>.pdf` beside a changed standalone `<dir>/<name>.tex` becomes `binary-create` or `overwrite-binary`; the source is an ordinary text `write` | [figureRenderer.renderChangedFigures](../../native-host/src/figureRenderer.js) writes the PDF into the mirror before collection (macOS only; see [Figure rendering](native-execution.md#figure-rendering)). Subdirectory PDFs are not generated-artifact filtered; a failed render leaves only the source change |
