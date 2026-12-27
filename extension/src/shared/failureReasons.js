@@ -229,6 +229,21 @@
       fallbackUserMessage: 'The file was submitted, but its saved content is not yet confirmed.',
       fallbackNextAction: 'Check the file before retrying; matching content will not be uploaded twice.'
     },
+    native_response_payload_exceeds_native_message_limit: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'Nothing was written because the response exceeded the native message size limit.',
+      fallbackNextAction: 'Request fewer changes per turn.'
+    },
+    text_payload_exceeds_native_message_limit: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'This change was not applied because the response exceeded the native message size limit.',
+      fallbackNextAction: 'Request a smaller edit or split the changes across several turns.'
+    },
+    binary_payload_exceeds_native_message_limit: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'This file was not uploaded because the response exceeded the native message size limit.',
+      fallbackNextAction: 'Request fewer files at a time or upload this file directly in Overleaf.'
+    },
     subagent_unfinished_output: {
       stage: 'preflight', severity: 'blocked', defaultRetryable: false,
       fallbackUserMessage: 'A subagent stopped before finishing this file; the main agent must review and adopt it.',

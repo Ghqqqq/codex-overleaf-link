@@ -269,6 +269,34 @@
         userMessage: reason, nextAction } } };
   }
 
+  function buildTransportSkip(change) {
+    const binary = change.reason === 'binary_payload_exceeds_native_message_limit';
+    const type = change.attemptedChangeType && change.attemptedChangeType !== 'write'
+      ? change.attemptedChangeType
+      : binary ? (change.previousExists ? 'overwrite-binary' : 'binary-create')
+      : change.previousExists ? 'edit' : 'create';
+    return {
+      operation: { type, path: change.path },
+      result: { ok: false, code: change.reason, changedDocument: false, terminalState: 'blocked',
+        reason: tr(`failureReason_${change.reason}_user`) }
+    };
+  }
+
+  function buildTransportSkips(changes) {
+    const skipped = changes.filter(change => change.reason === 'text_payload_exceeds_native_message_limit'
+      || change.reason === 'binary_payload_exceeds_native_message_limit').map(buildTransportSkip);
+    const notice = changes.find(change => change.reason === 'native_response_payload_exceeds_native_message_limit');
+    // Named writes are already counted above. An older host may supply only the notice.
+    if (notice && (notice.omittedWriteCount > 0 || (!skipped.length && notice.omittedWriteCount === undefined))) {
+      skipped.push({
+        operation: { type: 'writeback', path: '' },
+        result: { ok: false, code: notice.reason, changedDocument: false, terminalState: 'blocked',
+          omittedWriteCount: notice.omittedWriteCount, reason: tr('failureReason_native_response_payload_exceeds_native_message_limit_user') }
+      });
+    }
+    return skipped;
+  }
+
   async function applySyncChangesToOverleaf(syncChanges = [], project = {}, options = {}) {
     const activeRun = getCurrentRunView?.();
     const saveTarget = { runProjectId: activeRun?.runProjectId || '', runAccountScopeId: activeRun?.runAccountScopeId || getAccountScopeId?.() || '',
@@ -279,11 +307,12 @@
       : getState().requireReviewing === true;
     const assistantMessage = cleanFinalAnswer(options.assistantMessage || getAssistantAnswerForCurrentRun());
     const unsupportedChanges = Array.isArray(options.unsupportedChanges) ? options.unsupportedChanges : [];
-    appendUnsupportedLocalChanges(unsupportedChanges);
-    const withheldOnly = unsupportedChanges.filter(change => ['subagent_unfinished_output', 'subagent_unauthorized_edit', 'selection_scope_violation'].includes(change.reason));
-    if (runMode !== 'ask' && !syncChanges.length && withheldOnly.length) {
-      const skipped = withheldOnly.map(buildWithheldEntry);
-      const hasSelectionViolation = withheldOnly.some(change => change.reason === 'selection_scope_violation');
+    const transportSkips = runMode === 'ask' ? [] : buildTransportSkips(unsupportedChanges);
+    appendUnsupportedLocalChanges(unsupportedChanges, transportSkips);
+    const withheld = unsupportedChanges.filter(change => ['subagent_unfinished_output', 'subagent_unauthorized_edit', 'selection_scope_violation'].includes(change.reason));
+    if (runMode !== 'ask' && !syncChanges.length && withheld.length) {
+      const skipped = [...withheld.map(buildWithheldEntry), ...transportSkips];
+      const hasSelectionViolation = withheld.some(change => change.reason === 'selection_scope_violation');
       const applied = { ok: false, applied: [], skipped };
       appendCompletionReport({ conclusionKey: options.assistantMessageKey || (!assistantMessage ? 'withheld_changes' : undefined), conclusion: assistantMessage || tx('Some generated changes were blocked.', '部分生成的改动已被阻止。'),
         status: 'failed', operations: [], applyResults: [applied], mode: runMode,
@@ -298,7 +327,7 @@
     }
 
     // Guard on the immutable submitted mode, not the mutable panel state.
-    if (options.mode === 'ask' && ((syncChanges || []).length || unsupportedChanges.length)) {
+    if (runMode === 'ask' && ((syncChanges || []).length || unsupportedChanges.length)) {
       appendRunEvent({
         title: tx(
           'Ask mode ignored local file changes. Overleaf was not modified.',
@@ -349,6 +378,9 @@
     }));
     operations = operations.filter(operation => operation.type !== 'move');
     if (additionalSkippedEntries.length) visibleSyncChanges = filterSyncChangesByOperations(syncChanges, operations);
+    // Native withheld these before Page dispatch. Keep them out of the write plan
+    // and carry their results through every exit, including an empty plan.
+    additionalSkippedEntries.push(...transportSkips);
     let skippedFilesForAudit = additionalSkippedEntries;
     let appliedFilesForAudit = [];
     const pathSafety = partitionUnsafeProjectPathOperations(operations);
@@ -373,13 +405,14 @@
       visibleSyncChanges = filterSyncChangesByOperations(syncChanges, operations);
     }
     if (!operations.length) {
+      const applied = { ok: !additionalSkippedEntries.length, applied: [], skipped: additionalSkippedEntries };
       const blockedSettlement = buildSettlement({
         operations: buildSyncApplyOperations(syncChanges, project),
-        applyResult: { ok: additionalSkippedEntries.length === 0, applied: [], skipped: additionalSkippedEntries }
+        applyResult: applied
       });
       const blockedFailure = blockedSettlement
         ? writebackSettlement.projectRunSettlement({ settlement: blockedSettlement.facts }).primaryFailure : undefined;
-      appendRunEvent({
+      if (!transportSkips.length) appendRunEvent({
         title: tx('Codex did not produce file changes that need to sync back to Overleaf.', 'Codex 没有产生需要同步回 Overleaf 的文件改动。'),
         status: 'completed'
       });
@@ -395,34 +428,56 @@
         status: additionalSkippedEntries.length ? 'failed' : runMode === 'ask' ? tr('modeAsk') : 'completed',
         failure: blockedFailure,
         operations: [],
-        applyResults: additionalSkippedEntries.length ? [{ ok: false, applied: [], skipped: additionalSkippedEntries }] : [],
+        applyResults: additionalSkippedEntries.length ? [applied] : [],
         unchangedReason: additionalSkippedEntries.find(item => item?.result?.reason)?.result.reason
           || (assistantMessage ? tx('No file changes need to sync back to Overleaf.', '没有产生需要同步回 Overleaf 的文件改动。') : formatUnsupportedLocalChangeSummary(unsupportedChanges)),
         mode: runMode,
-        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep({ ok: false, applied: [], skipped: additionalSkippedEntries }) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
+        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
       });
       return {
-        summaryLine: assistantMessage || tx('No changes to sync', '没有需要同步的改动'),
+        summaryLine: transportSkips.length ? tr('runOutcomeNotWritten') : assistantMessage || tx('No changes to sync', '没有需要同步的改动'),
+        ...(transportSkips.length ? { applied } : {}),
         hasSkippedOperations: additionalSkippedEntries.length > 0,
         settlement: blockedSettlement,
         audit: buildAuditSummaryFromApply({
           operations: buildSyncApplyOperations(syncChanges, project),
-          applyResults: additionalSkippedEntries.length ? [{ ok: false, applied: [], skipped: additionalSkippedEntries }] : [],
+          applyResults: additionalSkippedEntries.length ? [applied] : [],
           blockedFiles: additionalSkippedEntries.map(item => summarizeOperationForAudit(item.operation, item.result, 'blocked')),
           resultStatus: additionalSkippedEntries.length ? 'blocked' : 'completed'
         })
       };
     }
 
+    async function preserveTransportSkips(work, { mayDispatch = false } = {}) {
+      try {
+        return await work();
+      } catch (error) {
+        // Once the broker owns the request, only an explicit Page client
+        // rejection before dispatch proves that no mutation was sent.
+        const undispatched = !mayDispatch || (error?.requestDispatched === false
+          && error.changedDocument !== true && !error.requestId);
+        if (undispatched && transportSkips.length && !error?.writebackOutcome
+          && (error?.code === 'codex_cancelled' || error?.name === 'AbortError' || error?.cancelled)) {
+          // No Page mutation was sent. Pending siblings have no missing write
+          // results and must not be counted as failed or possibly applied.
+          const applied = { ok: false, applied: [], skipped: transportSkips };
+          error.writebackOutcome = { operations: [], applied, hasSkippedOperations: true,
+            settlement: buildSettlement({ operations: [], applyResult: applied }),
+            audit: buildAuditSummaryFromApply({ applyResults: [applied], resultStatus: 'cancelled' }) };
+        }
+        throw error;
+      }
+    }
+
     const deleteOperations = operations.filter(operation => operation.type === 'delete');
     if (deleteOperations.length) {
-      const approved = await showPluginConfirm({
+      const approved = await preserveTransportSkips(() => showPluginConfirm({
         title: tr('deleteFilePromptTitle'),
         message: tr('deleteFilePromptMessage', { files: formatOperationFiles(deleteOperations) }),
         confirmLabel: tr('deleteFileConfirm'),
         cancelLabel: tr('deleteFileCancel'),
         destructive: true
-      });
+      }));
       if (!approved) {
         additionalSkippedEntries.push(...deleteOperations.map(operation => ({
           operation,
@@ -442,14 +497,15 @@
         status: 'running'
       });
     }
-    const binaryDecision = await confirmBinaryOperations(operations);
+    const binaryDecision = await preserveTransportSkips(() => confirmBinaryOperations(operations));
     operations = binaryDecision.operations;
     additionalSkippedEntries.push(...binaryDecision.skipped);
 
     if (!operations.length) {
+      const applied = { ok: !additionalSkippedEntries.length, applied: [], skipped: additionalSkippedEntries };
       const approvalSettlement = buildSettlement({
         operations: buildSyncApplyOperations(syncChanges, project),
-        applyResult: { ok: additionalSkippedEntries.length === 0, applied: [], skipped: additionalSkippedEntries }
+        applyResult: applied
       });
       const approvalFailure = approvalSettlement
         ? writebackSettlement.projectRunSettlement({ settlement: approvalSettlement.facts }).primaryFailure : undefined;
@@ -462,19 +518,20 @@
         status: additionalSkippedEntries.length ? 'failed' : runMode === 'ask' ? tr('modeAsk') : 'completed',
         failure: approvalFailure,
         operations: [],
-        applyResults: additionalSkippedEntries.length ? [{ ok: false, applied: [], skipped: additionalSkippedEntries }] : [],
+        applyResults: additionalSkippedEntries.length ? [applied] : [],
         unchangedReason: additionalSkippedEntries.find(item => item?.result?.reason)?.result.reason
           || tx('No approved file changes remain to sync back to Overleaf.', '没有剩余已确认的文件改动需要同步回 Overleaf。'),
         mode: runMode,
-        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep({ ok: false, applied: [], skipped: additionalSkippedEntries }) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
+        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
       });
       return {
         summaryLine: tx('No changes applied', '没有应用改动'),
+        ...(transportSkips.length ? { applied } : {}),
         hasSkippedOperations: additionalSkippedEntries.length > 0,
         settlement: approvalSettlement,
         audit: buildAuditSummaryFromApply({
           operations: buildSyncApplyOperations(syncChanges, project),
-          applyResults: additionalSkippedEntries.length ? [{ ok: false, applied: [], skipped: additionalSkippedEntries }] : [],
+          applyResults: additionalSkippedEntries.length ? [applied] : [],
           blockedFiles: additionalSkippedEntries
             .filter(item => item.result?.code === 'governance_blocked')
             .map(item => summarizeOperationForAudit(item.operation, item.result, 'blocked')),
@@ -484,9 +541,9 @@
     }
 
     appendOperationsPreview(operations, tx('Sync local Codex changes to Overleaf', '同步本地 Codex 改动到 Overleaf'));
-    const reviewing = await ensureReviewingBeforeWrite(operations, { requireReviewing: runRequireReviewing });
+    const reviewing = await preserveTransportSkips(() => ensureReviewingBeforeWrite(operations, { requireReviewing: runRequireReviewing }));
     if (!reviewing.ok) {
-      const blocked = buildReviewingBlockedApplyResult(operations, reviewing);
+      const blocked = buildReviewingBlockedApplyResult(operations, reviewing, transportSkips);
       appendApplyResult(blocked);
       appendCompletionReport({ conclusionKey: 'reviewing_unavailable',
         conclusion: reviewing.code === 'reviewing_unavailable' ? tr('failureReason_reviewing_unavailable_user') : tx(
@@ -508,6 +565,7 @@
           '已阻止写入：未确认 Overleaf Reviewing/Track Changes'
         ),
         hasSkippedOperations: true,
+        ...(transportSkips.length ? { applied: blocked } : {}),
         settlement: buildSettlement({ operations, applyResult: blocked }),
         audit: buildAuditSummaryFromApply({
           operations,
@@ -525,9 +583,9 @@
       status: 'running',
       activity: { v: 1, kind: 'sync', id: writebackActivityId, state: 'running', paths: operations.map(operation => operation.path).filter(Boolean) }
     });
-    await stageWritebackRecovery?.(operations, saveTarget, runRequireReviewing, project);
-    const applied = operations.length
-      ? mergeApplyResultSkipped(await assetTransferBroker.applyOperations({
+    await preserveTransportSkips(() => stageWritebackRecovery?.(operations, saveTarget, runRequireReviewing, project));
+    const pageResult = operations.length
+      ? await preserveTransportSkips(() => assetTransferBroker.applyOperations({
         operations,
         baseFiles: project?.files || [],
         requireReviewing: runRequireReviewing,
@@ -537,10 +595,12 @@
         // against `_ide.project._id` before any mutation.
         runProjectId: getCurrentRunView()?.runProjectId || '',
         retryCreates: options.retryCreates === true
-      }), additionalSkippedEntries)
-      : mergeApplyResultSkipped({ ok: true, applied: [], skipped: [] }, additionalSkippedEntries);
-    const hasConfirmedApplyResult = hasApplyResultEntries(applied);
-    for (const change of unsupportedChanges.filter(item => ['subagent_unfinished_output', 'subagent_unauthorized_edit', 'selection_scope_violation'].includes(item.reason))) {
+      }), { mayDispatch: true })
+      : { ok: true, applied: [], skipped: [] };
+    // A local skip cannot confirm that a sibling sent to Page received a reply.
+    const applied = mergeApplyResultSkipped(pageResult, additionalSkippedEntries);
+    const hasConfirmedApplyResult = hasApplyResultEntries(transportSkips.length ? pageResult : applied);
+    for (const change of withheld) {
       applied.skipped.push(buildWithheldEntry(change));
       applied.ok = false;
     }
@@ -587,6 +647,11 @@
       // check their save state. Carry the same evidence into the cancelled report.
       error.writebackOutcome = { operations, applied, saveVerification,
         settlement: buildSettlement({ operations, applyResult: applied, saveVerification, mirror: { state: 'unknown' } }) };
+      if (transportSkips.length) {
+        error.writebackOutcome.audit = buildAuditSummaryFromApply({
+          operations, applyResults: [applied], resultStatus: 'cancelled', saveVerification
+        });
+      }
       // Fence the Page cache now; bound the Native wait so an unanswered
       // invalidation cannot strand the next run or recovery behind the barrier.
       trackWritebackMirror(invalidateWritebackMirror(saveTarget, {
@@ -915,13 +980,17 @@
     return writebackController.mergeVerifiedAppliedFiles(freshProject, originalProject, applied);
   }
 
-  function appendUnsupportedLocalChanges(changes = []) {
+  function appendUnsupportedLocalChanges(changes = [], transportSkips = []) {
     if (!changes.length) {
       return;
     }
+    // Whole-response fallback has no Page plan to emit the final sync counts.
+    const omitted = transportSkips.find(entry => entry.result.omittedWriteCount > 0)?.result.omittedWriteCount;
     appendRunEvent({
       title: formatUnsupportedLocalChangeSummary(changes),
-      status: 'completed'
+      status: transportSkips.length ? 'warning' : 'completed',
+      ...(omitted ? { activity: { v: 1, kind: 'sync', state: 'warning', written: 0,
+        skipped: transportSkips.length - 1 + omitted } } : {})
     });
   }
 

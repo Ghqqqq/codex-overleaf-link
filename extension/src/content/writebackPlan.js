@@ -197,7 +197,12 @@
         appliedFiles.push(summarizeOperationForAudit(item.operation, item.result, 'applied'));
       }
       for (const item of getSkippedEntries(result)) {
-        skippedFiles.push(summarizeOperationForAudit(item.operation, item.result, 'skipped'));
+        const skipped = summarizeOperationForAudit(item.operation, item.result, 'skipped');
+        if (item.result?.code === 'native_response_payload_exceeds_native_message_limit'
+          && Number.isSafeInteger(item.result.omittedWriteCount) && item.result.omittedWriteCount > 0) {
+          skipped.omittedWriteCount = item.result.omittedWriteCount;
+        }
+        skippedFiles.push(skipped);
       }
     }
     return {

@@ -213,9 +213,16 @@
       return '';
     }
     const isEnglish = locale === 'en';
-    const visibleChanges = changes.slice(0, 5);
+    const notice = changes.find(change => change.reason === 'native_response_payload_exceeds_native_message_limit');
+    const files = notice ? changes.filter(change => change !== notice) : changes;
+    if (notice?.omittedWriteCount === 0 && !files.length) {
+      return isEnglish
+        ? 'The response exceeded the native message size limit. There were no pending file changes.'
+        : '本轮返回的数据超过了本地消息大小限制。没有待写入的文件改动。';
+    }
+    const visibleChanges = files.slice(0, 5);
     const lines = [
-      isEnglish
+      notice ? formatUnsupportedLocalChangeReason(notice, locale) : isEnglish
         ? 'Codex generated these local files, but the extension did not sync them back to Overleaf:'
         : 'Codex 在本地生成了这些文件，但插件没有同步回 Overleaf：',
       ...visibleChanges.map(change => {
@@ -224,8 +231,8 @@
         return isEnglish ? `- ${path}: ${reason}` : `- ${path}：${reason}`;
       })
     ];
-    if (changes.length > visibleChanges.length) {
-      const hiddenCount = changes.length - visibleChanges.length;
+    const hiddenCount = files.length - visibleChanges.length + (notice?.omittedWriteCount || 0);
+    if (hiddenCount > 0) {
       lines.push(isEnglish
         ? `${hiddenCount} more file${hiddenCount === 1 ? '' : 's'} not shown.`
         : `另外 ${hiddenCount} 个文件未显示。`);
@@ -263,6 +270,16 @@
       return isEnglish
         ? 'Non-text file; automatic writeback is not supported yet.'
         : '非文本文件，暂不支持自动写回。';
+    }
+    if (reason === 'native_response_payload_exceeds_native_message_limit') {
+      return isEnglish
+        ? 'Nothing was written because the response exceeded the native message size limit.'
+        : '本轮返回的数据超过了本地消息大小限制，未向 Overleaf 写入任何改动。';
+    }
+    if (reason === 'text_payload_exceeds_native_message_limit') {
+      return isEnglish
+        ? 'This change was not applied because the response exceeded the native message size limit.'
+        : '本轮返回的数据超过了本地消息大小限制，这项修改未写入 Overleaf。';
     }
     if (reason === 'binary_payload_exceeds_native_message_limit') {
       return formatBinaryPayloadLimitReason(change, locale);

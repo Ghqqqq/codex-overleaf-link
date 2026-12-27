@@ -90,6 +90,27 @@
     return { added, removed };
   }
 
+  // Truncated previews carry no add/remove rows. Count touched lines on
+  // each side of the patches, counting two edits on the same line once.
+  function countPatchLines(change) {
+    if (!Array.isArray(change.patches) || !change.patches.length) return null;
+    function touchedLines(field, source) {
+      let count = 0, offset = 0, last = -1;
+      for (const patch of change.patches) {
+        const text = patch[field] || '';
+        const start = patch.from + offset;
+        if (text.length) {
+          if (last < 0 || typeof source !== 'string' || source.slice(last, start).includes('\n')) count++;
+          for (let i = 0; i < text.length - 1; i++) if (text[i] === '\n') count++;
+          last = start + text.length - 1;
+        }
+        if (field === 'insert') offset += text.length - (patch.to - patch.from);
+      }
+      return count;
+    }
+    return { added: touchedLines('insert', change.content), removed: touchedLines('expected', change.previousContent) };
+  }
+
   function render(changes, { document: doc = globalThis.document, tx = en => en } = {}) {
     const make = (tag, className, text) => {
       const el = doc.createElement(tag);
@@ -106,13 +127,16 @@
       const summary = make('summary', 'run-written-file-sum');
       const name = make('span', 'run-written-file-name', change.path.split('/').pop());
       name.title = change.path;
-      const { added, removed } = countLines(change.diff);
+      const lineCounts = change.diff.some(hunk => hunk?.truncated) ? countPatchLines(change) : countLines(change.diff);
       summary.append(name);
       if (change.path.includes('/')) summary.append(make('span', 'run-written-file-dir', change.path.slice(0, change.path.lastIndexOf('/'))));
-      const counts = make('span', 'run-written-file-counts');
-      counts.append(make('span', 'run-written-add', '+' + added), make('span', 'run-written-del', '−' + removed));
-      counts.setAttribute('aria-label', tx(`${added} lines added, ${removed} removed`, `新增 ${added} 行，删除 ${removed} 行`));
-      summary.append(counts);
+      if (lineCounts) {
+        const { added, removed } = lineCounts;
+        const counts = make('span', 'run-written-file-counts');
+        counts.append(make('span', 'run-written-add', '+' + added), make('span', 'run-written-del', '−' + removed));
+        counts.setAttribute('aria-label', tx(`${added} lines added, ${removed} removed`, `新增 ${added} 行，删除 ${removed} 行`));
+        summary.append(counts);
+      }
       file.append(summary);
       // Lazy body: thesis chapters produce long diffs, so build on first open.
       file.addEventListener('toggle', () => {
@@ -121,7 +145,8 @@
         const body = make('div', 'run-written-body');
         for (const hunk of change.diff) {
           if (hunk?.truncated) {
-            body.append(make('div', 'run-written-row run-written-note', String(hunk.lines?.[0]?.text || '')));
+            body.append(make('div', 'run-written-row run-written-note', hunk.lines?.[0]?.text
+              || tx('The change was applied. The preview is too large to display.', '改动已写入。预览过大，无法显示。')));
             continue;
           }
           const head = make('div', 'run-written-hunk', tx(`Line ${hunk?.startB ?? '?'}`, `第 ${hunk?.startB ?? '?'} 行`));
@@ -148,5 +173,5 @@
     return list;
   }
 
-  return { render, diffWords, buildRows, countLines };
+  return { render, diffWords, buildRows, countLines, countPatchLines };
 });

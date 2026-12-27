@@ -1,10 +1,10 @@
 (function initCodexOverleafDiffReviewPanel(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./reviewHunks'));
+    module.exports = factory(require('./reviewHunks'), require('./writtenChangesView'));
   } else {
-    root.CodexOverleafModuleRegistry.define('DiffReviewPanel', ['ReviewHunks'], factory);
+    root.CodexOverleafModuleRegistry.define('DiffReviewPanel', ['ReviewHunks', 'WrittenChangesView'], factory);
   }
-})(typeof window !== 'undefined' ? window : globalThis, function diffReviewPanelFactory(ReviewHunks) {
+})(typeof window !== 'undefined' ? window : globalThis, function diffReviewPanelFactory(ReviewHunks, WrittenChangesView) {
   'use strict';
 
   const MAX_INITIAL_REVIEW_HUNKS = 20;
@@ -504,6 +504,12 @@
 
       function getReviewDisplayHunk(change, diffHunks, fileModel, hunkIndex) {
         const diffHunk = diffHunks[hunkIndex] || { lines: [] };
+        if (diffHunk.truncated && !diffHunk.lines?.length) {
+          const counts = WrittenChangesView.countPatchLines(change);
+          const message = tr(readonly ? 'diffWrittenPreviewTooLarge' : 'diffPreviewTooLarge');
+          const text = counts ? `${message} (+${counts.added} −${counts.removed})` : message;
+          return { ...diffHunk, lines: [{ type: 'context', text }] };
+        }
         if (!fileModel?.reviewable) {
           return diffHunk;
         }

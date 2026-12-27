@@ -1568,7 +1568,8 @@
     const applied = applyResults.flatMap(result => getApplyResultEntries(result, 'applied'));
     const alreadyPresent = applied.filter(item => item?.result?.alreadyPresent === true || item?.result?.changedDocument === false);
     const writtenCount = applied.length - alreadyPresent.length;
-    const skippedCount = countApplyResultEntries(applyResults, 'skipped');
+    const skippedCount = applyResults.flatMap(result => getApplyResultEntries(result, 'skipped'))
+      .reduce((count, entry) => count + (omittedNativeWriteCount(entry?.result) || 1), 0);
     const translatedError = input.errorMessage ? translateRawError(input.errorMessage, { mode: input.mode, locale, code: input.failure?.code,
       providerId: input.providerId, threadId: input.threadId, brand: input.brand,
       codexReturned: input.conclusionKey === 'error:post_processing' }) : null;
@@ -2128,9 +2129,10 @@
     return Array.isArray(entries) ? entries : [];
   }
 
-  function countApplyResultEntries(applyResults, key) {
-    return normalizeApplyResults(applyResults)
-      .reduce((sum, result) => sum + getApplyResultEntries(result, key).length, 0);
+  function omittedNativeWriteCount(result) {
+    return result?.code === 'native_response_payload_exceeds_native_message_limit'
+      && Number.isSafeInteger(result.omittedWriteCount) && result.omittedWriteCount > 0
+      ? result.omittedWriteCount : 0;
   }
 
   function collectAppliedOperations(applyResults) {
@@ -2225,6 +2227,13 @@
     const labels = OPERATION_LABELS[locale] || OPERATION_LABELS.zh;
     const label = labels[operation.type] || operation.type || textFor(locale, '处理', 'process');
     const result = item?.result || {};
+    if (result.code === 'native_response_payload_exceeds_native_message_limit') {
+      const count = omittedNativeWriteCount(result);
+      const heading = count
+        ? textFor(locale, `有 ${count} 项写入未列出文件名`, `File names omitted for ${count} skipped write${count === 1 ? '' : 's'}`)
+        : textFor(locale, '写入未完成', 'Writeback incomplete');
+      return `${heading}\n${formatFailureBlockForResult(result, operation, locale) || result.reason}`;
+    }
     const filePath = operation.path || operation.from || operation.to || (
       result?.failure?.stage === 'write' || result?.code === 'editor_project_id_unavailable' || result?.code === 'aborted_project_changed'
         ? textFor(locale, '写入流程', 'writeback process')
