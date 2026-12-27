@@ -9,6 +9,7 @@
 
   const SETTLEMENT_FACTS_MAX_BYTES = 32 * 1024;
   const SESSION_SETTLEMENT_DETAIL_MAX_BYTES = 512 * 1024;
+  const DIAGNOSTIC_ELAPSED_MS_MAX = 24 * 60 * 60 * 1000;
   const RECOVERY_FIELDS = Object.freeze([
     'appliedOperations', 'undoOperations', 'undoBaseFiles', 'undoTrackedChanges',
     'undoExpectedFiles', 'undoStatus', 'interruptedDraft'
@@ -34,6 +35,12 @@
       facts.compaction = normalizeCompaction(value.compaction);
     }
     if (estimateBytes(facts) <= maxBytes) return facts;
+    // Diagnostic copies go first, so every existing field compacts exactly as
+    // it did before they existed.
+    if (facts.failures.some(failure => failure.diagnostic)) {
+      facts.failures = facts.failures.map(withoutFailureDiagnostic);
+      if (estimateBytes(facts) <= maxBytes) return facts;
+    }
 
     const files = facts.fileSettlements;
     files.sort((left, right) => importance(left) - importance(right)
@@ -202,7 +209,7 @@
 
   function normalizeFailures(value) {
     return (Array.isArray(value) ? value : []).filter(item => item && typeof item === 'object')
-      .map(item => ({
+      .map(item => withFailureDiagnostic({
         code: text(item.code).slice(0, 120),
         stage: text(item.stage).slice(0, 40),
         severity: text(item.severity).slice(0, 40),
@@ -217,7 +224,40 @@
           && item.changedDocument !== true && item.mayHaveMutated !== true && item.evidence.writeStarted !== true
           ? { evidence: { originalCode: 'native_untracked_undo_pending_changes' } } : {}),
         terminalState: normalizeTerminalState(item.terminalState)
-      }));
+      }, item));
+  }
+
+  // Diagnostics-only copy of allowlisted failure evidence for the exported
+  // writeback summary. `evidence` keeps its narrow semantic role above; no
+  // settlement decision reads `diagnostic`. Re-compaction reads the stored copy.
+  function withFailureDiagnostic(failure, item) {
+    const diagnostic = {};
+    for (const source of [item.diagnostic, item.evidence]) {
+      if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+      for (const key of ['writeStarted', 'reopenAttempted']) {
+        if (typeof source[key] === 'boolean') diagnostic[key] = source[key];
+      }
+      if (typeof source.elapsedMs === 'number' && Number.isFinite(source.elapsedMs) && source.elapsedMs >= 0) {
+        diagnostic.elapsedMs = Math.min(Math.floor(source.elapsedMs), DIAGNOSTIC_ELAPSED_MS_MAX);
+      }
+      for (const key of ['identityReason', 'firstIdentityReason', 'identityState', 'predecessorCode', 'originalCode']) {
+        if (isCodeToken(source[key])) diagnostic[key] = source[key];
+      }
+    }
+    return Object.keys(diagnostic).length ? { ...failure, diagnostic } : failure;
+  }
+
+  function withoutFailureDiagnostic(failure) {
+    const { diagnostic, ...rest } = failure;
+    return rest;
+  }
+
+  // Same rule as AuditRecords' export tokens: a letter, then letters, digits,
+  // `_` or `-`. No `.` or `:` (file names, hosts, ports, URNs), and no run of
+  // 16+ hex characters or UUID anywhere (prefixed document or project IDs).
+  function isCodeToken(value) {
+    return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value) && !/[a-f0-9]{16}/i.test(value)
+      && !/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i.test(value);
   }
 
   function normalizeDocumentEffect(value) {

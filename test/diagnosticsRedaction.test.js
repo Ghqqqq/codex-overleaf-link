@@ -10,6 +10,8 @@ const PathRedaction = require('../extension/src/shared/pathRedaction');
 const DiagnosticsExport = require('../extension/src/content/diagnosticsExport');
 const Db = require('../extension/src/shared/storageDb');
 const State = require('../extension/src/shared/sessionState');
+const WritebackSettlement = require('../extension/src/shared/writebackSettlement');
+const SettlementFacts = require('../extension/src/shared/settlementFacts');
 
 class CaptureBlob {
   static last;
@@ -439,4 +441,277 @@ test('diagnostics omit stale hydration and unowned recovered runs while preservi
   assert.deepEqual(bundle.recentRuns, []);
   assert.deepEqual(bundle.run, {});
   assert.equal(toast, 'diagnosticsExportWithoutHistory');
+});
+
+test('diagnostics export summarizes writeback skips, save checks and ZIP timings without content or identifiers', async () => {
+  const projectId = '65f0c0ffee0123456789abcd';
+  const docId = '65f0d0cdeadbeef012345678';
+  const secretPath = 'chapters/secret-name.tex';
+  const documentText = '\\section{Hidden Results} The confidential finding is 42.';
+  const fileContent = 'CONFIDENTIAL-FILE-BODY';
+  const email = 'alice.writer@example.edu';
+  const zipUrl = `https://www.overleaf.com/project/${projectId}/download/zip?codex_save_check=1`;
+  const operations = [
+    { type: 'edit', path: secretPath, docId, patches: [{ from: 0, to: 4, text: documentText }] },
+    { type: 'edit', path: 'sections/intro.tex', patches: [{ from: 0, to: 0, text: documentText }] },
+    { type: 'create', path: 'appendix/refs.bib', content: fileContent }
+  ];
+  const identityFailure = {
+    code: 'document_identity_mismatch', stage: 'preflight', severity: 'blocked', retryable: true, nextAction: 'Retry.',
+    userMessage: `User-visible sentence about ${secretPath}`, technicalMessage: `Technical detail for ${docId}`,
+    file: secretPath, operationType: 'edit', changedDocument: false,
+    evidence: { writeStarted: false, identityReason: 'doc_id_changed', identityState: 'mismatch', elapsedMs: 1834,
+      reopenAttempted: true, docId, projectId, matchedPath: secretPath, text: documentText,
+      originalReason: `Reason mentioning ${email}`, originalCode: secretPath, predecessorCode: docId }
+  };
+  const uploadMessage = `Upload of ${fileContent} failed`;
+  const applied = { ok: false,
+    applied: [{ operation: operations[1], result: { ok: true, verified: true, verifiedContent: documentText } }],
+    skipped: [
+      { operation: operations[0], result: { ok: false, code: identityFailure.code, reason: identityFailure.userMessage,
+        failure: identityFailure } },
+      { operation: operations[2], result: { ok: false, code: 'write_operation_failed', reason: uploadMessage,
+        failure: { code: 'write_operation_failed', stage: 'write', severity: 'error', retryable: true, nextAction: 'Retry.',
+          userMessage: uploadMessage, file: 'appendix/refs.bib', operationType: 'create', changedDocument: false } } }
+    ] };
+  const zipTiming = { totalMs: 30412, timeoutBudgetMs: 30000, attempts: [
+    { endpoint: zipUrl, error: `${zipUrl} failed: Overleaf ZIP download timed out`, timeToHeadersMs: 812, elapsedMs: 30002 },
+    { endpoint: `https://www.overleaf.com/download/project/${projectId}`, status: 200, elapsedMs: 410.7,
+      timeToHeadersMs: 90, downloadMs: 300, extractMs: 20, bytes: 48213 }
+  ] };
+  // WritebackController.confirmPostWriteSave result without positive save
+  // evidence; ZIP timings use snapshotRouter's `zipTiming` name when recorded.
+  const saveVerification = { ok: false, state: 'unknown_timeout', signal: 'unavailable',
+    reason: `Save reason sentence for ${email}`, recoveryReason: 'server_content_mismatch', zipTiming,
+    attempts: [
+      { attempt: 1, result: 'snapshot_unavailable', reason: `GET ${zipUrl} failed`, elapsedMs: 30002, zipTiming },
+      { attempt: 2, result: 'server_content_mismatch', path: secretPath }
+    ] };
+  const record = {
+    errorCode: '',
+    appliedOperations: [{ type: 'edit', path: 'sections/intro.tex', content: documentText }],
+    retryWriteback: { operations: [operations[2]] },
+    saveCheck: { files: [{ path: 'sections/intro.tex', content: fileContent }] },
+    events: [
+      { kind: 'activity', title: 'Overleaf writeback returned its result.', status: 'warning',
+        activity: { v: 1, kind: 'sync', state: 'warning', paths: [secretPath], written: 1, skipped: 2 } },
+      { kind: 'technical', title: 'Post-write save confirmation', status: 'info', detail: saveVerification },
+      { kind: 'report', title: 'Task report', status: 'failed', detail: documentText,
+        failure: WritebackSettlement.selectPrimaryFailure(WritebackSettlement.collectFailuresFromResult(applied)) }
+    ]
+  };
+  Object.assign(record, WritebackSettlement.applySettlementTransition(record,
+    WritebackSettlement.settle({ operations, applyResult: applied, saveVerification })));
+  const { serialized, bundle } = await exportBundle({
+    mirror: { status: 'ready' },
+    runOverrides: record,
+    auditOverrides: { saveVerification: { status: 'ok' } }
+  });
+
+  for (const leaked of [projectId, docId, 'secret-name', 'sections/intro.tex', 'refs.bib', 'Hidden Results',
+    'confidential finding', fileContent, 'alice.writer', 'example.edu', 'overleaf.com', 'download/zip',
+    'User-visible sentence', 'Technical detail', 'Reason mentioning', 'Save reason sentence', 'Upload of']) {
+    assert.equal(serialized.includes(leaked), false, `bundle leaked ${leaked}`);
+  }
+  const writeback = bundle.run.writeback;
+  assert.deepEqual(bundle.recentRuns[0].writeback, writeback);
+  assert.equal(writeback.appliedCount, 1);
+  assert.equal(writeback.skippedCount, 2);
+  assert.equal(writeback.evidence.applied, 'partial');
+  assert.deepEqual(writeback.skipped.map(item => [item.code, item.stage, item.opType, item.fileExt, item.retryable,
+    item.changedDocument]), [
+    ['document_identity_mismatch', 'preflight', 'edit', 'tex', true, false],
+    ['write_operation_failed', 'write', 'create', 'bib', true, false]
+  ]);
+  assert.deepEqual(writeback.skipped[0].evidence, { writeStarted: false, reopenAttempted: true, elapsedMs: 1834,
+    identityReason: 'doc_id_changed', identityState: 'mismatch' });
+  for (const item of writeback.skipped) {
+    assert.deepEqual(writeback.files[item.fileIndex].failureCodes, [item.code]);
+  }
+  assert.deepEqual([writeback.retryOperationCount, writeback.saveCheckFileCount], [1, 1]);
+  const zip = { totalMs: 30412, timeoutBudgetMs: 30000, attempts: [
+    { endpoint: 'project-download-zip', timeToHeadersMs: 812, elapsedMs: 30002, errorCategory: 'timeout' },
+    { endpoint: 'download-project', status: 200, elapsedMs: 410, timeToHeadersMs: 90, downloadMs: 300, extractMs: 20,
+      bytes: 48213 }
+  ] };
+  assert.deepEqual(writeback.saveVerification, { ok: false, state: 'unknown_timeout', signal: 'unavailable',
+    recoveryReason: 'server_content_mismatch', attempts: [
+      { attempt: 1, result: 'snapshot_unavailable', elapsedMs: 30002, zip },
+      { attempt: 2, result: 'server_content_mismatch' }
+    ] });
+  assert.deepEqual(writeback.zip, zip);
+});
+
+test('writeback diagnostics are omitted without writeback evidence and capped for large runs', () => {
+  const plain = AuditRecords.buildDiagnosticBundle({ run: { id: 'ask-run', status: 'completed',
+    events: [{ kind: 'report', title: 'Task report', status: 'completed' }] } });
+  assert.equal('writeback' in plain.run, false);
+
+  const day = 24 * 60 * 60 * 1000;
+  const failures = Array.from({ length: 60 }, (_, index) => ({ code: 'write_operation_failed', stage: 'write',
+    retryable: true, changedDocument: false, file: `chapters/part-${index}.tex`, operationType: 'edit' }));
+  const fileSettlements = failures.map(failure => ({ path: failure.file, applied: 'failed', failureCodes: [failure.code] }));
+  const attempts = Array.from({ length: 15 }, (_, index) => ({ attempt: index + 1, result: 'snapshot_unavailable',
+    elapsedMs: 1e12 }));
+  const zipAttempts = Array.from({ length: 12 }, () => ({ endpoint: 'https://host/project/abc/download/zip',
+    elapsedMs: Infinity, bytes: -1 }));
+  const { writeback } = AuditRecords.buildDiagnosticBundle({ run: { id: 'large-run',
+    settlement: { failures, fileSettlements, compaction: { omittedFailures: 5 } },
+    events: [{ kind: 'technical', title: 'Post-write save confirmation', status: 'info',
+      detail: { ok: false, state: 'unknown_timeout', attempts, zipTiming: { totalMs: 1e15, attempts: zipAttempts } } }]
+  } }).run;
+  assert.deepEqual([writeback.skipped.length, writeback.skippedTruncated, writeback.skippedOmittedCount,
+    writeback.skippedCount], [50, true, 15, 65]);
+  assert.deepEqual([writeback.files.length, writeback.filesTruncated, writeback.filesOmittedCount], [50, true, 10]);
+  const save = writeback.saveVerification;
+  assert.deepEqual([save.attempts.length, save.attemptsTruncated, save.attempts[0].elapsedMs], [10, true, day]);
+  assert.deepEqual([writeback.zip.attempts.length, writeback.zip.attemptsTruncated, writeback.zip.totalMs], [10, true, day]);
+  assert.deepEqual(writeback.zip.attempts[0], { endpoint: 'project-download-zip' });
+});
+
+test('settlement facts keep a token-only diagnostic copy of every failure for export', () => {
+  const docId = '65f0d0cdeadbeef012345678';
+  const identityFailure = (path, evidence) => ({ code: 'document_identity_mismatch', stage: 'preflight', severity: 'blocked',
+    retryable: true, nextAction: 'Retry.', userMessage: `Could not confirm ${path}`, file: path, operationType: 'edit',
+    changedDocument: false, evidence });
+  const operations = [{ type: 'edit', path: 'chapters/one.tex' }, { type: 'edit', path: 'chapters/two.tex' }];
+  const skipped = [
+    identityFailure('chapters/one.tex', { writeStarted: false, reopenAttempted: true, elapsedMs: 1834.9,
+      identityReason: 'doc_id_changed', firstIdentityReason: 'editor_not_ready', identityState: 'mismatch', docId,
+      matchedPath: 'chapters/secret-name.tex' }),
+    identityFailure('chapters/two.tex', { writeStarted: false, reopenAttempted: false, elapsedMs: 9e12,
+      identityReason: 'editor_identity_unavailable', identityState: 'unavailable',
+      firstIdentityReason: 'Waiting for chapters/secret-name.tex', predecessorCode: 'chapters/secret-name.tex',
+      originalCode: 'Overleaf showed a different document' })
+  ].map((failure, index) => ({ operation: operations[index], result: { ok: false, code: failure.code, failure } }));
+  const record = { id: 'identity-run', events: [] };
+  Object.assign(record, WritebackSettlement.applySettlementTransition(record,
+    WritebackSettlement.settle({ operations, applyResult: { ok: false, applied: [], skipped } })));
+
+  const day = 24 * 60 * 60 * 1000;
+  assert.deepEqual(record.settlement.failures.map(failure => failure.diagnostic), [
+    { writeStarted: false, reopenAttempted: true, elapsedMs: 1834, identityReason: 'doc_id_changed',
+      firstIdentityReason: 'editor_not_ready', identityState: 'mismatch' },
+    { writeStarted: false, reopenAttempted: false, elapsedMs: day, identityReason: 'editor_identity_unavailable',
+      identityState: 'unavailable' }
+  ]);
+  assert.equal(record.settlement.failures.some(failure => 'evidence' in failure), false);
+  const stored = JSON.stringify(record.settlement);
+  for (const leaked of [docId, 'secret-name', 'Waiting for', 'different document']) {
+    assert.equal(stored.includes(leaked), false, `settlement kept ${leaked}`);
+  }
+  // Reload and storage re-run compaction on the stored facts.
+  assert.deepEqual(SettlementFacts.compactSettlementFacts(record.settlement), record.settlement);
+  const { writeback } = AuditRecords.buildDiagnosticBundle({ run: record }).run;
+  assert.deepEqual(writeback.skipped.map(item => [item.code, item.evidence.identityReason,
+    item.evidence.firstIdentityReason, item.evidence.elapsedMs]), [
+    ['document_identity_mismatch', 'doc_id_changed', 'editor_not_ready', 1834],
+    ['document_identity_mismatch', 'editor_identity_unavailable', undefined, day]
+  ]);
+
+  // The narrow semantic `evidence` copy is unchanged beside the diagnostic one.
+  const [pendingUndo] = SettlementFacts.compactSettlementFacts({ failures: [{ code: 'undo_operation_failed', stage: 'undo',
+    severity: 'error', changedDocument: false,
+    evidence: { originalCode: 'native_untracked_undo_pending_changes', writeStarted: false } }] }).failures;
+  assert.deepEqual(pendingUndo.evidence, { originalCode: 'native_untracked_undo_pending_changes' });
+  assert.deepEqual(pendingUndo.diagnostic, { writeStarted: false, originalCode: 'native_untracked_undo_pending_changes' });
+});
+
+test('settlement compaction drops failure diagnostics before any existing field', () => {
+  const settlement = count => ({
+    documentEffect: 'unchanged',
+    evidence: { applied: 'none', readBack: 'unavailable' },
+    capturedAt: '2026-12-27T00:00:00.000Z',
+    fileSettlements: Array.from({ length: count }, (_, index) => ({ path: `chapters/part-${index}.tex`, applied: 'failed',
+      readBack: 'unavailable', failureCodes: ['document_identity_mismatch'] })),
+    failures: Array.from({ length: count }, (_, index) => ({ code: 'document_identity_mismatch', stage: 'preflight',
+      severity: 'blocked', retryable: true, userMessage: 'm'.repeat(600), nextAction: 'n'.repeat(400),
+      file: `chapters/part-${index}.tex`, operationType: 'edit', changedDocument: false,
+      evidence: { writeStarted: false, reopenAttempted: true, elapsedMs: 1000 + index, identityReason: 'doc_id_changed',
+        identityState: 'mismatch' } }))
+  });
+  const withoutEvidence = value => ({ ...value, failures: value.failures.map(({ evidence, ...failure }) => failure) });
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+
+  const large = settlement(80);
+  const compacted = SettlementFacts.compactSettlementFacts(large);
+  assert.ok(bytes(compacted) <= SettlementFacts.SETTLEMENT_FACTS_MAX_BYTES);
+  assert.deepEqual(compacted, SettlementFacts.compactSettlementFacts(withoutEvidence(large)));
+  assert.equal(compacted.failures.length, 80);
+  assert.ok(compacted.failures.every(failure => failure.code === 'document_identity_mismatch' && failure.file
+    && failure.stage === 'preflight' && !('diagnostic' in failure)));
+
+  const small = settlement(3);
+  assert.ok(SettlementFacts.compactSettlementFacts(small).failures.every(failure => failure.diagnostic));
+  const plain = SettlementFacts.compactSettlementFacts(withoutEvidence(small));
+  // A budget that fits only without diagnostics drops them and nothing else.
+  assert.deepEqual(SettlementFacts.compactSettlementFacts(small, bytes(plain)), plain);
+  assert.equal(plain.compaction, undefined);
+  assert.equal(plain.fileSettlements.length, 3);
+});
+
+test('writeback diagnostics drop path-, host- and ID-shaped values and categorize free-text save reasons', () => {
+  const hostile = ['secret-name.tex', 'secret-name.tex:42', 'doc_65f0d0cdeadbeef012345678',
+    'run-123e4567-e89b-12d3-a456-426614174000', 'www.overleaf.com:443', 'paper.2026', 'notes.confidential', '10.0.0.5:8080'];
+  const evidence = value => Object.fromEntries(['identityReason', 'firstIdentityReason', 'identityState', 'predecessorCode',
+    'originalCode'].map(key => [key, value]));
+  const stored = SettlementFacts.compactSettlementFacts({ failures: hostile.map(value => ({ code: 'document_identity_mismatch',
+    stage: 'preflight', severity: 'blocked', file: 'chapters/one.tex', operationType: 'edit', evidence: evidence(value) })) });
+  assert.equal(stored.failures.some(failure => 'diagnostic' in failure), false);
+
+  const save = (recoveryReason, results) => ({ kind: 'technical', title: 'Post-write save confirmation', status: 'info',
+    detail: { ok: false, state: 'unknown_timeout', signal: 'www.overleaf.com:443', source: 'doc_65f0d0cdeadbeef012345678',
+      recoveryReason, attempts: results.map((result, index) => ({ attempt: index + 1, result })),
+      zipTiming: { attempts: [...hostile, 'custom-zip-label'].map(endpoint => ({ endpoint, code: endpoint, elapsedMs: 5 })) } } });
+  const run = { id: 'hostile-run',
+    settlement: { documentEffect: 'www.overleaf.com:443', evidence: { applied: 'secret-name.tex', saved: 'paper.2026' },
+      failures: hostile.map(value => ({ code: value, stage: value, severity: value, operationType: value, terminalState: value,
+        file: 'chapters/one.tex', retryable: true, diagnostic: evidence(value), evidence: evidence(value) })),
+      fileSettlements: hostile.map((value, index) => ({ path: `chapters/${index}.tex`, applied: value, readBack: value,
+        failureCodes: [value] })) },
+    events: [save('NetworkError', ['Overleaf ZIP download timed out after 30000ms', 'NetworkError', 'server_content_mismatch'])]
+  };
+  const { writeback } = AuditRecords.buildDiagnosticBundle({ run }).run;
+  const serialized = JSON.stringify(writeback);
+  for (const value of hostile) {
+    assert.equal(serialized.includes(value), false, `exported ${value}`);
+  }
+  assert.deepEqual(writeback.skipped, hostile.map((_, index) => ({ index, fileExt: 'tex', retryable: true })));
+  assert.deepEqual(writeback.files, hostile.map((_, index) => ({ index, fileExt: 'tex' })));
+  assert.equal('documentEffect' in writeback || 'evidence' in writeback, false);
+  assert.deepEqual(writeback.saveVerification, { ok: false, state: 'unknown_timeout', recoveryReasonCategory: 'error',
+    attempts: [
+      { attempt: 1, resultCategory: 'timeout' },
+      { attempt: 2, resultCategory: 'error' },
+      { attempt: 3, result: 'server_content_mismatch' }
+    ] });
+  assert.deepEqual(writeback.zip, { attempts: [...hostile, 'custom-zip-label'].map(() => ({ endpoint: 'other', elapsedMs: 5 })) });
+
+  const timedOut = AuditRecords.buildDiagnosticBundle({ run: { id: 'timeout-run',
+    events: [save('Overleaf ZIP download timed out after 30000ms', [])] } }).run.writeback.saveVerification;
+  assert.equal(timedOut.recoveryReasonCategory, 'timeout');
+  assert.equal('recoveryReason' in timedOut, false);
+});
+
+test('writeback evidence keeps each failure\'s own diagnostic and uses run-event evidence only as a fallback', () => {
+  const failure = (diagnostic, evidence) => ({ code: 'document_identity_mismatch', stage: 'preflight', severity: 'blocked',
+    retryable: true, changedDocument: false, file: 'chapters/same.tex', operationType: 'edit', diagnostic, evidence });
+  const run = { id: 'same-file-run',
+    settlement: { failures: [
+      failure({ writeStarted: false, elapsedMs: 120, identityReason: 'navigation_conflict' }),
+      failure({ writeStarted: false, elapsedMs: 480, identityReason: 'identity_ambiguous' },
+        { identityReason: 'Invalid file path', firstIdentityReason: 'doc_65f0d0cdeadbeef012345678', elapsedMs: -1 })
+    ] },
+    events: [{ kind: 'report', title: 'Task report', status: 'failed', failure: { code: 'document_identity_mismatch',
+      operationType: 'edit', file: 'chapters/same.tex', evidence: { writeStarted: true, elapsedMs: 9999,
+        identityReason: 'target_changed', firstIdentityReason: 'fallback_text_match', identityState: 'fallback',
+        reopenAttempted: 'yes' } } }]
+  };
+  const { skipped } = AuditRecords.buildDiagnosticBundle({ run }).run.writeback;
+  assert.deepEqual(skipped.map(item => item.evidence), [
+    { writeStarted: false, elapsedMs: 120, identityReason: 'navigation_conflict',
+      firstIdentityReason: 'fallback_text_match', identityState: 'fallback' },
+    { writeStarted: false, elapsedMs: 480, identityReason: 'identity_ambiguous',
+      firstIdentityReason: 'fallback_text_match', identityState: 'fallback' }
+  ]);
 });
