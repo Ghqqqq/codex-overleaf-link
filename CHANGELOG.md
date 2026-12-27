@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.8.3 - Unreleased
+
+### Changed
+
+- When an Auto response is too large to send back from the Native Host, Codex first shrinks the change previews, largest first, before holding back any edit. A file whose preview was shrunk stays in the review list with its added and removed line counts and a note that the preview is too large to display; you can still accept or reject the whole file, and Undo still works.
+
+### Fixed
+
+- Auto no longer reports "completed, 0 skipped" when edits were held back because the response was too large. Each held-back edit is listed by file with the size limit in the run report, the finished card, the copied report and the audit record; a very large batch names up to 32 files and counts the rest. A run whose oversized response held back no edits, for example one that only produced build artifacts, still completes normally.
+- Unchanged EPS, GIF and other binary files that Codex cannot sync are no longer listed as local changes after every turn.
+- Saving a draft in one Overleaf tab no longer resets the auto-recompile setting or the panel width that you changed in another tab. Only ticking the checkbox, dragging the panel edge or double-clicking it to reset saves these settings. A narrow window no longer saves its squeezed width, and a click on the panel edge without dragging saves nothing.
+
 ## v2.8.2 - 2026-12-27
 
 ### Added
