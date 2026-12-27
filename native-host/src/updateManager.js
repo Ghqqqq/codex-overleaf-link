@@ -1139,7 +1139,11 @@ function recoverAndReadStatus(context, params = {}) {
     journal = readJournal(context);
   }
   if (journal?.state === 'superseded') cleanupStage(journal.stageRoot);
-  if (journal?.state === 'committed' && journal.committedEvidence && alignedVersion === journal.targetVersion) {
+  // A rollback can stop after the manifest names the source while the active
+  // pointer still names the target. Verify the committed files whenever either
+  // side names the target, so status cannot report this state as settled.
+  if (journal?.state === 'committed' && journal.committedEvidence && (alignedVersion === journal.targetVersion
+    || readVersionPointer(context.nativeRoot, 'active-version') === journal.targetVersion)) {
     const observed = readManagedRuntimeEvidence(context, journal.targetVersion);
     if (sameRuntimeEvidence(journal.committedEvidence, observed)) {
       if (journal.bootstrapMigration) BootstrapUpdate.assertBootstrapConfirmation(context, journal,

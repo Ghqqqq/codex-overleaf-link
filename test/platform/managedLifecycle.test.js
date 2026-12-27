@@ -281,6 +281,25 @@ test('a post-move manifest rename failure returns an update error until Managed 
   assert.equal(repaired.reinstalledPair.nativeVersion, targetVersion);
 });
 
+test('a failed active-version rename after the source manifest returns an update error until Managed repair', async t => {
+  const { f, manifest, params } = await committedUpdate(t);
+  const pointer = path.join(f.context.nativeRoot, 'active-version');
+  const faulty = loadWithFs('native-host/src/updateManager.js', { ...fs, renameSync(from, to) {
+    if (to === pointer) throw new Error('Pointer rename failed');
+    return fs.renameSync(from, to);
+  } });
+  assert.throws(() => faulty.rollbackUpdate(f.context, params), /Pointer rename failed/);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).version, sourceVersion);
+  assert.equal(fs.readFileSync(pointer, 'utf8').trim(), targetVersion);
+  const status = await pingInstalled(f, 'update.status');
+  assert.equal(status.ok, false);
+  assert.equal(status.error.code, 'update_rollback_source_unavailable');
+  f.install(targetVersion);
+  const repaired = (await pingInstalled(f, 'update.status')).result;
+  assert.equal(repaired.installedAligned, true);
+  assert.equal(repaired.transaction.state, 'superseded');
+});
+
 test('a full Managed downgrade after a committed update reports the lower version as aligned', async t => {
   const { f } = await committedUpdate(t);
   f.install(sourceVersion);
