@@ -21,6 +21,20 @@
   const URL_QUERY_SECRET_PATTERN = /([?&#](?:amp;)?(?:x-amz-security-token|x-amz-credential|x-amz-signature|x-goog-signature|refresh_token|client_secret|access_token|api[_-]?key|signature|password|id_token|apikey|token|auth|key|sig)=)(?:\[REDACTED_SECRET\](?=[&#\s)\]`"'<>]|$)|[^&#\s)\]`"'<>]+)/gi;
   const SECRET_KEY_VALUE_PATTERN = /\b(refresh_token|client_secret|access_token|api[_-]?key|id_token|apikey|token|password|passwd|secret)\b(\s*[:=]\s*)(?:\[REDACTED_SECRET\](?=[\s,;&#)\]"'<>]|$)|["']?[^"'\s,;]+["']?)/gi;
   const CONTENT_LIKE_KEY_PATTERN = /^(stdout|stderr|output|commandOutput|raw|compileLog|diff|fullDiff|content|fileBody|text|body|message|prompt|task)$/i;
+  const WRITEBACK_SKIPPED_LIMIT = 50;
+  const WRITEBACK_ATTEMPT_LIMIT = 10;
+  const DIAGNOSTIC_MS_LIMIT = 24 * 60 * 60 * 1000;
+  const DIAGNOSTIC_COUNT_LIMIT = 1000000;
+  const DIAGNOSTIC_BYTES_LIMIT = 64 * 1024 * 1024 * 1024;
+  // Closed sets produced by WritebackController.matchSavedWritebackSnapshot,
+  // confirmPostWriteSave and the orchestrator's cancelled save check. Anything
+  // else in these fields can be an exception message and exports as a category.
+  const SAVE_MATCH_REASONS = ['authoritative_snapshot_unavailable', 'expected_content_unavailable',
+    'server_content_mismatch', 'server_binary_unavailable', 'binary_digest_unavailable'];
+  const SAVE_RECOVERY_REASONS = new Set([...SAVE_MATCH_REASONS, 'codex_cancelled']);
+  const SAVE_ATTEMPT_RESULTS = new Set([...SAVE_MATCH_REASONS, 'matched', 'snapshot_unavailable']);
+  const FAILURE_EVIDENCE_TOKEN_FIELDS = ['identityReason', 'firstIdentityReason', 'identityState', 'predecessorCode',
+    'originalCode'];
 
   function buildAuditDraftRecord(input = {}) {
     const now = new Date().toISOString();
@@ -297,6 +311,7 @@
       trackedChangeCaptures: captures.slice(0, 20).map(summarizeTrackedCapture),
       errorCode: redactSecretLikeText(stringField(run.errorCode)),
       errorCategory: categorizeError(run.errorCode || run.message || run.error),
+      writeback: summarizeWriteback(run),
       events: (Array.isArray(run.events) ? run.events : []).map(event => removeEmptyFields({
         titlePreview: summarizeRedactedPreview(event.title),
         status: redactSecretLikeText(stringField(event.status)),
@@ -362,6 +377,213 @@
         sourceReason: diagnosticToken(diagnostics.sourceReason)
       })
     });
+  }
+
+  // Writeback proof for one run: settlement facts, the latest sync counts and
+  // the latest post-write save confirmation. Strings survive only as machine
+  // code tokens; file paths become a per-run index plus an extension, and
+  // messages, reasons, IDs, URLs and document text are never read.
+  function summarizeWriteback(run) {
+    const settlement = [run.settlement, run.settlementFacts].find(isPlainObject);
+    const events = (Array.isArray(run.events) ? run.events : []).filter(isPlainObject);
+    const syncSeen = events.some(event => event.activity?.kind === 'sync');
+    const sync = lastMatch(events, event => event.activity?.kind === 'sync'
+      && (Number.isSafeInteger(event.activity.written) || Number.isSafeInteger(event.activity.skipped)))?.activity;
+    const save = lastMatch(events, event => event.kind === 'technical' && isSaveVerificationDetail(event.detail))?.detail;
+    if (!settlement && !syncSeen && !save) return undefined;
+    const failures = (Array.isArray(settlement?.failures) ? settlement.failures
+      : [settlement?.primaryFailure]).filter(isPlainObject);
+    const omitted = boundedInteger(settlement?.compaction?.omittedFailures, DIAGNOSTIC_COUNT_LIMIT) || 0;
+    const hidden = Math.max(0, failures.length - WRITEBACK_SKIPPED_LIMIT) + omitted;
+    const files = (Array.isArray(settlement?.fileSettlements) ? settlement.fileSettlements : []).filter(isPlainObject);
+    const omittedFiles = Object.values(isPlainObject(settlement?.compaction?.omittedFileSettlements)
+      ? settlement.compaction.omittedFileSettlements : {})
+      .reduce((total, value) => total + (boundedInteger(value, DIAGNOSTIC_COUNT_LIMIT) || 0), 0);
+    const hiddenFiles = Math.max(0, files.length - WRITEBACK_SKIPPED_LIMIT) + omittedFiles;
+    // Paths stay inside this function: they only link failures to file entries.
+    const fileIndex = new Map(files.slice(0, WRITEBACK_SKIPPED_LIMIT).map((file, index) => [normalizeKeyPart(file.path), index]));
+    const eventEvidence = new Map();
+    for (const event of events) {
+      if (isPlainObject(event.failure?.evidence)) eventEvidence.set(failureKey(event.failure), event.failure.evidence);
+    }
+    return removeEmptySummaryFields({
+      appliedCount: boundedInteger(sync?.written, DIAGNOSTIC_COUNT_LIMIT),
+      skippedCount: boundedInteger(sync?.skipped, DIAGNOSTIC_COUNT_LIMIT)
+        ?? (settlement ? Math.min(failures.length + omitted, DIAGNOSTIC_COUNT_LIMIT) : undefined),
+      documentEffect: codeToken(settlement?.documentEffect),
+      evidence: summarizeTokenFields(settlement?.evidence, ['applied', 'readBack', 'saved', 'mirrored', 'compiled', 'settled']),
+      skipped: failures.slice(0, WRITEBACK_SKIPPED_LIMIT).map((failure, index) => summarizeWritebackFailure(
+        failure, index, fileIndex.get(normalizeKeyPart(failure.file)), eventEvidence.get(failureKey(failure)))),
+      skippedTruncated: hidden > 0 ? true : undefined,
+      skippedOmittedCount: hidden > 0 ? Math.min(hidden, DIAGNOSTIC_COUNT_LIMIT) : undefined,
+      files: files.slice(0, WRITEBACK_SKIPPED_LIMIT).map((file, index) => removeEmptySummaryFields({
+        index,
+        fileExt: fileExtension(file.path),
+        ...summarizeTokenFields(file, ['applied', 'documentEffect', 'readBack', 'recoveryKind']),
+        failureCodes: (Array.isArray(file.failureCodes) ? file.failureCodes : []).map(codeToken).filter(Boolean)
+          .slice(0, WRITEBACK_ATTEMPT_LIMIT)
+      })),
+      filesTruncated: hiddenFiles > 0 ? true : undefined,
+      filesOmittedCount: hiddenFiles > 0 ? Math.min(hiddenFiles, DIAGNOSTIC_COUNT_LIMIT) : undefined,
+      retryOperationCount: Array.isArray(run.retryWriteback?.operations)
+        ? boundedInteger(run.retryWriteback.operations.length, DIAGNOSTIC_COUNT_LIMIT) : undefined,
+      saveCheckFileCount: Array.isArray(run.saveCheck?.files)
+        ? boundedInteger(run.saveCheck.files.length, DIAGNOSTIC_COUNT_LIMIT) : undefined,
+      saveConfirmed: stringField(run.saveConfirmedAt) ? true : undefined,
+      saveVerification: save ? summarizeSaveVerification(save) : undefined,
+      zip: summarizeZipTiming(save?.zipTiming)
+    });
+  }
+
+  function summarizeWritebackFailure(failure, index, fileIndex, eventEvidence) {
+    return removeEmptySummaryFields({
+      index,
+      fileIndex,
+      opType: codeToken(failure.operationType),
+      fileExt: fileExtension(failure.file),
+      code: codeToken(failure.code),
+      stage: codeToken(failure.stage),
+      severity: codeToken(failure.severity),
+      retryable: typeof failure.retryable === 'boolean' ? failure.retryable : undefined,
+      changedDocument: typeof failure.changedDocument === 'boolean' ? failure.changedDocument : undefined,
+      mayHaveMutated: failure.mayHaveMutated === true ? true : undefined,
+      terminalState: codeToken(failure.terminalState),
+      // A run event failure matches by code, operation type and file, so it
+      // can belong to a sibling failure on the same file: it only fills gaps.
+      // The settlement's token-only `diagnostic` copy wins over raw `evidence`.
+      evidence: summarizeFailureEvidence([eventEvidence, failure.evidence, failure.diagnostic])
+    });
+  }
+
+  // Each source is validated on its own, in ascending precedence; an invalid
+  // or missing value never erases a valid one from a lower-precedence source.
+  function summarizeFailureEvidence(sources) {
+    const result = {};
+    for (const source of sources) {
+      if (!isPlainObject(source)) continue;
+      for (const key of ['writeStarted', 'reopenAttempted']) {
+        if (typeof source[key] === 'boolean') result[key] = source[key];
+      }
+      const elapsedMs = boundedInteger(source.elapsedMs, DIAGNOSTIC_MS_LIMIT);
+      if (elapsedMs !== undefined) result.elapsedMs = elapsedMs;
+      Object.assign(result, summarizeTokenFields(source, FAILURE_EVIDENCE_TOKEN_FIELDS));
+    }
+    return result;
+  }
+
+  // Values outside a closed set export only as an error category.
+  function summarizeClosedCode(key, value, allowed) {
+    if (typeof value !== 'string' || !value) return {};
+    if (allowed.has(value)) return { [key]: value };
+    const category = categorizeError(value);
+    return category ? { [key + 'Category']: category } : {};
+  }
+
+  function isSaveVerificationDetail(detail) {
+    return isPlainObject(detail) && typeof detail.state === 'string' && (Array.isArray(detail.attempts)
+      || typeof detail.signal === 'string' || typeof detail.source === 'string');
+  }
+
+  function summarizeSaveVerification(value) {
+    const attempts = (Array.isArray(value.attempts) ? value.attempts : []).filter(isPlainObject);
+    return removeEmptySummaryFields({
+      ok: typeof value.ok === 'boolean' ? value.ok : undefined,
+      ...summarizeTokenFields(value, ['state', 'signal', 'source']),
+      recovered: typeof value.recovered === 'boolean' ? value.recovered : undefined,
+      ...summarizeClosedCode('recoveryReason', value.recoveryReason, SAVE_RECOVERY_REASONS),
+      primary: summarizeTokenFields(value.primary, ['state', 'signal']),
+      attempts: attempts.slice(0, WRITEBACK_ATTEMPT_LIMIT).map(attempt => removeEmptySummaryFields({
+        attempt: boundedInteger(attempt.attempt, DIAGNOSTIC_COUNT_LIMIT),
+        ...summarizeClosedCode('result', attempt.result, SAVE_ATTEMPT_RESULTS),
+        ...summarizeIntegerFields(attempt, ['elapsedMs', 'waitMs', 'pauseMs'], DIAGNOSTIC_MS_LIMIT),
+        zip: summarizeZipTiming(attempt.zipTiming)
+      })),
+      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT ? true : undefined
+    });
+  }
+
+  // Shape of snapshotRouter's ZIP `diagnostics` (exposed as `zipTiming`).
+  function summarizeZipTiming(value) {
+    if (!isPlainObject(value)) return undefined;
+    const attempts = (Array.isArray(value.attempts) ? value.attempts : []).filter(isPlainObject);
+    return removeEmptySummaryFields({
+      ...summarizeIntegerFields(value, ['totalMs', 'timeoutBudgetMs'], DIAGNOSTIC_MS_LIMIT),
+      attempts: attempts.slice(0, WRITEBACK_ATTEMPT_LIMIT).map(attempt => removeEmptySummaryFields({
+        endpoint: zipEndpointCategory(attempt.endpoint),
+        status: boundedInteger(attempt.status, 999),
+        ...summarizeIntegerFields(attempt, ['elapsedMs', 'timeToHeadersMs', 'downloadMs', 'extractMs'], DIAGNOSTIC_MS_LIMIT),
+        bytes: boundedInteger(attempt.bytes, DIAGNOSTIC_BYTES_LIMIT),
+        errorCategory: categorizeError(attempt.error)
+      })),
+      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT ? true : undefined
+    });
+  }
+
+  // ZIP endpoints are URLs containing the project ID; export only one of three
+  // fixed kinds, never text derived from the input.
+  function zipEndpointCategory(value) {
+    const text = stringField(value);
+    if (!text) return undefined;
+    if (/\/project\/[^/?#]+\/download\/zip(?:[/?#]|$)/i.test(text)) return 'project-download-zip';
+    if (/\/download\/project\/[^/?#]+(?:[/?#]|$)/i.test(text)) return 'download-project';
+    return 'other';
+  }
+
+  // A code token is a short machine identifier: a letter, then letters, digits,
+  // `_` or `-`. No `.` or `:` (file names, hosts, ports, URNs), and no run of
+  // 16+ hex characters or UUID anywhere (prefixed document or project IDs).
+  function codeToken(value) {
+    return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/i.test(value) && !/[a-f0-9]{16}/i.test(value)
+      && !/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/i.test(value) ? value : undefined;
+  }
+
+  function summarizeTokenFields(value, keys) {
+    const result = {};
+    for (const key of keys) {
+      const token = isPlainObject(value) ? codeToken(value[key]) : undefined;
+      if (token) result[key] = token;
+    }
+    return result;
+  }
+
+  function summarizeIntegerFields(value, keys, max) {
+    const result = {};
+    for (const key of keys) {
+      const number = boundedInteger(value[key], max);
+      if (number !== undefined) result[key] = number;
+    }
+    return result;
+  }
+
+  function boundedInteger(value, max) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? Math.min(Math.floor(value), max) : undefined;
+  }
+
+  function fileExtension(value) {
+    const name = stringField(value).replace(/\\/g, '/').split('/').pop();
+    const dot = name.lastIndexOf('.');
+    const extension = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+    return /^[a-z0-9]{1,8}$/.test(extension) ? extension : undefined;
+  }
+
+  function failureKey(failure) {
+    return [failure.code, failure.operationType, failure.file].map(normalizeKeyPart).join('\n');
+  }
+
+  function normalizeKeyPart(value) {
+    return stringField(value).trim().replace(/\\/g, '/');
+  }
+
+  function lastMatch(items, predicate) {
+    for (let index = items.length - 1; index >= 0; index--) {
+      if (predicate(items[index])) return items[index];
+    }
+    return undefined;
+  }
+
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
   }
 
   function summarizeGovernance(rules = {}) {
