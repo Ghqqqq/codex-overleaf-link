@@ -21,7 +21,7 @@ const {
 const { queryWindowsNativeHostRegistration } = require('./nativeHostRegistration');
 const { buildRuntimeFileManifest } = require('./runtimeInstaller');
 const { BOOTSTRAP_PROTOCOL, parseSemver, updateError } = require('./updateTrust');
-const { createInstallRestorePoint } = require('./managedInstallRecovery');
+const { checkInstallFile, createInstallRestorePoint, replaceInstallFile } = require('./managedInstallRecovery');
 const { settleReinstalledUpdate } = require('./updateManager');
 
 const MANAGED_BY = 'codex-overleaf-link';
@@ -53,6 +53,12 @@ function installManagedDistribution(options = {}) {
   assertManagedChildRoot(extensionRoot, managedRoot, platformPath, 'extension');
   assertManagedChildRoot(nativeRoot, managedRoot, platformPath, 'native');
 
+  // These user-level destinations are separate from the checked Managed tree.
+  const registration = getNativeHostRegistrationTarget({ platform, browser, env });
+  const bridgePath = getDefaultBridgePath({ platform, browser, env });
+  checkInstallFile(bridgePath);
+  checkInstallFile(registration.manifestPath);
+
   const parent = path.dirname(path.resolve(extensionRoot));
   fs.mkdirSync(parent, { recursive: true });
   const unique = process.pid + '-' + Date.now() + '-' + Math.random().toString(16).slice(2);
@@ -81,8 +87,6 @@ function installManagedDistribution(options = {}) {
   let extensionRollbackCreated = false;
   let restorePoint;
   let previousTransaction;
-  const registration = getNativeHostRegistrationTarget({ platform, browser, env });
-  const bridgePath = getDefaultBridgePath({ platform, browser, env });
   let previousRegistration = null;
   let registrationAttempted = false;
   try {
@@ -111,7 +115,8 @@ function installManagedDistribution(options = {}) {
     installManagedNativeVersion({ packageRoot, nativeRoot, version, releaseRef, releaseChannel,
       allowUnmarkedRoot: !restorePoint.nativeExisted });
     installManagedNativeRegistration({
-      browser,
+      bridgePath,
+      target: registration,
       env,
       extensionId,
       managedRoot,
@@ -261,8 +266,7 @@ function installManagedNativeVersion({ packageRoot, nativeRoot, version, release
   }, null, 2) + '\n', 'utf8');
 }
 
-function installManagedNativeRegistration({ browser, env, extensionId, managedRoot, nativeRoot, platform, onRegistryMutation }) {
-  const bridgePath = getDefaultBridgePath({ platform, browser, env });
+function installManagedNativeRegistration({ bridgePath, target, env, extensionId, managedRoot, nativeRoot, platform, onRegistryMutation }) {
   const platformPath = platform === 'win32' ? path.win32 : path.posix;
   const bootstrapEntry = platformPath.join(nativeRoot, 'bootstrap', 'launcher.js');
   const bridge = buildLauncher({
@@ -271,16 +275,9 @@ function installManagedNativeRegistration({ browser, env, extensionId, managedRo
     bridgeEntryPath: bootstrapEntry,
     agentPath: bootstrapEntry
   });
-  fs.mkdirSync(platformPath.dirname(bridgePath), { recursive: true });
-  fs.writeFileSync(bridgePath, bridge, 'utf8');
-  if (platform !== 'win32') {
-    fs.chmodSync(bridgePath, 0o755);
-  }
-
-  const target = getNativeHostRegistrationTarget({ platform, browser, env });
   const manifest = buildHostManifest({ extensionId, extensionIds: [extensionId], bridgePath, platform });
-  fs.mkdirSync(platformPath.dirname(target.manifestPath), { recursive: true });
-  fs.writeFileSync(target.manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  replaceInstallFile(bridgePath, bridge, platform === 'win32' ? undefined : 0o755);
+  replaceInstallFile(target.manifestPath, JSON.stringify(manifest, null, 2) + '\n');
   if (target.kind === 'registry') {
     onRegistryMutation?.();
     runRegistry(['add', target.registryKey, '/ve', '/t', 'REG_SZ', '/d', target.manifestPath, '/f']);
