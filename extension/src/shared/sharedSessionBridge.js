@@ -19,6 +19,7 @@
     const chromeApi = environment.chrome;
     const clientId = environment.crypto?.randomUUID?.() || 'page-' + Date.now() + '-' + Math.random();
     const migrations = new Map(), baselines = new Map(), heldLocks = new Map();
+    const sessionProvenance = new Map();
     const serializedBaselines = new WeakMap();
     let legacy, wrapped;
     function enabled() {
@@ -47,12 +48,19 @@
       if (!response?.ok)
         throw failure(response?.error?.code || 'shared_store_unavailable',
           response?.error?.message || 'Shared history is unavailable. Reload the extension and this page.');
+      // Reads and write receipts establish existence even when the visible
+      // merge baseline must stay unchanged (including reads inside a lock).
+      const rows = method === 'get' ? [response.result] : method === 'list' ? response.result.records
+        : ['put', 'put-compressed', 'import'].includes(method) ? response.result : [];
+      for (const row of rows) {
+        if (row?.id && row.accountScopeId === value.accountScopeId) sessionProvenance.set(cacheKey(value, row.id), 'stored');
+      }
       return response.result;
     }
 
     // Live ports own the locks. Worker/page termination releases them without
     // allowing a stale client to silently fall back to an origin-local lock.
-    async function acquire(kind, value, work, onLost) {
+    async function acquire(kind, value, work, { onLost, readOnly } = {}) {
       assertScope(value);
       const key = lockKey(kind, value), port = chromeApi.runtime.connect({ name: LOCK_PORT });
       let timer, heartbeat, released = false, lock = null, rejectGrant;
@@ -63,7 +71,9 @@
           if (message?.type !== 'granted' || lock || released) return;
           clearTimeout(timer);
           lock = { token: message.token, deadlineAt: message.deadlineAt, lost: false };
-          heldLocks.set(key, lock);
+          // A local discard's absence check has no nested writes. Other
+          // same-page writers must queue behind it instead of borrowing it.
+          if (!readOnly) heldLocks.set(key, lock);
           resolve();
         });
         port.onDisconnect.addListener(() => {
@@ -140,10 +150,10 @@
       await migrations.get(account);
       assertScope(value);
     }
-    async function withLock(kind, input, work) {
+    async function withLock(kind, input, work, options) {
       const value = capture(input.projectId, input.accountScopeId);
       await migrate(value); // Before acquiring either lock: no migration/lock cycle.
-      return acquire(kind, value, work);
+      return acquire(kind, value, work, options);
     }
     async function withWrite(value, work) {
       await migrate(value);
@@ -179,8 +189,10 @@
     function adopt(records) {
       const value = capture();
       for (const record of records) {
-        if (record.accountScopeId === value.accountScopeId)
+        if (record.accountScopeId === value.accountScopeId) {
+          sessionProvenance.set(cacheKey(value, record.id), 'stored');
           baselines.set(cacheKey(value, record.id), clean(record));
+        }
       }
     }
     function hasLocalChanges(session) {
@@ -188,7 +200,20 @@
       return Boolean(base && (session.updatedAt !== base.updatedAt || session.task !== base.task
         || JSON.stringify(ChatQuotes.normalizeList(session.chatQuotes)) !== JSON.stringify(ChatQuotes.normalizeList(base.chatQuotes))));
     }
-    function wasStored(id) { return baselines.has(cacheKey(capture(), id)); }
+    function wasStored(id) { return sessionProvenance.get(cacheKey(capture(), id)) === 'stored'; }
+    async function discardUnstoredSession(id, expectedScope) {
+      // Queue behind earlier snapshots. A first write that landed during
+      // confirmation is a change, not permission to delete the new row.
+      return withLock('state', expectedScope, async assertOwner => {
+        expectedScope.assertCurrent();
+        const latest = await get(id, { adopt: false });
+        assertOwner();
+        expectedScope.assertCurrent();
+        if (latest !== null || wasStored(id))
+          throw failure('shared_session_conflict', 'The session changed during confirmation.');
+        sessionProvenance.set(cacheKey(expectedScope, id), 'discarded');
+      }, { readOnly: true });
+    }
     function matchesBaseline(record) {
       const base = baselines.get(cacheKey(capture(record.projectId, record.accountScopeId), record.id));
       if (!base || base.projectId !== record.projectId || record.updatedAt !== base.updatedAt || record.task !== base.task) return false;
@@ -225,6 +250,10 @@
       if (records.some(record => record.projectId !== value.projectId || record.accountScopeId !== value.accountScopeId))
         throw failure('shared_store_scope_mismatch', 'A session batch must belong to one account and project.');
       return withWrite(value, async () => {
+        // A page snapshot can have been captured before a local-only discard
+        // and queued behind its final absence check. Keep unrelated rows.
+        records = records.filter(record => sessionProvenance.get(cacheKey(value, record.id)) !== 'discarded');
+        if (!records.length) return [];
         const entries = records.map(record => {
           let base = record[BASE] || baselines.get(cacheKey(value, record.id)) || null;
           const receipt = options.reviewReceipts?.find(saved => saved.id === record.id
@@ -407,7 +436,7 @@
         sharedSessionsEnabled: enabled,
         withSharedReviewLock: async (input, work) => {
           const value = { ...capture(input.projectId, input.accountScopeId), runId: input.runId };
-          return acquire('review', value, work, input.onLost);
+          return acquire('review', value, work, { onLost: input.onLost });
         },
         hasSharedReviewOwner: input => request('review-owner', capture(input.projectId, input.accountScopeId), { runId: input.runId }),
         withSharedLock: withLock,
@@ -416,6 +445,7 @@
         hasUnpersistedSharedSession: hasLocalChanges,
         matchesSharedSessionBaseline: matchesBaseline,
         wasSharedSessionStored: wasStored,
+        discardUnstoredSession,
         putSessionReviewState
       });
       return wrapped;

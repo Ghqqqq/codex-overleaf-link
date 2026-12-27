@@ -28,6 +28,7 @@
       tx,
       StorageDb,
       getScope,
+      isSessionBusy,
       showPluginConfirm,
       showPluginToast,
       sendBackgroundNative,
@@ -70,20 +71,20 @@
 
   let transitionToken = null;
 
-  async function withSessionTransition(change) {
+  async function withSessionTransition(change, deletingActive = false) {
     if (transitionToken) return;
     const token = {};
     transitionToken = token;
     const scope = getDraftScope?.();
     try {
       // Lock before the first wait, including an outstanding IME commit.
-      await setSessionTransition?.(true);
+      await setSessionTransition?.(true, deletingActive);
       if (getDraftScope?.() !== scope) return;
       return await change(scope);
     } finally {
       if (transitionToken === token) {
         transitionToken = null;
-        setSessionTransition?.(false);
+        setSessionTransition?.(false, deletingActive);
       }
     }
   }
@@ -190,6 +191,11 @@
   }
 
   async function deleteSessionWithConfirm(sessionId) {
+    if (StorageDb?.sharedSessionsEnabled?.() !== true) return deleteFromView(sessionId, false);
+    return withSessionTransition(() => deleteFromView(sessionId, true), getState().activeSessionId === sessionId);
+  }
+
+  async function deleteFromView(sessionId, shared) {
     const target = (getState().sessions || []).find(session => session.id === sessionId);
     if (!target) {
       return;
@@ -203,31 +209,40 @@
     const empty = !isDisplayableSession(target);
     if (empty && lastSession) return;
 
-    const scope = { ...getScope?.() };
-    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
-    const { updatedAt, codexThreadId: threadId = '' } = target;
+    const scope = shared ? { ...getScope?.() } : null;
+    const { createdAt, updatedAt, task, codexThreadId: threadId = '' } = target;
     const changed = () => Object.assign(new Error('Session changed.'), { code: 'shared_session_conflict' });
     const inScope = () => {
+      if (!shared) return StorageDb?.sharedSessionsEnabled?.() !== true;
       const current = getScope?.();
-      return (!shared || (scope.accountScopeId && scope.projectId))
-        && shared === (StorageDb?.sharedSessionsEnabled?.() === true)
+      return scope.accountScopeId && scope.projectId && StorageDb.sharedSessionsEnabled()
         && current?.accountScopeId === scope.accountScopeId && current?.projectId === scope.projectId
         && current?.generation === scope.generation;
     };
     const assertScope = () => { if (!inScope()) throw changed(); };
     const assertCurrent = () => {
       assertScope();
+      if (!shared) return;
       const current = getState().sessions.find(session => session.id === sessionId);
-      if (!current || current.updatedAt !== updatedAt || (current.codexThreadId || '') !== threadId
-        || isSessionRunning(current)) throw changed();
+      if (!current || current.createdAt !== createdAt || current.updatedAt !== updatedAt
+        || current.task !== task || (current.codexThreadId || '') !== threadId) throw changed();
+      if (isSessionBusy?.(current)
+        || current.runs?.some(run => ['running', 'queued'].includes(run?.status) || run?.undoStatus === 'running' || run?.retryingWriteback)
+        || current.pendingInputs?.some(item => ['queued', 'claimed', 'executing', 'steering'].includes(item?.status))) {
+        throw Object.assign(new Error('Session busy.'), { code: 'history_clear_busy' });
+      }
     };
     let localOnly = false;
+    let committed = false;
     try {
       let expectedRevision;
       if (shared) {
-        assertScope();
+        assertCurrent();
         // A read for confirmation must not adopt peer edits as this page's merge baseline.
-        const record = await StorageDb.getRecord('sessions', sessionId, { adopt: false });
+        // Queue behind a possible first save before deciding the draft is local.
+        const read = () => StorageDb.getRecord('sessions', sessionId, { adopt: false });
+        const record = StorageDb.wasSharedSessionStored(sessionId)
+          ? await read() : await StorageDb.withSharedLock('state', scope, read, { readOnly: true });
         assertCurrent();
         if (record === null && !StorageDb.wasSharedSessionStored(sessionId)) {
           localOnly = true;
@@ -253,22 +268,25 @@
 
       assertCurrent();
       if (localOnly) {
-        const latest = await StorageDb.getRecord('sessions', sessionId, { adopt: false });
-        assertCurrent();
-        if (latest !== null || StorageDb.wasSharedSessionStored(sessionId)) throw changed();
+        await StorageDb.discardUnstoredSession(sessionId, { ...scope, assertCurrent });
       } else if (shared) {
         // saveState fences the deletion with local tombstones before writing sessions.
         // Only enter that path once the shared transaction has committed.
         const deleted = await StorageDb.deleteRecord('sessions', sessionId, { ...scope, expectedRevision, assertCurrent });
         if (deleted !== true) throw new Error('Unconfirmed session deletion.');
-        if (!inScope()) return;
+        committed = true;
       }
+      if (!inScope()) return;
+      assertCurrent();
     } catch (error) {
-      const message = error?.code === 'shared_session_conflict'
-        ? tx('This session changed in another tab and was not deleted.', '此会话已在其他标签页中更改，未被删除。')
-        : error?.code === 'history_clear_busy'
-          ? tx('This session has a running or queued task and was not deleted.', '此会话有正在运行或排队的任务，未被删除。')
-          : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
+      const message = committed
+        ? tx('The saved session was deleted, but this page changed. Its local content was kept.',
+          '已删除存储的会话，但当前页面已发生变化，已保留页面中的内容。')
+        : error?.code === 'shared_session_conflict'
+          ? tx('This session changed in another tab and was not deleted.', '此会话已在其他标签页中更改，未被删除。')
+          : error?.code === 'history_clear_busy'
+            ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
+            : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
       showPluginToast(message, { status: 'warning', sticky: true });
       return;
     }

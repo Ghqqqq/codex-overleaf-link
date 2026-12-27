@@ -102,14 +102,25 @@
     const existingSessions = rawExistingSessions
       .map(record => applyQueuePolicy(record, record, options, queueTombstones));
     const deletedExisting = existingSessions.filter(record => deleted.has(record.id));
+    let cleanupPending = false;
     if (deletedExisting.length) {
       // Recovery of earlier tombstones can encounter a row that still exists.
-      // Bind cleanup to the scoped revision seen in this scan.
-      if (shared && deletedExisting.some(record => !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1)) {
-        throw Object.assign(new Error('Missing session revision.'), { code: 'shared_session_conflict' });
-      }
-      await Promise.all(deletedExisting.map(record => StorageDb.deleteRecord('sessions', record.id,
-        shared ? { accountScopeId, projectId, expectedRevision: record.sharedRevision } : undefined)));
+      // A refused cleanup must neither block unrelated saves nor enable the
+      // single-row shortcut until another scan confirms the deletion.
+      if (shared) confirmedDeletions.delete(StorageDb);
+      await Promise.all(deletedExisting.map(async record => {
+        if (!shared) return StorageDb.deleteRecord('sessions', record.id);
+        if (!Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1) {
+          cleanupPending = true;
+          return;
+        }
+        try {
+          await StorageDb.deleteRecord('sessions', record.id, { accountScopeId, projectId, expectedRevision: record.sharedRevision });
+        } catch (error) {
+          if (!['history_clear_busy', 'shared_session_conflict'].includes(error?.code)) throw error;
+          cleanupPending = true;
+        }
+      }));
     }
     const existingById = new Map(existingSessions
       .filter(record => !deleted.has(record.id))
@@ -160,7 +171,7 @@
       const current = written.find(record => record.id === unchangedActive.id) || rawExistingById.get(unchangedActive.id);
       if ((Date.parse(unchangedActive.updatedAt) || 0) >= (Date.parse(current.updatedAt) || 0)) receipts.push(current);
     }
-    if (shared && !single) confirmedDeletions.set(StorageDb, { accountScopeId, projectId, ids: deleted });
+    if (shared && !single && !cleanupPending) confirmedDeletions.set(StorageDb, { accountScopeId, projectId, ids: deleted });
     return receipts;
   }
 
