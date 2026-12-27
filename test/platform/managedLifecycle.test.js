@@ -45,25 +45,197 @@ test('the PowerShell installer passes its pinned ref to Managed and stops on a f
 
 // Synthetic version numbers exercise filesystem/process behavior. Compatibility
 // with an actual published predecessor is checked by verify:update-hop.
+function linkToUserFile(t, root, link) {
+  const target = path.join(root, 'user-file');
+  fs.writeFileSync(target, 'untouched', { mode: 0o600 });
+  const mode = fs.statSync(target).mode;
+  fs.mkdirSync(path.dirname(link), { recursive: true });
+  try { fs.symlinkSync(target, link, 'file'); }
+  catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('File symlinks require Windows permission');
+    throw error;
+  }
+  return destination => {
+    assert.equal(fs.readlinkSync(destination), target);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'untouched');
+    assert.equal(fs.statSync(target).mode, mode);
+  };
+}
+
+for (const name of ['bridge', 'manifest']) {
+  test('Managed install refuses a symlink at the registration ' + name, t => {
+    const f = managedFixture(t);
+    const destination = name === 'bridge' ? f.bridge : f.registration.manifestPath;
+    const checkLink = linkToUserFile(t, f.root, destination);
+    if (!checkLink) return;
+    assert.throws(() => f.install(targetVersion), error => {
+      assert.ok(error.message.includes(destination));
+      assert.match(error.message, /remove .*link/i);
+      return true;
+    });
+    checkLink(destination);
+    assert.equal(fs.existsSync(name === 'bridge' ? f.registration.manifestPath : f.bridge), false);
+    assert.equal(fs.existsSync(f.managedRoot), false);
+    assert.equal(f.registry.size, 0);
+  });
+}
+
+function installerWithRename(f, renameSync) {
+  const recovery = loadWithFs('native-host/src/managedInstallRecovery.js', { ...fs, renameSync });
+  return f.loadInstaller({ './managedInstallRecovery': recovery });
+}
+
+for (const name of ['bridge', 'manifest']) {
+  test('first Managed install can retry after a persistent busy ' + name, t => {
+    const f = managedFixture(t);
+    const files = [f.bridge, f.registration.manifestPath];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'previous ' + path.basename(file), { mode: 0o600 });
+    }
+    const busy = name === 'bridge' ? f.bridge : f.registration.manifestPath;
+    const faulty = installerWithRename(f, (source, target) => {
+      if (target === busy) throw Object.assign(new Error('Registration busy'), { code: 'EBUSY' });
+      return fs.renameSync(source, target);
+    });
+    let failure;
+    try { f.install(targetVersion, faulty); } catch (error) { failure = error; }
+    for (const file of files) {
+      assert.equal(fs.readFileSync(file, 'utf8'), 'previous ' + path.basename(file));
+      if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
+    assert.equal(f.install(targetVersion).action, 'installed');
+    assert.equal(failure?.code, 'EBUSY');
+  });
+}
+
+test('first Managed install can retry after a late registration symlink prevents recovery', t => {
+  const f = managedFixture(t);
+  const link = path.join(f.root, 'replacement');
+  const checkLink = linkToUserFile(t, f.root, link);
+  if (!checkLink) return;
+  const faulty = installerWithRename(f, (source, target) => {
+    if (target === f.registration.manifestPath) {
+      fs.renameSync(link, f.bridge);
+      throw new Error('Registration unavailable');
+    }
+    return fs.renameSync(source, target);
+  });
+  assert.throws(() => f.install(targetVersion, faulty), { code: 'managed_install_restore_failed' });
+  checkLink(f.bridge);
+  fs.unlinkSync(f.bridge);
+  assert.equal(f.install(targetVersion).action, 'installed');
+});
+
+test('Managed install atomically replaces regular registration files without modifying their old inodes', async t => {
+  const f = managedFixture(t);
+  const files = [f.bridge, f.registration.manifestPath];
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'previous', { mode: 0o600 });
+    fs.linkSync(file, file + '.original');
+  }
+  const replaced = new Set();
+  const installer = installerWithRename(f, (source, target) => {
+    if (files.includes(target)) {
+      assert.equal(path.dirname(source), path.dirname(target));
+      assert.equal(fs.readFileSync(target, 'utf8'), 'previous');
+      if (process.platform !== 'win32') assert.equal(fs.statSync(source).mode & 0o777, target === f.bridge ? 0o755 : 0o600);
+      replaced.add(target);
+    }
+    return fs.renameSync(source, target);
+  });
+  const installed = f.install(targetVersion, installer);
+  assert.deepEqual(replaced, new Set(files));
+  for (const file of files) {
+    assert.equal(fs.readFileSync(file + '.original', 'utf8'), 'previous');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file + '.original').mode & 0o777, 0o600);
+  }
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(f.bridge).mode & 0o777, 0o755);
+    assert.equal(fs.statSync(f.registration.manifestPath).mode & 0o777, 0o600);
+  }
+  const manifest = JSON.parse(fs.readFileSync(f.registration.manifestPath));
+  assert.equal(manifest.path, f.bridge);
+  assert.deepEqual(manifest.allowed_origins, [installed.allowedOrigin]);
+  assert.equal((await pingInstalled(f)).result.version, targetVersion);
+});
+
+test('Managed recovery leaves a late bridge symlink alone and restores the regular manifest', t => {
+  const f = managedFixture(t);
+  const link = path.join(f.root, 'replacement');
+  const checkLink = linkToUserFile(t, f.root, link);
+  if (!checkLink) return;
+  f.install(sourceVersion);
+  const manifest = f.registration.manifestPath;
+  fs.writeFileSync(manifest, 'previous registration');
+  const mode = fs.statSync(manifest).mode;
+  const faulty = f.loadInstaller({ './updateManager': { settleReinstalledUpdate() {
+    fs.renameSync(link, f.bridge);
+    throw new Error('Settlement failed');
+  } } });
+  assert.throws(() => f.install(targetVersion, faulty), { code: 'managed_install_restore_failed' });
+  checkLink(f.bridge);
+  assert.equal(fs.readFileSync(manifest, 'utf8'), 'previous registration');
+  assert.equal(fs.statSync(manifest).mode, mode);
+});
+
+function failManifestReplacement(f) {
+  let failed = false;
+  return installerWithRename(f, (source, target) => {
+    if (!failed && target === f.registration.manifestPath) {
+      failed = true;
+      throw Object.assign(new Error('Registration unavailable'), { code: 'EACCES' });
+    }
+    return fs.renameSync(source, target);
+  });
+}
+
 test('failed registration preserves an installed pair that can still start', async t => {
   const f = managedFixture(t);
   f.install(sourceVersion);
   const manifestPath = path.join(f.context.extensionRoot, 'manifest.json');
   const original = fs.readFileSync(manifestPath);
-  let failed = false;
-  const faulty = f.loadInstallerWithFs({ ...fs, writeFileSync(file, ...args) {
-    if (!failed && file === f.registration.manifestPath) {
-      failed = true;
-      throw Object.assign(new Error('Registration unavailable'), { code: 'EACCES' });
-    }
-    return fs.writeFileSync(file, ...args);
-  } });
-  assert.throws(() => f.install(targetVersion, faulty), /Registration unavailable/);
-  assert.equal(failed, true);
+  if (process.platform !== 'win32') fs.chmodSync(f.bridge, 0o700);
+  const originalMode = fs.statSync(f.bridge).mode;
+  const registrationDir = path.dirname(f.registration.manifestPath);
+  const previousFiles = fs.readdirSync(registrationDir);
+  assert.throws(() => f.install(targetVersion, failManifestReplacement(f)), /Registration unavailable/);
+  assert.deepEqual(fs.readdirSync(registrationDir), previousFiles);
+  assert.equal(fs.statSync(f.bridge).mode, originalMode);
   assert.deepEqual(fs.readFileSync(manifestPath), original);
   assert.equal(f.registry.get(f.registration.registryKey), f.registration.manifestPath);
   assert.equal((await pingInstalled(f)).result.version, sourceVersion);
   assert.equal((await pingInstalled(f, 'update.status')).result.installedAligned, true);
+});
+
+test('rollback restores the active Native pointer when its comparison read is denied', async t => {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  const pointer = path.join(f.context.nativeRoot, 'active-version');
+  const settlementError = new Error('Settlement failed');
+  let rollingBack = false;
+  let denied = false;
+  const recovery = loadWithFs('native-host/src/managedInstallRecovery.js', { ...fs, openSync(file, ...args) {
+    if (rollingBack && file === pointer) {
+      denied = true;
+      throw Object.assign(new Error('Pointer unreadable'), { code: 'EACCES' });
+    }
+    return fs.openSync(file, ...args);
+  } });
+  const faulty = f.loadInstaller({
+    './managedInstallRecovery': recovery,
+    './updateManager': { settleReinstalledUpdate() {
+      rollingBack = true;
+      throw settlementError;
+    } }
+  });
+  let failure;
+  try { f.install(targetVersion, faulty); } catch (error) { failure = error; }
+  assert.equal(denied, true);
+  assert.equal(fs.readFileSync(pointer, 'utf8').trim(), sourceVersion);
+  assert.equal(failure, settlementError);
+  assert.equal((await pingInstalled(f)).result.version, sourceVersion);
 });
 
 test('failed same-version reinstall retains the previous executable bytes', async t => {
@@ -74,15 +246,7 @@ test('failed same-version reinstall retains the previous executable bytes', asyn
   f.install(targetVersion);
   const replacement = f.packageFor(targetVersion, '-replacement');
   fs.writeFileSync(path.join(replacement, sentinel), 'replacement');
-  let failed = false;
-  const faulty = f.loadInstallerWithFs({ ...fs, writeFileSync(file, ...args) {
-    if (!failed && file === f.registration.manifestPath) {
-      failed = true;
-      throw new Error('Registration unavailable');
-    }
-    return fs.writeFileSync(file, ...args);
-  } });
-  assert.throws(() => f.install(targetVersion, faulty, '-replacement'), /Registration unavailable/);
+  assert.throws(() => f.install(targetVersion, failManifestReplacement(f), '-replacement'), /Registration unavailable/);
   assert.equal(fs.readFileSync(path.join(f.context.nativeRoot, 'versions', targetVersion, sentinel), 'utf8'), 'original');
   assert.equal((await pingInstalled(f)).result.version, targetVersion);
 });

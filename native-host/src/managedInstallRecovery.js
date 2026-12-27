@@ -6,6 +6,54 @@ const crypto = require('node:crypto');
 const { updateError } = require('./updateTrust');
 const { MUTATION_LOCK_STALE_MS, removeStaleUpdateFileLock } = require('./updateManager');
 
+class UnsafeInstallFileError extends Error {}
+
+function checkInstallFile(filename) {
+  const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+  if (stat && !stat.isFile()) {
+    const reason = stat.isSymbolicLink()
+      ? 'Remove the symbolic link and retry the installation.'
+      : 'Move the existing entry aside and retry the installation.';
+    throw new UnsafeInstallFileError('Expected a regular file at ' + filename + '. ' + reason);
+  }
+  return stat;
+}
+
+function snapshotInstallFile(filename) {
+  const stat = checkInstallFile(filename);
+  if (!stat) return { filename, bytes: null };
+  // Pin the checked file for the read. Some platforms lack O_NOFOLLOW.
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  const fd = fs.openSync(filename, flags);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
+      throw new UnsafeInstallFileError('Managed installation file changed during backup: ' + filename);
+    }
+    return { filename, bytes: fs.readFileSync(fd), mode: Number(opened.mode) & 0o777 };
+  } finally { fs.closeSync(fd); }
+}
+
+function replaceInstallFile(filename, bytes, mode) {
+  const existing = checkInstallFile(filename);
+  if (mode === undefined && existing) mode = Number(existing.mode) & 0o777;
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  const temp = filename + '.tmp-' + crypto.randomUUID();
+  const fd = fs.openSync(temp, 'wx', mode === undefined ? 0o666 : 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, bytes);
+      if (mode !== undefined) fs.fchmodSync(fd, mode);
+    } finally { fs.closeSync(fd); }
+    // A concurrent replacement must never redirect a write or chmod.
+    checkInstallFile(filename);
+    fs.renameSync(temp, filename);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
 // A full install changes one Native version and a small fixed set of files.
 // Retain just those destinations until registration and journal settlement
 // succeed; this is in-process compensation, not crash recovery for the disk.
@@ -17,7 +65,6 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
   let targetExisted = false;
   let snapshots = [];
   let lock = null;
-  let restored = false;
   try {
     lock = acquireInstallLock(nativeRoot);
     existed = fs.existsSync(path.join(nativeRoot, '.codex-overleaf-managed-native.json'));
@@ -26,15 +73,7 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
       throw new Error('Refusing to replace an unmarked managed native root: ' + nativeRoot);
     }
     targetExisted = fs.existsSync(target);
-    snapshots = files.map(filename => {
-      try {
-        const stat = fs.statSync(filename);
-        return { filename, bytes: fs.readFileSync(filename), mode: stat.mode & 0o777 };
-      } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-        return { filename, bytes: null };
-      }
-    });
+    snapshots = files.map(snapshotInstallFile);
     if (targetExisted) fs.cpSync(target, backup, { recursive: true });
   } catch (error) {
     if (lock) releaseInstallLock(lock);
@@ -57,26 +96,34 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
         if (targetExisted) fs.renameSync(backup, target);
       });
       for (const snapshot of snapshots) attempt(() => {
-        if (snapshot.bytes === null) fs.rmSync(snapshot.filename, { force: true });
-        else {
-          fs.mkdirSync(path.dirname(snapshot.filename), { recursive: true });
-          fs.writeFileSync(snapshot.filename, snapshot.bytes, { mode: snapshot.mode });
-          fs.chmodSync(snapshot.filename, snapshot.mode);
+        if (snapshot.bytes === null) {
+          if (checkInstallFile(snapshot.filename)) fs.unlinkSync(snapshot.filename);
+          return;
         }
+        // A failed rename can leave the original file intact and still busy.
+        try {
+          const current = snapshotInstallFile(snapshot.filename);
+          if (current.mode === snapshot.mode && current.bytes?.equals(snapshot.bytes)) return;
+        } catch (error) {
+          if (error instanceof UnsafeInstallFileError || ['ELOOP', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error;
+          // Comparison is optional. A file we cannot read may still be
+          // replaceable, and replaceInstallFile checks the path again.
+        }
+        replaceInstallFile(snapshot.filename, snapshot.bytes, snapshot.mode);
       });
       if (errors.length) throw updateError('managed_install_restore_failed',
         'Managed installation failed and the previous installation could not be fully restored.', { cause: errors[0] });
-      restored = true;
     },
-    finish() {
+    finish({ rollback = false } = {}) {
       let removeEmptyRoot = false;
       try {
-        fs.rmSync(backup, { recursive: true, force: true });
-        if (restored && !existed) {
+        // A successful restore consumes the backup by rename. Retain it if
+        // that failed, even when another part of compensation also failed.
+        if (!rollback) fs.rmSync(backup, { recursive: true, force: true });
+        else if (!existed) {
           assertInstallLock(lock);
-          // The root was created by this install. Keep its mutation lock while
-          // removing our remaining staging/directories, including after all
-          // filesystem and browser-registration compensation has completed.
+          // Clean up our first install under the lock even if restoring an
+          // external registration file or registry value failed.
           for (const name of fs.readdirSync(nativeRoot)) {
             if (name !== 'updates') fs.rmSync(path.join(nativeRoot, name), { recursive: true, force: true });
           }
@@ -95,8 +142,7 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
           catch (error) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; }
         }
       }
-    },
-    release() { if (lock) releaseInstallLock(lock); }
+    }
   };
 }
 
@@ -137,4 +183,4 @@ function releaseInstallLock(lock) {
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
 }
 
-module.exports = { createInstallRestorePoint };
+module.exports = { checkInstallFile, createInstallRestorePoint, replaceInstallFile };
