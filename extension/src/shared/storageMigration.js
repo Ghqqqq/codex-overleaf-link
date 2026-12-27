@@ -244,11 +244,14 @@
     var account = normalizeTextField(accountScopeId, PROJECT_PREF_KEY_MAX_CHARS);
     if (!account || !projectId) return Promise.resolve({ prefs: normalizePrefs({}), sessions: [],
       activeSessionId: '', migrated: false, reason: 'account_scope_unavailable' });
-    return withProjectPreferenceLock(projectId, async function () {
+    return withProjectPreferenceLock(projectId, async function (lockOwner) {
       var stored = await chrome.storage.local.get(null);
       var claimed = claimLegacyProjectPreferences(stored[PREFS_KEY] || {}, account, projectId);
       var storedPrefs = claimed.prefs;
-      if (claimed.changed) await chrome.storage.local.set({ [PREFS_KEY]: storedPrefs });
+      if (claimed.changed) {
+        assertPreferenceLockOwner(lockOwner);
+        await chrome.storage.local.set({ [PREFS_KEY]: storedPrefs });
+      }
       var prefs = buildProjectPreferenceView(storedPrefs, account, projectId);
       var deleted = getDeletedSessionIds(collectSessionTombstones(stored), projectId);
       var markerKey = LEGACY_MIGRATION_PREFIX + encodeURIComponent(String(legacyStorageKey || ''));
@@ -280,6 +283,9 @@
       if ([...owners].some(owner => owner !== account)) return result(prefs, visible, false);
       // The shared preferences lock serializes this source claim across accounts.
       // Keep it after a write failure; only its owner can finish the import.
+      // Session listing is asynchronous; a page that lost the lock meanwhile
+      // must not claim the source or import its sessions.
+      assertPreferenceLockOwner(lockOwner);
       if (hasLegacy && !marker) {
         marker = { sourceKey: legacyStorageKey, projectId: projectId, accountScopeId: account, complete: false };
         await chrome.storage.local.set({ [markerKey]: marker });
@@ -287,6 +293,7 @@
       var existingIds = new Set(visible.map(session => session.id));
       var incoming = legacySessions.filter(session => session?.id && !deleted.includes(session.id) && !existingIds.has(session.id))
         .map(session => StorageDb.buildSessionRecord(buildLegacySessionRecordInput(projectId, legacyBlob, session, account)));
+      assertPreferenceLockOwner(lockOwner);
       var written = incoming.length ? await StorageDb.putRecords('sessions', incoming) : [];
       if (incoming.length && (!Array.isArray(written) || incoming.some(session => !written.some(record =>
         record.id === session.id && record.accountScopeId === account && record.projectId === projectId)))) {
@@ -294,6 +301,7 @@
       }
       var sessions = [...visible, ...written];
       var newPrefs = StorageDb.extractLightweightPrefs(legacyBlob, projectId);
+      if (!schemaCurrent) keepStoredPanelPreferences(newPrefs, legacyBlob, prefs);
       if (schemaCurrent) {
         // A later project's import must not reset current global preferences.
         var legacyPrefs = newPrefs;
@@ -307,9 +315,11 @@
         : legacyBlob.activeSessionId || sessions.at(-1)?.id || '';
       newPrefs.activeSessionByProject = StorageDb.buildActiveSessionByProject({}, projectId, activeId);
       var mergedPrefs = mergeScopedProjectPreferences(storedPrefs, newPrefs, account, projectId);
+      assertPreferenceLockOwner(lockOwner);
       await chrome.storage.local.set({ [PREFS_KEY]: mergedPrefs });
       // Completion is per source and owner, independent of the global schema.
       // A failed cleanup cannot replay old content or transfer it to another account.
+      assertPreferenceLockOwner(lockOwner);
       if (hasLegacy) await chrome.storage.local.set({ [markerKey]: { ...marker, complete: true } });
       await chrome.storage.local.remove(legacyStorageKey).catch(function () {});
       return result(buildProjectPreferenceView(mergedPrefs, account, projectId), sessions, true);
@@ -341,6 +351,40 @@
     };
   }
 
+  // The shared preferences lock passes an ownership check. A page whose lock
+  // disconnected while it read must not commit that stale record. Other lock
+  // implementations pass a non-function argument.
+  function assertPreferenceLockOwner(lockOwner) {
+    if (typeof lockOwner === 'function') lockOwner();
+  }
+
+  // An explicit panel choice can be saved before this project's first
+  // migration. Keep it unless the legacy source supplies its own value.
+  function keepStoredPanelPreferences(target, legacyBlob, stored) {
+    if (typeof legacyBlob.autoRecompile !== 'boolean' && typeof stored.autoRecompile === 'boolean') {
+      target.autoRecompile = stored.autoRecompile;
+    }
+    if (!(target.panelWidth > 0) && Number.isInteger(stored.panelWidth) && stored.panelWidth > 0) {
+      target.panelWidth = stored.panelWidth;
+    }
+  }
+
+  // Explicit control actions write only their own field. A failed write is
+  // reported to the user and not retried, so it can never replace a newer
+  // choice made in another tab.
+  function savePanelPreference(name, value, accountScopeId, projectId) {
+    if (!buildScopedProjectPreferenceKey(accountScopeId, projectId)) {
+      return Promise.reject(Object.assign(new Error('Panel preferences require account and project identity.'), {
+        code: 'account_scope_unavailable'
+      }));
+    }
+    if (!(name === 'panelWidth' && Number.isInteger(value) && value > 0)
+      && !(name === 'autoRecompile' && typeof value === 'boolean')) {
+      return Promise.reject(new Error('Invalid panel preference.'));
+    }
+    return savePrefs({ [name]: value }, accountScopeId, projectId);
+  }
+
   function savePrefs(prefs, accountScopeId, projectId) {
     var account = normalizeTextField(accountScopeId, PROJECT_PREF_KEY_MAX_CHARS);
     var project = normalizeProjectPrefKey(projectId);
@@ -353,10 +397,11 @@
         { code: 'account_scope_unavailable' }
       ));
     }
-    return withProjectPreferenceLock(project, function () {
+    return withProjectPreferenceLock(project, function (lockOwner) {
       return chrome.storage.local.get([PREFS_KEY]).then(function (stored) {
         var claimed = claimLegacyProjectPreferences(stored[PREFS_KEY] || {}, account, project);
         var next = mergeScopedProjectPreferences(claimed.prefs, prefs, account, project);
+        assertPreferenceLockOwner(lockOwner);
         return chrome.storage.local.set({ [PREFS_KEY]: next }).then(function () {
           return buildProjectPreferenceView(next, account, project);
         });
@@ -378,9 +423,10 @@
         { code: 'account_scope_unavailable' }
       ));
     }
-    return withProjectPreferenceLock(project, function () {
+    return withProjectPreferenceLock(project, function (lockOwner) {
       return chrome.storage.local.get([PREFS_KEY]).then(function (stored) {
         var claimed = claimLegacyProjectPreferences(stored[PREFS_KEY] || {}, account, project);
+        if (claimed.changed) assertPreferenceLockOwner(lockOwner);
         var persisted = claimed.changed
           ? chrome.storage.local.set({ [PREFS_KEY]: claimed.prefs })
           : Promise.resolve();
@@ -562,6 +608,7 @@
     buildScopedProjectPreferenceKey: buildScopedProjectPreferenceKey,
     runMigrationIfNeeded: runMigrationIfNeeded,
     savePrefs: savePrefs,
+    savePanelPreference: savePanelPreference,
     loadPrefs: loadPrefs,
     getProjectPreferenceBaseline: getProjectPreferenceBaseline,
     adoptProjectPreferenceBaseline: adoptProjectPreferenceBaseline,

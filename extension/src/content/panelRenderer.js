@@ -3,6 +3,7 @@
 
   const ROOT_CLASS = 'codex-overleaf-panel-mounted';
   const RESIZE_CLASS = 'codex-overleaf-panel-resizing';
+  const RESIZE_THRESHOLD_PX = 3;
   const COMPACT_CLASS = 'codex-overleaf-panel-compact';
   const LAUNCHER_VISIBILITY_STORAGE_KEY = 'codex-overleaf:launcher-visible';
 
@@ -101,11 +102,8 @@
     bind(instance, panelEl.querySelector('[data-panel-resize-handle]'), 'pointerdown', event => startResize(instance, event));
     bind(instance, panelEl.querySelector('[data-panel-resize-handle]'), 'dblclick', event => {
       event?.preventDefault?.();
-      if (isCompactViewport(instance)) {
-        return;
-      }
-      const width = setWidth(instance, instance.defaultWidth, { notify: false });
-      callbacks.onWidthChange?.(width, { persist: true });
+      setWidth(instance, instance.defaultWidth, { notify: false });
+      callbacks.onWidthChange?.(instance.defaultWidth, { persist: true });
     });
     bind(instance, instance.window, 'resize', () => {
       setWidth(instance, instance.lastDesktopWidth || instance.defaultWidth, { notify: true, persist: false });
@@ -155,23 +153,35 @@
     const startX = event.clientX;
     const startWidth = instance.panelEl?.getBoundingClientRect?.().width || instance.defaultWidth;
     const handle = event.currentTarget;
-    let latestWidth = startWidth;
+    let desiredWidth;
 
     doc.documentElement.classList.add(RESIZE_CLASS);
     handle?.setPointerCapture?.(event.pointerId);
 
     const onPointerMove = moveEvent => {
-      latestWidth = setWidth(instance, startWidth + (startX - moveEvent.clientX), { notify: false });
+      if (moveEvent.pointerId !== event.pointerId) return;
+      const delta = startX - moveEvent.clientX;
+      if (desiredWidth === undefined && Math.abs(delta) <= RESIZE_THRESHOLD_PX) return;
+      desiredWidth = Math.round(Math.min(instance.maxWidth, Math.max(instance.minWidth, startWidth + delta)));
+      setWidth(instance, desiredWidth, { notify: false });
     };
-    const onPointerUp = () => {
+    const onPointerUp = endEvent => {
+      if (endEvent.pointerId !== event.pointerId) return;
       doc.removeEventListener('pointermove', onPointerMove, true);
       doc.removeEventListener('pointerup', onPointerUp, true);
+      doc.removeEventListener('pointercancel', onPointerUp, true);
       doc.documentElement.classList.remove(RESIZE_CLASS);
-      instance.callbacks.onWidthChange?.(latestWidth, { persist: true });
+      if (desiredWidth === undefined) return;
+      if (endEvent.type === 'pointercancel') {
+        setWidth(instance, startWidth, { persist: false });
+        return;
+      }
+      instance.callbacks.onWidthChange?.(desiredWidth, { persist: true });
     };
 
     doc.addEventListener('pointermove', onPointerMove, true);
     doc.addEventListener('pointerup', onPointerUp, true);
+    doc.addEventListener('pointercancel', onPointerUp, true);
   }
 
   function setWidth(target, width, options = {}) {
