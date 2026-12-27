@@ -416,10 +416,99 @@ test('outcome projection preserves settlement and gives uncertain document evide
     assert.equal(outcome.kind, kind);
     assert.equal(outcome.tone, kind === 'check-overleaf' ? 'error' : 'warning');
     assert.equal(outcome.wrote, appliedCount);
-    if (kind === 'partly-written') assert.deepEqual(outcome.files.map(item => [item.file, item.written]),
-      [['intro.tex', true], ['refs.bib', true], ['main.tex', false]]);
+    if (kind === 'partly-written') {
+      assert.deepEqual(outcome.files.map(item => [item.file, item.written]),
+        [['intro.tex', true], ['refs.bib', true], ['main.tex', false]]);
+      // The Next line points to Retry sync exactly when its button would be offered.
+      const retryWriteback = { operations: [ops[2]] };
+      for (const locale of ['en', 'zh']) {
+        const key = value => I18n.t(locale, value);
+        assert.equal(projectOutcome(run, locale).nextStep, key('runOutcomePartialNext'));
+        assert.equal(projectOutcome({ ...run, retryWriteback }, locale).nextStep, key('runOutcomePartialRetryNext'));
+        for (const unavailable of [{ forkSnapshot: true }, { undoStatus: 'applied' }, { trackedChangeStatus: 'rejected' }])
+          assert.equal(projectOutcome({ ...run, retryWriteback, ...unavailable }, locale).nextStep, key('runOutcomePartialNext'));
+      }
+    }
     assert.deepEqual(Settlement.projectRunSettlement(run), beforeActions);
     assert.equal(JSON.stringify(run), before);
+  }
+});
+
+const identityFields = { identityReason: 'navigation_conflict', firstIdentityReason: 'identity_unavailable',
+  identityState: 'unavailable', elapsedMs: 28000, reopenAttempted: true };
+// A canonical failure record, as the Page Router emits, with the given evidence sources.
+const identityFailure = (source, code = 'document_identity_mismatch') => {
+  const { evidence: _evidence, ...canonical } = Failures.normalizeFailureReason({ ok: false, code }, { type: 'edit', path: 'main.tex' });
+  return { ...canonical, changedDocument: false, ...source };
+};
+
+test('the identity check renders only code tokens, reading the diagnostic before the evidence', () => {
+  const format = (failure, locale) => Transcript.formatIdentityEvidence(failure, locale);
+  for (const locale of ['en', 'zh']) {
+    const fromEvidence = format(identityFailure({ evidence: identityFields }), locale);
+    assert.equal(format(identityFailure({ diagnostic: identityFields }), locale), fromEvidence);
+    for (const token of ['navigation_conflict', 'identity_unavailable', 'unavailable', '28.0']) assert.ok(fromEvidence.includes(token));
+    assert.equal(format(identityFailure({ diagnostic: identityFields,
+      evidence: { ...identityFields, identityReason: 'capture_changed' } }), locale), fromEvidence);
+    // An unchanged first reason is not repeated; the reopen flag adds one part.
+    const same = format(identityFailure({ evidence: { ...identityFields, firstIdentityReason: 'navigation_conflict' } }), locale);
+    assert.equal(same.split('navigation_conflict').length, 2);
+    const notReopened = format(identityFailure({ evidence: { ...identityFields, reopenAttempted: false } }), locale);
+    assert.ok(fromEvidence.length > notReopened.length && fromEvidence.startsWith(notReopened));
+    // Anything that is not a code token renders nothing.
+    const text = '\\section{Secret} body';
+    for (const identityReason of [text, 'a'.repeat(65), '1st', 42, undefined])
+      assert.equal(format(identityFailure({ evidence: { ...identityFields, identityReason } }), locale), '');
+    assert.equal(format(identityFailure({ diagnostic: { identityReason: text }, evidence: identityFields }), locale), '');
+    const partial = format(identityFailure({ evidence: { ...identityFields, firstIdentityReason: text,
+      identityState: { toString: () => 'unavailable' }, elapsedMs: '28000', reopenAttempted: 'yes' } }), locale);
+    assert.equal(partial, 'navigation_conflict');
+    assert.equal(format({ code: 'stale_source_changed', evidence: identityFields }, locale), '');
+    assert.equal(format(null, locale), '');
+  }
+});
+
+test('the copied report failure block adds the identity check only for an identity skip', () => {
+  const operation = { type: 'edit', path: 'main.tex' };
+  const reportFor = (result, locale) => Transcript.formatFallbackFinalReport({ locale,
+    apply: { ok: false, applied: [], skipped: [{ operation, result }] } });
+  for (const locale of ['en', 'zh']) {
+    const failure = identityFailure({ evidence: identityFields });
+    const text = reportFor({ ok: false, code: failure.code, changedDocument: false, failure }, locale);
+    assert.ok(text.includes(`${I18n.t(locale, 'identityCheckLabel')}: ${Transcript.formatIdentityEvidence(failure, locale)}`));
+    const bare = identityFailure({ evidence: { writeStarted: false } });
+    assert.ok(!reportFor({ ok: false, code: bare.code, changedDocument: false, failure: bare }, locale)
+      .includes(I18n.t(locale, 'identityCheckLabel')));
+    const other = identityFailure({}, 'stale_source_changed');
+    assert.equal(reportFor({ ok: false, code: other.code, changedDocument: false, failure: { ...other, evidence: identityFields } }, locale),
+      reportFor({ ok: false, code: other.code, changedDocument: false, failure: other }, locale));
+  }
+});
+
+test('the outcome projection carries the identity check for an identity skip from either failure source', () => {
+  const ops = ['intro.tex', 'main.tex'].map(path => ({ type: 'edit', path, replaceAll: 'new content' }));
+  const runFor = failure => {
+    const applyResult = { applied: [{ operation: ops[0], result: { ok: true, changedDocument: true, verified: true } }],
+      skipped: [{ operation: ops[1], result: { ok: false, code: failure.code, changedDocument: false, failure } }] };
+    return reportRun({ status: 'failed', failure, operations: ops, applyResults: [applyResult],
+      conclusion: productText('partial_sync', 'en'),
+      conclusionSource: { origin: 'product', key: 'writeback', outcome: 'partial_sync', prefixLength: 0 } },
+    { settlement: Settlement.settle({ operations: ops, applyResult }).facts });
+  };
+  const withPrimary = primaryFailure => run => ({ ...Settlement.projectRunSettlement(run), primaryFailure });
+  for (const locale of ['en', 'zh']) {
+    const evidence = identityFailure({ evidence: identityFields });
+    const expected = Transcript.formatIdentityEvidence(evidence, locale);
+    assert.ok(expected);
+    // This branch's settlement keeps no evidence; the report event's failure supplies it.
+    assert.equal(projectOutcome(runFor(evidence), locale).identityCheck, expected);
+    const diagnostic = identityFailure({ diagnostic: identityFields });
+    assert.equal(Completion.projectFinishedRun(runFor(identityFailure({})), locale,
+      { projectRunSettlement: withPrimary(diagnostic) }).identityCheck, expected);
+    const other = identityFailure({ evidence: identityFields }, 'stale_source_changed');
+    const otherOutcome = projectOutcome(runFor(other), locale);
+    assert.equal(otherOutcome.kind, 'partly-written');
+    assert.equal(otherOutcome.identityCheck, '');
   }
 });
 

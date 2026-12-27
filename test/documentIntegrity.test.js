@@ -815,7 +815,8 @@ test('a tree selection left by a failed switch cannot prove readiness on reopen'
   const result = await editor.apply();
   assert.deepEqual(editor.opens, [editor.target, editor.target]);
   assert.deepEqual(editor.writes, []);
-  assert.equal(Date.now() - started, 9000 + 1200 + 9000);
+  // The reopen keeps waiting through its whole navigation window.
+  assert.equal(Date.now() - started, 9000 + 1200 + 19000);
   assert.equal(result.skipped.length, 1);
   assert.deepEqual(editor.receipts, result.skipped);
   const skipped = result.skipped[0].result;
@@ -824,7 +825,7 @@ test('a tree selection left by a failed switch cannot prove readiness on reopen'
   assert.equal(skipped.failure.stage, 'navigation');
   assert.equal(skipped.failure.changedDocument, false);
   assert.deepEqual(skipped.failure.evidence, { initialActivePath: editor.target, lastActivePath: editor.target,
-    openedMethod: 'dom-click', elapsedMs: 9000, writeStarted: false });
+    openedMethod: 'dom-click', elapsedMs: 19000, writeStarted: false });
 });
 
 test('a late tree selection after a failed opener cannot authorize a write to the old document', async context => {
@@ -957,9 +958,10 @@ test('a positive readiness capture cannot downgrade to equal-byte fallback durin
     });
     const result = await editor.apply({ reviewingPolicy: 'no-trace-undo' });
     assert.deepEqual(editor.writes, [], mount);
-    assert.equal(editor.opens.length, mount === 'retry' ? 2 : 1);
+    assert.equal(editor.opens.length, 2, 'a lost binding gets the single reopen');
     assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
     assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+    assert.equal(result.skipped[0].result.failure.evidence.reopenAttempted, true);
   }
 });
 
@@ -1002,6 +1004,109 @@ test('a replacement at the same path during the delay cannot replace the pinned 
   assert.deepEqual(editor.writes, []);
   assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
   assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
+  assert.equal(result.skipped[0].result.failure.evidence.identityReason, 'target_changed');
+  assert.equal(result.skipped[0].result.failure.evidence.reopenAttempted, true);
+});
+
+const lateStoreHint = (editor, id) => {
+  editor.win.overleaf = { unstable: { store: { get: key => key === 'editor.open_doc_id' ? id() : undefined } } };
+};
+
+test('an unconfirmed identity gets one reopen and writes once the target document is confirmed', async context => {
+  let hint = idFor('main.tex');
+  const editor = pendingNavigation(context, {
+    onOpen(api) { api.setActive(editor.target); },
+    // Overleaf's navigation hint catches up during the shared reopen delay.
+    onDelay(_api, ms) { if (ms === 1200) hint = idFor(editor.target); }
+  });
+  lateStoreHint(editor, () => hint);
+  const result = await editor.apply();
+  assert.equal(result.ok, true);
+  assert.deepEqual(editor.opens, [editor.target, editor.target]);
+  assert.deepEqual(editor.writes, [editor.target]);
+  assert.equal(editor.files.get(editor.target), 'updated');
+  assert.equal(editor.files.get('main.tex'), 'same');
+  assert.deepEqual(editor.receipts, result.applied);
+});
+
+test('a persistent identity conflict is reopened once, then blocks the path with content-free evidence', async context => {
+  const editor = pendingNavigation(context, { onOpen(api) { api.setActive(editor.target); } });
+  lateStoreHint(editor, () => idFor('main.tex'));
+  const operations = ['first', 'second'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations });
+  assert.deepEqual(editor.opens, [editor.target, editor.target]);
+  assert.deepEqual(editor.writes, []);
+  assert.deepEqual(result.skipped.map(entry => entry.result.failure.code), ['document_identity_mismatch', 'prior_edit_failed']);
+  const skipped = result.skipped[0].result;
+  assert.equal(skipped.code, 'document_identity_mismatch');
+  assert.equal(skipped.changedDocument, false);
+  assert.equal(skipped.reason, skipped.failure.userMessage);
+  assert.deepEqual(skipped.failure.evidence, { writeStarted: false, identityReason: 'navigation_conflict',
+    firstIdentityReason: 'navigation_conflict', identityState: 'unavailable', elapsedMs: 9000 + 19000, reopenAttempted: true });
+  assert.match(skipped.debug.stage, /navigation_conflict$/);
+  assert.equal(skipped.debug.elapsedMs, 9000 + 19000);
+  assert.equal(skipped.debug.identityState, 'unavailable');
+  assert.equal(skipped.debug.reopenAttempted, true);
+  assert.equal('firstIdentityReason' in skipped.debug, false, 'debug names a first reason only when it differs');
+  assert.equal(result.skipped[1].result.failure.evidence.predecessorCode, 'document_identity_mismatch');
+});
+
+test('a slow switch that confirms identity late in the reopen window writes once, within the caller deadline', async context => {
+  // Identity becomes confirmable 12 s into the reopen, after a full first readiness window.
+  const confirmAt = 9000 + 1200 + 12000;
+  for (const budget of [Infinity, 11000]) {
+    const editor = pendingNavigation(context, { onOpen(api) { api.setActive(editor.target); } });
+    const started = Date.now();
+    lateStoreHint(editor, () => idFor(Date.now() - started >= confirmAt ? editor.target : 'main.tex'));
+    const result = await editor.apply(budget === Infinity ? {} : { deadlineAt: started + 9000 + 1200 + budget });
+    assert.deepEqual(editor.opens, [editor.target, editor.target]);
+    if (budget === Infinity) {
+      assert.equal(result.ok, true);
+      assert.equal(Date.now() - started, confirmAt);
+      assert.deepEqual(editor.writes, [editor.target]);
+      assert.equal(editor.files.get(editor.target), 'updated');
+      assert.equal(editor.files.get('main.tex'), 'same');
+      assert.deepEqual(editor.receipts, result.applied);
+      continue;
+    }
+    assert.equal(Date.now() - started, 9000 + 1200 + budget);
+    assert.deepEqual(editor.writes, []);
+    assert.deepEqual(result.skipped[0].result.failure.evidence, { writeStarted: false, identityReason: 'navigation_conflict',
+      firstIdentityReason: 'navigation_conflict', identityState: 'unavailable', elapsedMs: 9000 + budget, reopenAttempted: true });
+  }
+});
+
+test('identity evidence keeps the first unconfirmed cause next to the cause at the deadline', async context => {
+  const editor = pendingNavigation(context, { onOpen(api) {
+    // The mounted view first carries the previous document's ranges.
+    api.setActive(editor.target);
+    api.views.get(editor.target).state.values[0].ranges.docId = idFor('main.tex');
+  } });
+  const started = Date.now();
+  lateStoreHint(editor, () => Date.now() - started >= 3000 ? idFor('main.tex') : undefined);
+  const result = await editor.apply();
+  assert.deepEqual(editor.writes, []);
+  const { evidence } = result.skipped[0].result.failure;
+  assert.equal(evidence.firstIdentityReason, 'identity_conflict');
+  assert.equal(evidence.identityReason, 'navigation_conflict');
+  assert.equal(evidence.reopenAttempted, true);
+  assert.equal(result.skipped[0].result.debug.firstIdentityReason, 'identity_conflict');
+});
+
+test('a target document replaced during the first attempt is never reopened', async context => {
+  const editor = pendingNavigation(context, { onOpen(api) {
+    const replacementId = idFor('replacement.tex');
+    api.win._ide.project.rootFolder.folders[0].docs[0]._id = replacementId;
+    api.views.get(editor.target).state.values[0].ranges.docId = replacementId;
+    api.setActive(editor.target);
+  } });
+  const operations = ['first', 'second'].map(replaceAll => ({ type: 'edit', path: editor.target, replaceAll }));
+  const result = await editor.apply({ operations });
+  assert.deepEqual(editor.opens, [editor.target]);
+  assert.deepEqual(editor.writes, []);
+  assert.deepEqual(result.skipped.map(entry => entry.result.failure.code), ['document_identity_mismatch', 'prior_edit_failed']);
+  assert.equal(result.skipped[0].result.failure.evidence.identityReason, 'target_changed');
+  assert.equal(result.skipped[0].result.failure.evidence.reopenAttempted, false);
 });
 
 test('edits on one path wait behind a failed navigation and write in original order', async context => {
@@ -1143,7 +1248,7 @@ test('the batch deadline bounds both the reopen delay and the second readiness w
   }
 });
 
-test('the last readiness sample after a late timer accepts a mounted target but never retries conflicting identity', async context => {
+test('the last readiness sample after a late timer accepts a mounted target and reopens conflicting identity only once', async context => {
   for (const switched of [true, false]) {
     const editor = pendingNavigation(context, { onDelay(api) {
       if (Date.now() - started !== 9000) return;
@@ -1153,10 +1258,14 @@ test('the last readiness sample after a late timer accepts a mounted target but 
     } });
     const started = Date.now();
     const result = await editor.apply();
-    assert.deepEqual(editor.opens, [editor.target]);
+    assert.deepEqual(editor.opens, switched ? [editor.target] : [editor.target, editor.target]);
     assert.equal(result.ok, switched);
     assert.deepEqual(editor.writes, switched ? [editor.target] : []);
-    if (!switched) assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+    if (!switched) {
+      assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+      assert.equal(result.skipped[0].result.failure.evidence.identityReason, 'navigation_conflict');
+      assert.equal(result.skipped[0].result.failure.evidence.reopenAttempted, true);
+    }
   }
 });
 
@@ -1173,16 +1282,22 @@ test('a single late wake cannot confirm a switch from fallback evidence alone', 
   assert.equal(result.skipped[0].result.failure.code, 'target_editor_not_ready');
 });
 
-test('an inconclusive last sample preserves the preceding identity mismatch and stops reopening', async context => {
+test('an inconclusive last sample preserves the preceding identity mismatch through its single reopen', async context => {
   const editor = pendingNavigation(context, { onDelay(api) {
     if (Date.now() - started === 8900) api.win._ide.editor = { open_doc_id: idFor('main.tex') };
     if (Date.now() - started === 9000) delete api.win._ide.editor;
   } });
   const started = Date.now();
   const result = await editor.apply();
-  assert.deepEqual(editor.opens, [editor.target]);
+  assert.deepEqual(editor.opens, [editor.target, editor.target]);
   assert.deepEqual(editor.writes, []);
   assert.equal(result.skipped[0].result.failure.code, 'document_identity_mismatch');
+  assert.equal(result.skipped[0].result.failure.evidence.identityReason, 'navigation_conflict');
+  assert.equal(result.skipped[0].result.failure.evidence.reopenAttempted, true);
+  // The reopen ended without a switch; the wait covers both attempts.
+  assert.equal(result.skipped[0].result.failure.evidence.elapsedMs, 9000 + 19000);
+  assert.equal(result.skipped[0].result.debug.elapsedMs, 9000 + 19000);
+  assert.equal(result.skipped[0].result.debug.reopenAttempted, true);
 });
 
 test('the retry shares a bounded navigation deadline between the tree opener and editor wait', async context => {
@@ -1528,8 +1643,10 @@ test('unavailable ranges and stale navigation hints use the bounded strict fallb
       const writeStartedAt = Date.now();
       const write = await mismatch.apply(mismatch.snapshot().files, [{ type: 'edit', path: 'main.tex', replaceAll: 'changed' }]);
       assert.equal(write.skipped[0].result.failure.code, 'document_identity_mismatch');
+      assert.equal(write.skipped[0].result.failure.evidence.identityReason, 'navigation_conflict');
       assert.deepEqual(mismatch.writes, []);
-      assert.equal(Date.now() - writeStartedAt, 9000);
+      // The caller deadline bounds each attempt; the conflict gets the single reopen.
+      assert.equal(Date.now() - writeStartedAt, 9000 + 1200 + 19000);
       t.mock.method(Date, 'now', () => clock);
     }
   }
@@ -1540,6 +1657,60 @@ test('unavailable ranges and stale navigation hints use the bounded strict fallb
   assert.equal(admitted.identityState, 'fallback');
   assert.equal(admitted.documentIdentity, undefined);
   assert.ok(clock - before >= Tree.ACTIVE_EDITOR_STABILITY_MS);
+});
+
+test('a stale legacy hint or detached view cannot block identity that the store hint and ranges confirm', async t => {
+  let clock = 1000;
+  t.mock.method(Date, 'now', () => clock);
+  const text = 'body\n';
+  const ranges = name => [{ ranges: { docId: idFor(name), changes: [], comments: [] }, threads: {} }];
+  const live = { dom: { isConnected: true }, state: { doc: { toString: () => text, length: text.length }, values: ranges('main.tex') },
+    dispatch() {} };
+  const detached = { dom: { isConnected: false }, state: { ...live.state, values: ranges('sample.bib') }, dispatch() {} };
+  let views = [live], store = {};
+  const win = { location: { pathname: '/project/' + PROJECT }, CodexOverleafProjectFiles: Files,
+    _ide: { project: { _id: PROJECT, rootFolder: projectTree(['main.tex', 'sample.bib']) },
+      editor: { open_doc_id: idFor('sample.bib') } },
+    overleaf: { unstable: { store: { get: key => store[key] } } },
+    setTimeout(fn, ms) { clock += ms; queueMicrotask(fn); return 1; }, clearTimeout() {} };
+  const tree = Tree.create({ window: win, document: { querySelectorAll: () => [] },
+    getCodeMirrorEditorViews: () => views, readActiveEditorText: () => text, getActiveFilePathFromEditorStore: () => 'main.tex',
+    getActiveEditorIdentity: () => ({ type: 'codemirror-view', view: live, doc: live.state.doc }) });
+  const capture = () => tree.captureEditorDocument({ path: 'main.tex' });
+  assert.equal(capture().reason, 'navigation_conflict', 'without a store hint the legacy ID still vetoes');
+  store = { 'editor.open_doc_id': idFor('main.tex') };
+  const admitted = capture();
+  assert.equal(admitted.ok, true);
+  assert.equal(admitted.documentIdentity.documentId, idFor('main.tex'));
+  assert.equal(admitted.legacyHintIgnored, true);
+  const ready = await tree.waitForActiveEditorText('main.tex', 1500);
+  assert.equal(ready.identityState, 'match');
+  assert.equal(ready.documentIdentity.documentId, idFor('main.tex'));
+  for (const hints of [{ 'editor.open_doc_id': idFor('sample.bib') },
+    { 'editor.open_doc_id': idFor('main.tex'), 'editor.openDocId': idFor('sample.bib') }]) {
+    store = hints;
+    assert.equal(capture().reason, 'navigation_conflict');
+  }
+  store = { 'editor.open_doc_id': idFor('main.tex') };
+  live.state.values = ranges('sample.bib');
+  assert.equal(capture().reason, 'navigation_conflict', 'stale ranges still conflict with the store hint');
+  live.state.values = ranges('main.tex');
+  views = [detached, live];
+  assert.equal(capture().ok, true, 'a detached view is not a mounted editor');
+  views = [live, { ...live, state: { ...live.state } }];
+  assert.equal(capture().reason, 'identity_ambiguous', 'two connected views stay ambiguous');
+
+  // The page-load document is written first; the legacy ID then lags behind the store.
+  const initial = { 'Figures/figure.tex': 'figure body', 'main.tex': 'main body' };
+  let opened = 'Figures/figure.tex';
+  const h = harness(t, initial, { onOpen(_api, path) { opened = path; } });
+  h.win._ide.editor = { open_doc_id: idFor('Figures/figure.tex') };
+  h.win.overleaf = { unstable: { store: { get: key => key === 'editor.open_doc_id' ? idFor(opened) : undefined } } };
+  const result = await h.apply(h.snapshot().files, [{ type: 'edit', path: 'Figures/figure.tex', replaceAll: 'figure new' },
+    { type: 'edit', path: 'main.tex', replaceAll: 'main new' }]);
+  assert.equal(result.ok, true, JSON.stringify(result.skipped));
+  assert.deepEqual(h.writes, ['Figures/figure.tex', 'main.tex']);
+  assert.equal(h.files.get('main.tex'), 'main new');
 });
 
 test('D1: a legitimate same-file write rebases over unsaved editor changes', async t => {

@@ -1508,3 +1508,54 @@ test('Antigravity sign-in can be cancelled by button or dialog close, resets bus
   assert.equal(dialog._instance.antigravityState.status.signedIn, true);
   dialog.destroy();
 });
+
+test('the outcome Details list the identity check for an identity skip and nothing extra for other codes', () => {
+  const Settlement = require('../extension/src/shared/writebackSettlement');
+  const doc = createFakeDocument();
+  const prevDoc = globalThis.document, prevWindow = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = { sessionStorage: { getItem: () => null, setItem() {} } };
+  try {
+    const tr = (key, params) => I18n.t('en', key, params);
+    const timeline = RunTimelineView.create({
+      I18n, FailureReasons, RunPresence, RunResultActions: RunResultActions.create({ tr, document: doc }),
+      tr, tx: en => en, rawTr: tr, rawTx: en => en, getPanelBrandId: () => 'codex', getLocale: () => 'en',
+      getPanel: () => doc.createElement('div'), getState: () => ({ runs: [] }), formatElapsed: () => '0s',
+      cssEscape: s => s, sanitizeAssistantVisibleText: v => String(v || ''), sanitizeAssistantVisibleValue: v => v,
+      renderMarkdownBlockText: (node, text) => { node.textContent = text; },
+      projectRunSettlement: Settlement.projectRunSettlement
+    });
+    const evidence = { writeStarted: false, identityReason: 'navigation_conflict', firstIdentityReason: 'identity_unavailable',
+      identityState: 'unavailable', elapsedMs: 28000, reopenAttempted: true };
+    const ops = ['intro.tex', 'main.tex'].map(path => ({ type: 'edit', path, replaceAll: 'new' }));
+    const details = code => {
+      const { evidence: _ignored, ...canonical } = FailureReasons.normalizeFailureReason({ ok: false, code }, ops[1]);
+      const failure = { ...canonical, changedDocument: false, evidence };
+      const applyResult = { applied: [{ operation: ops[0], result: { ok: true, changedDocument: true, verified: true } }],
+        skipped: [{ operation: ops[1], result: { ok: false, code, changedDocument: false, failure } }] };
+      const report = AgentTranscript.buildHumanCompletionReport({ status: 'failed', failure, operations: ops,
+        applyResults: [applyResult], includeWriteResult: true, undoCount: 0,
+        conclusion: AgentTranscript.projectProductConclusion({ origin: 'product', key: 'partial_sync' }, 'en'),
+        conclusionSource: { origin: 'product', key: 'writeback', outcome: 'partial_sync', prefixLength: 0 } });
+      const event = { kind: 'report', title: report.title, status: report.status, detail: report.text,
+        detailStructured: report.structured, failure };
+      const run = { id: 'identity-' + code, mode: 'auto', status: 'failed', events: [event],
+        settlement: Settlement.settle({ operations: ops, applyResult }).facts };
+      const section = timeline.renderCompletionReport(event, run);
+      const card = section.querySelector('.run-outcome-details');
+      assert.ok(card, 'the outcome card renders its Details disclosure');
+      const terms = card.querySelectorAll('dt').map(node => node.textContent);
+      const values = card.querySelectorAll('dd').map(node => node.textContent);
+      return { failure, rows: terms.map((term, index) => [term, values[index]]) };
+    };
+    const identity = details('document_identity_mismatch');
+    const row = identity.rows.find(([term]) => term === tr('identityCheckLabel'));
+    assert.deepEqual(row, [tr('identityCheckLabel'), AgentTranscript.formatIdentityEvidence(identity.failure, 'en')]);
+    const other = details('stale_source_changed');
+    assert.equal(other.rows.some(([term]) => term === tr('identityCheckLabel')), false);
+    assert.deepEqual(other.rows.map(([term]) => term), identity.rows.map(([term]) => term).filter(term => term !== tr('identityCheckLabel')));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWindow;
+  }
+});

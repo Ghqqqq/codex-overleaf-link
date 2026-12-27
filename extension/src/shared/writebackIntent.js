@@ -82,6 +82,8 @@
     if (operation.type === 'delete') return failure.code === 'source_zip_unavailable';
     if (operation.type !== 'edit') return false;
     if (failure.stage === 'navigation' || failure.code === 'write_operation_failed') return true;
+    // An unconfirmed editor identity is checked before any dispatch.
+    if (failure.code === 'document_identity_mismatch' && failure.evidence?.writeStarted === false) return true;
     return dependent && failure.evidence?.writeStarted === false && (failure.code === 'prior_edit_failed'
       || (failure.code === 'stale_source_changed' && failure.operationType === 'retry-edit'));
   }

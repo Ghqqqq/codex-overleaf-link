@@ -1708,8 +1708,15 @@
   }
 
   function findCodeMirrorEditorView() {
+    let detached = null;
     for (const [source, candidate] of codeMirrorEditorViewCandidates()) {
       if (isCodeMirrorEditorView(candidate)) {
+        // Prefer a connected view, as identity capture does; a replaced view can
+        // stay referenced by an earlier source after its DOM is detached.
+        if (candidate.dom?.isConnected === false) {
+          detached ||= { view: candidate, source };
+          continue;
+        }
         return {
           view: candidate,
           source
@@ -1717,7 +1724,7 @@
       }
     }
 
-    return null;
+    return detached;
   }
 
   function getOverleafUnstableStore() {
