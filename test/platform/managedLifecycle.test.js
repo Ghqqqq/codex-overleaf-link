@@ -209,6 +209,35 @@ test('failed registration preserves an installed pair that can still start', asy
   assert.equal((await pingInstalled(f, 'update.status')).result.installedAligned, true);
 });
 
+test('rollback restores the active Native pointer when its comparison read is denied', async t => {
+  const f = managedFixture(t);
+  f.install(sourceVersion);
+  const pointer = path.join(f.context.nativeRoot, 'active-version');
+  const settlementError = new Error('Settlement failed');
+  let rollingBack = false;
+  let denied = false;
+  const recovery = loadWithFs('native-host/src/managedInstallRecovery.js', { ...fs, openSync(file, ...args) {
+    if (rollingBack && file === pointer) {
+      denied = true;
+      throw Object.assign(new Error('Pointer unreadable'), { code: 'EACCES' });
+    }
+    return fs.openSync(file, ...args);
+  } });
+  const faulty = f.loadInstaller({
+    './managedInstallRecovery': recovery,
+    './updateManager': { settleReinstalledUpdate() {
+      rollingBack = true;
+      throw settlementError;
+    } }
+  });
+  let failure;
+  try { f.install(targetVersion, faulty); } catch (error) { failure = error; }
+  assert.equal(denied, true);
+  assert.equal(fs.readFileSync(pointer, 'utf8').trim(), sourceVersion);
+  assert.equal(failure, settlementError);
+  assert.equal((await pingInstalled(f)).result.version, sourceVersion);
+});
+
 test('failed same-version reinstall retains the previous executable bytes', async t => {
   const f = managedFixture(t);
   const originalPackage = f.packageFor(targetVersion);

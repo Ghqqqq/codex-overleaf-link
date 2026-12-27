@@ -6,13 +6,15 @@ const crypto = require('node:crypto');
 const { updateError } = require('./updateTrust');
 const { MUTATION_LOCK_STALE_MS, removeStaleUpdateFileLock } = require('./updateManager');
 
+class UnsafeInstallFileError extends Error {}
+
 function checkInstallFile(filename) {
   const stat = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
   if (stat && !stat.isFile()) {
     const reason = stat.isSymbolicLink()
       ? 'Remove the symbolic link and retry the installation.'
       : 'Move the existing entry aside and retry the installation.';
-    throw new Error('Expected a regular file at ' + filename + '. ' + reason);
+    throw new UnsafeInstallFileError('Expected a regular file at ' + filename + '. ' + reason);
   }
   return stat;
 }
@@ -26,7 +28,7 @@ function snapshotInstallFile(filename) {
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
     if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) {
-      throw new Error('Managed installation file changed during backup: ' + filename);
+      throw new UnsafeInstallFileError('Managed installation file changed during backup: ' + filename);
     }
     return { filename, bytes: fs.readFileSync(fd), mode: Number(opened.mode) & 0o777 };
   } finally { fs.closeSync(fd); }
@@ -99,8 +101,14 @@ function createInstallRestorePoint({ nativeRoot, version, files }) {
           return;
         }
         // A failed rename can leave the original file intact and still busy.
-        const current = snapshotInstallFile(snapshot.filename);
-        if (current.mode === snapshot.mode && current.bytes?.equals(snapshot.bytes)) return;
+        try {
+          const current = snapshotInstallFile(snapshot.filename);
+          if (current.mode === snapshot.mode && current.bytes?.equals(snapshot.bytes)) return;
+        } catch (error) {
+          if (error instanceof UnsafeInstallFileError || ['ELOOP', 'EISDIR', 'ENOTDIR'].includes(error.code)) throw error;
+          // Comparison is optional. A file we cannot read may still be
+          // replaceable, and replaceInstallFile checks the path again.
+        }
         replaceInstallFile(snapshot.filename, snapshot.bytes, snapshot.mode);
       });
       if (errors.length) throw updateError('managed_install_restore_failed',
