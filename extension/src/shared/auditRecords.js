@@ -33,6 +33,7 @@
     'server_content_mismatch', 'server_binary_unavailable', 'binary_digest_unavailable'];
   const SAVE_RECOVERY_REASONS = new Set([...SAVE_MATCH_REASONS, 'codex_cancelled']);
   const SAVE_ATTEMPT_RESULTS = new Set([...SAVE_MATCH_REASONS, 'matched', 'snapshot_unavailable']);
+  const ZIP_ENDPOINT_CATEGORIES = new Set(['project-download-zip', 'download-project', 'other']);
   const FAILURE_EVIDENCE_TOKEN_FIELDS = ['identityReason', 'firstIdentityReason', 'identityState', 'predecessorCode',
     'originalCode'];
 
@@ -389,7 +390,7 @@
     const syncSeen = events.some(event => event.activity?.kind === 'sync');
     const sync = lastMatch(events, event => event.activity?.kind === 'sync'
       && (Number.isSafeInteger(event.activity.written) || Number.isSafeInteger(event.activity.skipped)))?.activity;
-    const save = lastMatch(events, event => event.kind === 'technical' && isSaveVerificationDetail(event.detail))?.detail;
+    const save = lastMatch(events.map(eventSaveVerification), Boolean);
     if (!settlement && !syncSeen && !save) return undefined;
     const failures = (Array.isArray(settlement?.failures) ? settlement.failures
       : [settlement?.primaryFailure]).filter(isPlainObject);
@@ -479,6 +480,14 @@
     return category ? { [key + 'Category']: category } : {};
   }
 
+  // Storage digests an object `detail`, so a stored event carries the
+  // allowlisted copy from SettlementFacts.compactEventSaveVerification instead.
+  function eventSaveVerification(event) {
+    if (event.kind !== 'technical') return undefined;
+    return isSaveVerificationDetail(event.detail) ? event.detail
+      : isSaveVerificationDetail(event.saveVerification) ? event.saveVerification : undefined;
+  }
+
   function isSaveVerificationDetail(detail) {
     return isPlainObject(detail) && typeof detail.state === 'string' && (Array.isArray(detail.attempts)
       || typeof detail.signal === 'string' || typeof detail.source === 'string');
@@ -498,7 +507,7 @@
         ...summarizeIntegerFields(attempt, ['elapsedMs', 'waitMs', 'pauseMs'], DIAGNOSTIC_MS_LIMIT),
         zip: summarizeZipTiming(attempt.zipTiming)
       })),
-      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT ? true : undefined
+      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT || value.attemptsTruncated === true ? true : undefined
     });
   }
 
@@ -515,15 +524,17 @@
         bytes: boundedInteger(attempt.bytes, DIAGNOSTIC_BYTES_LIMIT),
         errorCategory: categorizeError(attempt.error)
       })),
-      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT ? true : undefined
+      attemptsTruncated: attempts.length > WRITEBACK_ATTEMPT_LIMIT || value.attemptsTruncated === true ? true : undefined
     });
   }
 
   // ZIP endpoints are URLs containing the project ID; export only one of three
-  // fixed kinds, never text derived from the input.
+  // fixed kinds, never text derived from the input. A stored copy already
+  // holds one of these kinds.
   function zipEndpointCategory(value) {
     const text = stringField(value);
     if (!text) return undefined;
+    if (ZIP_ENDPOINT_CATEGORIES.has(text)) return text;
     if (/\/project\/[^/?#]+\/download\/zip(?:[/?#]|$)/i.test(text)) return 'project-download-zip';
     if (/\/download\/project\/[^/?#]+(?:[/?#]|$)/i.test(text)) return 'download-project';
     return 'other';

@@ -782,6 +782,12 @@
         if (detail !== undefined) {
           compact.detail = detail;
         }
+        // The digest above drops a save confirmation; keep the allowlisted
+        // copy that the diagnostics export reads in its own field.
+        var saveVerification = SettlementFacts.compactEventSaveVerification(event, normalizeTextField);
+        if (saveVerification) {
+          compact.saveVerification = saveVerification;
+        }
         // Preserve the structured completion-report payload + structured
         // failure with their object shape intact (the generic detail
         // compactor would redact unknown objects to a {redacted,hash}

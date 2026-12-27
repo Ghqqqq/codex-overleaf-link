@@ -10,6 +10,10 @@
   const SETTLEMENT_FACTS_MAX_BYTES = 32 * 1024;
   const SESSION_SETTLEMENT_DETAIL_MAX_BYTES = 512 * 1024;
   const DIAGNOSTIC_ELAPSED_MS_MAX = 24 * 60 * 60 * 1000;
+  const SAVE_VERIFICATION_ATTEMPT_LIMIT = 10;
+  const SAVE_VERIFICATION_TEXT_MAX_CHARS = 200;
+  const ZIP_ENDPOINT_KINDS = Object.freeze(['project-download-zip', 'download-project', 'other']);
+  const URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
   const RECOVERY_FIELDS = Object.freeze([
     'appliedOperations', 'undoOperations', 'undoBaseFiles', 'undoTrackedChanges',
     'undoExpectedFiles', 'undoStatus', 'interruptedDraft'
@@ -252,6 +256,110 @@
     return rest;
   }
 
+  // Diagnostics-only copy of a post-write save confirmation, kept in the
+  // event's own `saveVerification` field because both storage compactors digest
+  // an object `detail`. It holds only what AuditRecords.summarizeWriteback
+  // reads; nothing renders it and no settlement decision reads it. The raw
+  // detail wins; a stored copy is re-compacted on every later save.
+  function compactEventSaveVerification(event, normalizeString) {
+    if (!isPlainObject(event) || event.kind !== 'technical') return undefined;
+    const raw = isSaveVerificationShape(event.detail);
+    return compactSaveVerification(raw ? event.detail : event.saveVerification, normalizeString);
+  }
+
+  function compactSaveVerification(value, normalizeString) {
+    if (!isSaveVerificationShape(value)) return undefined;
+    const copy = withoutUndefined({
+      ok: typeof value.ok === 'boolean' ? value.ok : undefined,
+      state: diagnosticText(value.state, normalizeString),
+      signal: diagnosticText(value.signal, normalizeString),
+      source: diagnosticText(value.source, normalizeString),
+      recovered: typeof value.recovered === 'boolean' ? value.recovered : undefined,
+      recoveryReason: diagnosticText(value.recoveryReason, normalizeString),
+      primary: isPlainObject(value.primary) ? nonEmpty(withoutUndefined({
+        state: diagnosticText(value.primary.state, normalizeString),
+        signal: diagnosticText(value.primary.signal, normalizeString)
+      })) : undefined,
+      zipTiming: compactZipTiming(value.zipTiming, normalizeString),
+      ...compactAttempts(value, attempt => withoutUndefined({
+        attempt: diagnosticNumber(attempt.attempt),
+        result: diagnosticText(attempt.result, normalizeString),
+        ...diagnosticNumbers(attempt, ['pauseMs', 'elapsedMs', 'waitMs']),
+        zipTiming: compactZipTiming(attempt.zipTiming, normalizeString)
+      }))
+    });
+    return isSaveVerificationShape(copy) ? copy : undefined;
+  }
+
+  // snapshotRouter's ZIP `diagnostics`. An endpoint is a URL with the project
+  // ID, so only AuditRecords' three export kinds are stored.
+  function compactZipTiming(value, normalizeString) {
+    if (!isPlainObject(value)) return undefined;
+    const copy = withoutUndefined({
+      ...diagnosticNumbers(value, ['totalMs', 'timeoutBudgetMs']),
+      ...compactAttempts(value, attempt => withoutUndefined({
+        endpoint: zipEndpointKind(attempt.endpoint),
+        ...diagnosticNumbers(attempt, ['status', 'elapsedMs', 'timeToHeadersMs', 'downloadMs', 'extractMs', 'bytes']),
+        error: diagnosticText(attempt.error, normalizeString)
+      }))
+    });
+    return nonEmpty(copy);
+  }
+
+  function compactAttempts(value, compactAttempt) {
+    if (!Array.isArray(value.attempts)) return {};
+    const attempts = value.attempts.filter(isPlainObject);
+    return {
+      attempts: attempts.slice(0, SAVE_VERIFICATION_ATTEMPT_LIMIT).map(compactAttempt),
+      attemptsTruncated: attempts.length > SAVE_VERIFICATION_ATTEMPT_LIMIT || value.attemptsTruncated === true
+        ? true : undefined
+    };
+  }
+
+  // Same shape check as AuditRecords.isSaveVerificationDetail.
+  function isSaveVerificationShape(value) {
+    return isPlainObject(value) && typeof value.state === 'string' && (Array.isArray(value.attempts)
+      || typeof value.signal === 'string' || typeof value.source === 'string');
+  }
+
+  function zipEndpointKind(value) {
+    if (typeof value !== 'string' || !value) return undefined;
+    if (ZIP_ENDPOINT_KINDS.includes(value)) return value;
+    if (/\/project\/[^/?#]+\/download\/zip(?:[/?#]|$)/i.test(value)) return 'project-download-zip';
+    if (/\/download\/project\/[^/?#]+(?:[/?#]|$)/i.test(value)) return 'download-project';
+    return 'other';
+  }
+
+  // URLs go first, then the caller's stored-text redaction and the bound.
+  function diagnosticText(value, normalizeString) {
+    if (typeof value !== 'string') return undefined;
+    const withoutUrls = value.replace(URL_PATTERN, '[url]');
+    const text = typeof normalizeString === 'function' ? normalizeString(withoutUrls) : withoutUrls;
+    if (typeof text !== 'string' || !text) return undefined;
+    return text.length > SAVE_VERIFICATION_TEXT_MAX_CHARS
+      ? text.slice(0, SAVE_VERIFICATION_TEXT_MAX_CHARS - 1) + '…' : text;
+  }
+
+  function diagnosticNumbers(value, keys) {
+    return Object.fromEntries(keys.map(key => [key, diagnosticNumber(value[key])]));
+  }
+
+  function diagnosticNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+  }
+
+  function withoutUndefined(value) {
+    return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+  }
+
+  function nonEmpty(value) {
+    return Object.keys(value).length ? value : undefined;
+  }
+
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
   // Same rule as AuditRecords' export tokens: a letter, then letters, digits,
   // `_` or `-`. No `.` or `:` (file names, hosts, ports, URNs), and no run of
   // 16+ hex characters or UUID anywhere (prefixed document or project IDs).
@@ -391,6 +499,8 @@
     RECOVERY_FIELDS,
     SESSION_SETTLEMENT_DETAIL_MAX_BYTES,
     SETTLEMENT_FACTS_MAX_BYTES,
+    compactEventSaveVerification,
+    compactSaveVerification,
     compactSessionSettlementFacts,
     compactSettlementFacts,
     deriveLegacyProjection,

@@ -925,6 +925,11 @@
         if (event.failure) {
           normalized.failure = sanitizeAssistantVisibleValue(event.failure);
         }
+        const saveVerification = event.kind === 'technical'
+          ? SettlementFacts.compactSaveVerification(event.saveVerification, saveVerificationText) : undefined;
+        if (saveVerification) {
+          normalized.saveVerification = saveVerification;
+        }
         if (Array.isArray(event.compileErrors) && event.compileErrors.length) {
           normalized.compileErrors = event.compileErrors.slice(0, 5)
             .map(item => sanitizeAssistantVisibleText(String(item)))
@@ -1457,6 +1462,12 @@
         if (detail !== undefined) {
           compact.detail = detail;
         }
+        // The digest above drops a save confirmation; keep the allowlisted
+        // copy that the diagnostics export reads in its own field.
+        const saveVerification = SettlementFacts.compactEventSaveVerification(event, saveVerificationText);
+        if (saveVerification) {
+          compact.saveVerification = saveVerification;
+        }
         // Keep the structured report payload + structured failure so the
         // demoted meta block and the recovery action survive a reload.
         if (event.detailStructured) {
@@ -1751,6 +1762,16 @@
       const line = String(rawPath || '').match(/:(\d+)(?::\d+)?(?:[.,;!?])?$/)?.[1];
       return line ? `[local path:${line}]` : '[local path]';
     });
+  }
+
+  // Stored save-confirmation text, redacted like StorageDb's stored text;
+  // SettlementFacts removes URLs and applies the length bound.
+  function saveVerificationText(value) {
+    const redacted = SECRET_REDACTION_PATTERNS.reduce((text, pattern) => {
+      pattern.lastIndex = 0;
+      return text.replace(pattern, '[REDACTED_SECRET]');
+    }, String(value || ''));
+    return sanitizeAssistantVisibleText(redacted);
   }
 
   function containsSecretLikeText(value) {

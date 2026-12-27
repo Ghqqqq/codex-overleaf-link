@@ -485,9 +485,11 @@ test('diagnostics export summarizes writeback skips, save checks and ZIP timings
   // evidence; ZIP timings use snapshotRouter's `zipTiming` name when recorded.
   const saveVerification = { ok: false, state: 'unknown_timeout', signal: 'unavailable',
     reason: `Save reason sentence for ${email}`, recoveryReason: 'server_content_mismatch', zipTiming,
+    primary: { state: 'unavailable', signal: 'unavailable', reason: `Primary reason for ${email}` },
     attempts: [
-      { attempt: 1, result: 'snapshot_unavailable', reason: `GET ${zipUrl} failed`, elapsedMs: 30002, zipTiming },
-      { attempt: 2, result: 'server_content_mismatch', path: secretPath }
+      { attempt: 1, result: 'snapshot_unavailable', reason: `GET ${zipUrl} failed`, pauseMs: 0, elapsedMs: 30002,
+        zipTiming },
+      { attempt: 2, result: 'server_content_mismatch', path: secretPath, pauseMs: 2000 }
     ] };
   const record = {
     errorCode: '',
@@ -537,11 +539,35 @@ test('diagnostics export summarizes writeback skips, save checks and ZIP timings
       bytes: 48213 }
   ] };
   assert.deepEqual(writeback.saveVerification, { ok: false, state: 'unknown_timeout', signal: 'unavailable',
-    recoveryReason: 'server_content_mismatch', attempts: [
-      { attempt: 1, result: 'snapshot_unavailable', elapsedMs: 30002, zip },
-      { attempt: 2, result: 'server_content_mismatch' }
+    recoveryReason: 'server_content_mismatch', primary: { state: 'unavailable', signal: 'unavailable' }, attempts: [
+      { attempt: 1, result: 'snapshot_unavailable', pauseMs: 0, elapsedMs: 30002, zip },
+      { attempt: 2, result: 'server_content_mismatch', pauseMs: 2000 }
     ] });
   assert.deepEqual(writeback.zip, zip);
+
+  // Storage digests an object `detail`. Both compactors keep the allowlisted
+  // `saveVerification` copy, and hydration and re-compaction preserve it.
+  const session = { id: 's', projectId, accountScopeId: 'account-1',
+    runs: [{ ...record, id: 'stored', runProjectId: projectId, status: 'failed' }] };
+  const hydrate = stored => State.normalizePanelState({ activeSessionId: 's',
+    sessions: [JSON.parse(JSON.stringify(stored))] });
+  const toPrimary = stored => Db.buildSessionRecord(stored, { preserveRunActionPayload: true });
+  const toFallback = stored => State.prepareStateForStorage(hydrate(stored)).sessions[0];
+  for (const chain of [[toPrimary, toFallback], [toFallback, toPrimary]]) {
+    let stored = session;
+    for (const persist of chain) {
+      stored = persist(stored);
+      const copy = JSON.stringify(stored.runs[0].events.find(event => event.kind === 'technical').saveVerification)
+        || '';
+      for (const leaked of [projectId, 'secret-name', 'alice.writer', 'overleaf.com', 'download/zip', 'GET ',
+        'Save reason sentence', 'Primary reason']) {
+        assert.equal(copy.includes(leaked), false, `stored save confirmation leaked ${leaked}`);
+      }
+      const restored = AuditRecords.buildDiagnosticBundle({ excludeContent: true, run: hydrate(stored).runs[0] })
+        .run.writeback;
+      assert.deepEqual([restored.saveVerification, restored.zip], [writeback.saveVerification, zip]);
+    }
+  }
 });
 
 test('a save-check ZIP endpoint that sends no response exports its attempt as a timeout', async t => {
