@@ -87,7 +87,7 @@ async function handleUpdateRequest(request, options = {}) {
     }
     switch (request.method) {
       case 'update.status':
-        return okResponse(request.id, readStatusWithoutWaiting(context, request.params || {}));
+        return okResponse(request.id, readStatusWithoutWaiting(context, request.params || {}, options));
       case 'update.bootstrap':
         return okResponse(request.id, await withUpdateMutex(context, () => {
           const gate = getApplyGate(options);
@@ -859,6 +859,19 @@ function confirmUpdate(context, params = {}) {
   return { version: journal.targetVersion, state: 'committed' };
 }
 
+function pendingUserRollback(journal) {
+  return journal?.state === 'applying' && journal.reasonCode === USER_ROLLBACK_REASON;
+}
+
+function revokeRollbackAuthorization(context, journal) {
+  const authorization = readAuthorization(context);
+  if (journal.authorizationId && ['bound', 'consumed'].includes(authorization?.state) && authorization.id === journal.authorizationId
+    && authorization.transactionId === journal.id && authorization.sourceVersion === journal.sourceVersion
+    && authorization.targetVersion === journal.targetVersion) {
+    settleAuthorization(context, journal.authorizationId, 'revoked');
+  }
+}
+
 function rollbackUpdate(context, params = {}) {
   let journal = readJournal(context);
   if (params.transactionId && journal?.id !== params.transactionId) {
@@ -875,6 +888,9 @@ function rollbackUpdate(context, params = {}) {
     throw updateError('update_transaction_mismatch', 'Bootstrap rollback must identify its update transaction.');
   }
   const userRequested = params.reasonCode === USER_ROLLBACK_REASON;
+  if (pendingUserRollback(journal) && !userRequested) {
+    throw updateError('update_transaction_state_changed', 'The update state changed before rollback.');
+  }
   // Check every precondition before writing the rolling-back state, so an
   // unavailable request never turns a working installation into a recovery.
   if (userRequested && (!params.transactionId
@@ -882,13 +898,14 @@ function rollbackUpdate(context, params = {}) {
     throw updateError('update_rollback_unavailable', 'The previous version is no longer available for rollback.');
   }
   const migration = Boolean(journal.bootstrapMigration);
+  const deferSourceActivation = migration || userRequested;
   if (migration) writeJournal(context, { ...journal, state: 'bootstrap_rolling_back' });
   let rollbackEvidence;
   try {
-    rollbackEvidence = rollbackFiles(context, journal, { deferSourceActivation: migration });
+    rollbackEvidence = rollbackFiles(context, journal, { deferSourceActivation, userRequested });
   } catch (error) {
-    // The incomplete state remains. The failure record bounds automatic retries
-    // and lets status report the reason; explicit rollback requests still run.
+    // Retain the intent and evidence. Bootstrap recovery also uses the failure
+    // count to bound its automatic retries.
     const failed = readJournal(context);
     if (failed?.id === journal.id) {
       writeJournal(context, { ...failed, updatedAt: new Date().toISOString(), rollbackFailure: {
@@ -918,19 +935,19 @@ function rollbackUpdate(context, params = {}) {
     previousManifest: undefined,
     rollbackFailure: undefined,
     rollbackEvidence,
+    ...(deferSourceActivation ? { sourceActivationPending: true } : {}),
     ...(migration ? { bootstrapMigration: { ...journal.bootstrapMigration, phase: 'restored',
-      sourceUnchanged: rollbackEvidence.bootstrapSourceUnchanged === true },
-      sourceActivationPending: true } : {})
+      sourceUnchanged: rollbackEvidence.bootstrapSourceUnchanged === true } } : {})
   };
   writeJournal(context, restoredJournal);
+  if (userRequested && !migration) revokeRollbackAuthorization(context, journal);
+  else settleAuthorization(context, journal.authorizationId, 'revoked');
   // The old launcher must not select a source process that cannot understand
   // our recovery record until every file and the durable terminal record exist.
-  if (migration) {
-    settleAuthorization(context, journal.authorizationId, 'revoked');
+  if (deferSourceActivation) {
     atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n');
     writeJournal(context, { ...restoredJournal, sourceActivationPending: false });
   }
-  settleAuthorization(context, journal.authorizationId, 'revoked');
   cleanupStage(journal.stageRoot);
   cleanupOrphanStageRoots(context.updatesRoot);
   return { transactionId: journal.id, version: journal.sourceVersion, state: 'rolled_back', restoredPair: rollbackEvidence };
@@ -1011,6 +1028,16 @@ function rollbackFiles(context, journal, options = {}) {
     sourceRuntime = runtime;
   }
   if (journal.bootstrapMigration) BootstrapUpdate.restoreBootstrap(context, journal);
+  else if (pendingUserRollback(journal)) {
+    if (!sameRuntimeEvidence(journal.rollbackEvidence, source)) {
+      throw updateError('update_rollback_unconfirmed', 'The recovered source files changed before activation.');
+    }
+  } else if (options.userRequested) {
+    // Older updaters also recover "applying" by restoring the source. Pin
+    // both trees before removing the target or consuming the previous slot.
+    writeJournal(context, { ...journal, state: 'applying', reasonCode: USER_ROLLBACK_REASON,
+      rollbackEvidence: source, sourceActivationPending: true, updatedAt: new Date().toISOString() });
+  }
   if (sourceRuntime === previousRuntime) {
     fs.rmSync(runtime, { recursive: true, force: true });
     fs.renameSync(previousRuntime, runtime);
@@ -1081,9 +1108,16 @@ function cleanupOrphanStageRoots(updatesRoot, retainedRoots = []) {
   }
 }
 
-function recoverAndReadStatus(context, params = {}) {
+function recoverAndReadStatus(context, params, options) {
   let journal = readJournal(context);
+  if (journal?.sourceActivationPending && !journal.bootstrapMigration && !getApplyGate(options).idle) {
+    return currentStatus(context, journal);
+  }
   if (journal?.sourceActivationPending && journal.state === 'rolled_back') {
+    if (!journal.bootstrapMigration) {
+      const status = currentStatus(context, journal);
+      if (!status.restoredPair) return status;
+    }
     journal = finishSourceActivation(context, journal);
   }
   const alignedVersion = readAlignedManagedVersion(context);
@@ -1092,7 +1126,10 @@ function recoverAndReadStatus(context, params = {}) {
     journal = { ...journal, state: 'staged', reasonCode: 'update_activation_interrupted', updatedAt: new Date().toISOString() };
     writeJournal(context, journal);
   }
-  if (journal?.state === 'applying') {
+  if (pendingUserRollback(journal)) {
+    rollbackUpdate(context, { transactionId: journal.id, expectedState: journal.state, reasonCode: USER_ROLLBACK_REASON });
+    journal = readJournal(context);
+  } else if (journal?.state === 'applying') {
     const rollbackEvidence = rollbackFiles(context, journal);
     journal = { ...journal, rollbackEvidence, state: 'rolled_back', reasonCode: 'update_interrupted', updatedAt: new Date().toISOString() };
     writeJournal(context, journal);
@@ -1110,10 +1147,11 @@ function recoverAndReadStatus(context, params = {}) {
   }
   if (journal?.state === 'rolled_back' || journal?.state === 'superseded') {
     if (journal.state === 'superseded') cleanupStage(journal.stageRoot);
-    pruneNativeVersions(context.nativeRoot, new Set([
-      readVersionPointer(context.nativeRoot, 'active-version'),
-      readVersionPointer(context.nativeRoot, 'previous-version')
-    ]));
+    // The previous pointer is optional. Without a known active version there
+    // is no safe set of directories to remove, even after a terminal update.
+    const active = readVersionPointer(context.nativeRoot, 'active-version');
+    const previous = readVersionPointer(context.nativeRoot, 'previous-version');
+    if (active) pruneNativeVersions(context.nativeRoot, new Set([active, previous]));
   }
   if (journal?.state === 'committed' && journal.committedEvidence && alignedVersion === journal.targetVersion) {
     const observed = readManagedRuntimeEvidence(context, journal.targetVersion);
@@ -1131,13 +1169,8 @@ function recoverAndReadStatus(context, params = {}) {
   }
   const status = currentStatus(context, journal);
   if (journal?.state === 'rolled_back' && !journal.bootstrapMigration && status.restoredPair) {
-    const authorization = readAuthorization(context);
-    if (['bound', 'consumed'].includes(authorization?.state) && authorization.id === journal.authorizationId
-      && authorization.transactionId === journal.id && authorization.sourceVersion === journal.sourceVersion
-      && authorization.targetVersion === journal.targetVersion) {
-      settleAuthorization(context, journal.authorizationId, 'revoked');
-      status.authorization = publicAuthorization(readAuthorization(context));
-    }
+    revokeRollbackAuthorization(context, journal);
+    status.authorization = publicAuthorization(readAuthorization(context));
     cleanupStage(journal.stageRoot);
   }
   return status;
@@ -1153,7 +1186,8 @@ function finishSourceActivation(context, journal) {
     && (!bootstrap?.digest || bootstrap.digest !== journal.rollbackEvidence?.bootstrapSha256)) {
     throw updateError('update_bootstrap_source_mismatch', 'The recovered Bootstrap bytes changed before activation.');
   }
-  settleAuthorization(context, journal.authorizationId, 'revoked');
+  if (journal.bootstrapMigration) settleAuthorization(context, journal.authorizationId, 'revoked');
+  else revokeRollbackAuthorization(context, journal);
   atomicWriteText(path.join(context.nativeRoot, 'active-version'), journal.sourceVersion + '\n');
   const finished = { ...journal, sourceActivationPending: false };
   writeJournal(context, finished);
@@ -1195,6 +1229,13 @@ function settleReinstalledUpdate(context, version, expected) {
 function currentStatus(context, journal = readJournal(context)) {
   let restoredPair = null;
   let reinstalledPair = null;
+  let installedAligned = !journal?.sourceActivationPending && Boolean(readAlignedManagedVersion(context));
+  // A legacy committed journal may predate both the intent and the target
+  // digests. Its manifest and markers can still describe a displaced target.
+  if (installedAligned && journal?.state === 'committed' && !journal.committedEvidence) {
+    try { readManagedRuntimeEvidence(context, journal.targetVersion); }
+    catch (_) { installedAligned = false; }
+  }
   if (journal?.state === 'rolled_back') {
     try {
       const observed = readManagedRuntimeEvidence(context, journal.sourceVersion);
@@ -1218,7 +1259,7 @@ function currentStatus(context, journal = readJournal(context)) {
     managed: true,
     activeVersion: readVersionPointer(context.nativeRoot, 'active-version'),
     runtimeVersion: context.env?.CODEX_OVERLEAF_ACTIVE_VERSION || RUNNING_VERSION,
-    installedAligned: Boolean(readAlignedManagedVersion(context)),
+    installedAligned,
     previousVersion: readVersionPointer(context.nativeRoot, 'previous-version'),
     transaction: journal ? { ...publicTransaction(journal),
       ...(journal.state === 'awaiting_health' && BootstrapUpdate.migrationHint(context, journal)
@@ -1231,7 +1272,7 @@ function currentStatus(context, journal = readJournal(context)) {
   };
 }
 
-function readStatusWithoutWaiting(context, params = {}) {
+function readStatusWithoutWaiting(context, params, options) {
   const lockPath = path.join(context.updatesRoot, MUTATION_LOCK_FILE);
   const token = crypto.randomUUID();
   let descriptor;
@@ -1241,7 +1282,7 @@ function readStatusWithoutWaiting(context, params = {}) {
     if (error.code !== 'EEXIST') throw error;
     const owner = readJsonSafe(lockPath, null);
     if (Number.isInteger(owner?.pid) && !isProcessAlive(owner.pid) && removeStaleUpdateFileLock(lockPath)) {
-      return readStatusWithoutWaiting(context, params);
+      return readStatusWithoutWaiting(context, params, options);
     }
     // A live mutation owns recovery; report an atomic-file snapshot without
     // queueing behind its network transfer or changing its journal.
@@ -1250,7 +1291,7 @@ function readStatusWithoutWaiting(context, params = {}) {
   try {
     fs.writeFileSync(descriptor, JSON.stringify({ token, pid: process.pid,
       createdAt: Date.now(), expiresAt: Date.now() + MUTATION_LOCK_STALE_MS }));
-    return recoverAndReadStatus(context, params);
+    return recoverAndReadStatus(context, params, options);
   } finally {
     fs.closeSync(descriptor);
     releaseUpdateFileLock({ lockPath, token });
@@ -1260,7 +1301,8 @@ function readStatusWithoutWaiting(context, params = {}) {
 function readAlignedManagedVersion(context) {
   try {
     return assertManagedLayout(context);
-  } catch (_error) {
+  } catch (error) {
+    if (error.code !== 'update_managed_layout_invalid' && error.code !== 'update_not_managed') throw error;
     return '';
   }
 }
@@ -1285,6 +1327,7 @@ function supersedeObsoleteJournal(context, journal, activeVersion) {
   const superseded = {
     ...journal,
     state: 'superseded',
+    sourceActivationPending: false,
     supersededFromState: journal.state,
     supersededByVersion: activeVersion,
     supersededAt: timestamp,
@@ -1422,9 +1465,11 @@ function normalizeCurrentVersion(value, context) {
 function readVersionPointer(root, name) {
   try {
     const value = fs.readFileSync(path.join(root, name), 'utf8').trim();
-    return parseSemver(value) ? value : '';
-  } catch (_error) {
-    return '';
+    if (!parseSemver(value)) throw updateError('update_managed_layout_invalid', 'The managed version pointer is invalid.');
+    return value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw error;
   }
 }
 
@@ -1457,7 +1502,9 @@ function findReleaseAsset(assets, name) {
 function publicTransaction(journal) {
   return {
     id: journal.id,
-    state: journal.state,
+    // Startup can settle a terminal state without consulting installedAligned.
+    // Keep an ordinary rollback in progress until the source pointer is live.
+    state: journal.sourceActivationPending && !journal.bootstrapMigration ? 'applying' : journal.state,
     sourceVersion: journal.sourceVersion,
     targetVersion: journal.targetVersion,
     ...(journal.bootstrapMigration ? { bootstrapRevision: journal.bootstrapMigration.targetRevision } : {}),
