@@ -10,6 +10,14 @@ const {
   supportsToolChoice
 } = require('./providerReasoning');
 
+function resolveChatStreaming({ requestBody = {}, launch = {} } = {}) {
+  const stream = requestBody.stream !== false && launch.upstreamResponseMode !== 'buffered';
+  const options = stream && launch.supportsStreamOptions
+    ? { include_usage: true }
+    : launch.bodyOverrides?.stream_options;
+  return { stream, options };
+}
+
 function buildChatRequest({ requestBody = {}, launch = {}, historyMessages = [] } = {}) {
   const messages = cloneMessages(historyMessages);
   const instructions = normalizeText(requestBody.instructions);
@@ -20,15 +28,14 @@ function buildChatRequest({ requestBody = {}, launch = {}, historyMessages = [] 
   const replayReasoning = requiresReasoningContentReplay(launch, model);
   const { tools, toolKinds } = translateTools(requestBody.tools);
   appendResponsesInput(messages, requestBody.input, { replayReasoning, toolKinds });
+  const { stream, options } = resolveChatStreaming({ requestBody, launch });
   const body = {
     ...(launch.bodyOverrides || {}),
     model,
     messages,
-    stream: requestBody.stream !== false && launch.upstreamResponseMode !== 'buffered'
+    stream
   };
-  if (body.stream && launch.supportsStreamOptions) {
-    body.stream_options = { include_usage: true };
-  }
+  if (options) body.stream_options = options;
   if (tools.length) {
     body.tools = tools;
   }
@@ -325,4 +332,4 @@ function normalizeText(value) {
   return typeof value === 'string' ? value : '';
 }
 
-module.exports = { buildChatRequest };
+module.exports = { buildChatRequest, resolveChatStreaming };

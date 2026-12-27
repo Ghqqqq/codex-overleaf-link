@@ -9,6 +9,7 @@ const { loadNative, fakeProcess } = require('./helpers/nativeProcessFixture');
 const { createReadProgressGuard } = require('../native-host/src/readProgressGuard');
 const { buildCodexInvocation, resolveCodexCommand } = require('../native-host/src/codexCommand');
 const { formatModelUpgradeError } = require('../native-host/src/codexModelRecovery');
+const { streamChatResponse } = require('../native-host/src/chatBridgeResponse');
 
 function barrierHosts(platform = 'linux') {
   const root = path.resolve('mirrors');
@@ -694,4 +695,66 @@ test('inline and standalone CLI middle truncation markers exclude the partial li
     assert.equal(guard.observe(read("sed -n '1,100p' main.tex")).evidence.overlapRatio, 1);
     assert.equal(guard.observe(read("sed -n '101,200p' main.tex")).evidence.overlapRatio, 0);
   }
+});
+
+const chatFinish = 'data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":null}\n\n';
+const chatUsage = 'data: {"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12,"completion_tokens_details":{"reasoning_tokens":7}}}\n\n';
+
+function openChatStream(launch = { supportsStreamOptions: true }) {
+  const stream = {};
+  const body = new ReadableStream({
+    start(controller) { stream.send = text => controller.enqueue(Buffer.from(text)); },
+    cancel() { stream.cancelled = true; }
+  });
+  stream.response = streamChatResponse({
+    upstream: { body },
+    context: { requestBody: { stream: true }, launch },
+    res: { writeHead() {}, write() {}, end() {} },
+    onComplete(result) { stream.completed = result; }
+  });
+  return stream;
+}
+
+for (const [delivery, chunks] of [
+  ['in the same chunk', [chatFinish + chatUsage + 'data: [DONE]\n\n']],
+  ['in a later chunk without [DONE]', [chatFinish, chatUsage]]
+]) {
+  test(`Chat streaming reports usage after finish_reason ${delivery}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const stream = openChatStream();
+    for (const chunk of chunks) stream.send(chunk);
+    await nextTick();
+    assert.equal(stream.completed?.providerFinishReason, 'stop');
+    const { usage } = await stream.response;
+    assert.deepEqual({
+      total: usage.total_tokens, reasoning: usage.output_tokens_details.reasoning_tokens
+    }, { total: 52, reasoning: 7 });
+  });
+}
+
+test('Chat streaming bounds the usage wait even when the gateway keeps the connection open', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = openChatStream();
+  stream.send(chatFinish);
+  await nextTick();
+  assert.equal(stream.completed, undefined);
+  t.mock.timers.tick(1000);
+  stream.send(': keep-alive\n\n');
+  await nextTick();
+  t.mock.timers.tick(500);
+  await nextTick();
+  assert.equal(stream.completed?.providerFinishReason, 'stop');
+  assert.equal(stream.cancelled, true);
+  const response = await stream.response;
+  assert.equal(response.status, 'completed');
+  assert.equal(response.output[0].content[0].text, 'answer');
+});
+
+test('Chat streaming finishes immediately when usage was not requested', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = openChatStream({ supportsStreamOptions: false });
+  stream.send(chatFinish);
+  await nextTick();
+  assert.equal(stream.completed?.providerFinishReason, 'stop');
+  assert.equal((await stream.response).status, 'completed');
 });
