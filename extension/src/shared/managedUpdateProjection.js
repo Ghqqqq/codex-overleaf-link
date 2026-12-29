@@ -318,6 +318,26 @@
     return { action: 'none', state };
   }
 
+  // Display only. Neither version equality nor a stored timestamp identifies
+  // this transaction. Native emits confirmedAt via Date.toISOString().
+  function transactionViewFields(state, transaction) {
+    if (!state?.transactionId || state.transactionId !== transaction?.id) return {};
+    const committed = state.state === 'committed' && transaction.state === 'committed';
+    const rollback = state.state === 'rolling_back'
+      || (state.state === 'rolled_back' && transaction.state === 'rolled_back');
+    if (!committed && !rollback) return {};
+    const fields = {};
+    const version = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value);
+    const from = committed ? transaction.sourceVersion : transaction.targetVersion;
+    if (version(from)) fields.fromVersion = from;
+    if (rollback && version(transaction.sourceVersion)) fields.restoreVersion = transaction.sourceVersion;
+    if (committed && typeof transaction.confirmedAt === 'string') {
+      const time = Date.parse(transaction.confirmedAt);
+      if (time > 0 && new Date(time).toISOString() === transaction.confirmedAt) fields.committedAt = time;
+    }
+    return fields;
+  }
+
   function progressFor(value) {
     const source = asObject(value);
     const raw = asObject(source.progress).percent
@@ -361,6 +381,7 @@
     phaseOf,
     progressFor,
     reconcile,
+    transactionViewFields,
     transition,
     transitionCommand
   });

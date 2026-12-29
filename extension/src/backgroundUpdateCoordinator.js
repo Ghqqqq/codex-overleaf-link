@@ -54,6 +54,8 @@
   let runtimeStatusAt = 0;
   let runtimeStatusRead = null;
   let runtimeReloadMessage = '';
+  let runtimeReloadBlockers = [];
+  let viewTransaction = null;
   let operationGeneration = 0;
   let activeOperation = null;
   let cancellationPromise = null;
@@ -142,8 +144,17 @@
 
   async function handleMessage(message) {
     switch (message.type) {
-      case 'codex-overleaf/consent-update-get-state':
-        return getView();
+      case 'codex-overleaf/consent-update-get-state': {
+        const view = await getView();
+        view.state.nextCheckAt = 0;
+        try {
+          const alarm = await chrome.alarms?.get?.(CHECK_ALARM);
+          if (Number.isFinite(alarm?.scheduledTime) && alarm.scheduledTime > Date.now()) {
+            view.state.nextCheckAt = alarm.scheduledTime;
+          }
+        } catch (_error) { /* The schedule is optional presentation data. */ }
+        return view;
+      }
       case 'codex-overleaf/consent-update-recover':
         await reconcileRecoveryState();
         return getView();
@@ -886,9 +897,13 @@
       view.showPanel = true;
       view.state = { ...state, state: pagesPending ? 'reload_tabs_required' : 'reload_required',
         currentVersion: runtime.extensionVersion, latestVersion: runtime.installedVersion,
+        blocker: runtimeReloadBlockers[0] || '', blockers: runtimeReloadBlockers,
         code: 'update_reload_required', message: runtimeReloadMessage };
       view.badge = { text: 'UP', color: '#3578bd' };
     }
+    Object.assign(view.state, root.CodexOverleafManagedUpdateProjection?.transactionViewFields(state, viewTransaction), {
+      snoozedVersion: consent.snoozedVersion, snoozedUntil: consent.snoozedUntil
+    });
     return view;
   }
 
@@ -916,9 +931,11 @@
     if (nativeBridge?.getPendingState?.().executionRequests > 0) blockers.push('background_execution_pending');
     if (blockers.length) {
       runtimeReloadMessage = 'Reload is waiting for Overleaf to be saved and idle (' + blockers.join(', ') + ').';
-      throw codedError('update_reload_busy', runtimeReloadMessage);
+      runtimeReloadBlockers = policy.normalizeUpdateState({ blockers }).blockers;
+      throw Object.assign(codedError('update_reload_busy', runtimeReloadMessage), { blockers: runtimeReloadBlockers });
     }
     runtimeReloadMessage = '';
+    runtimeReloadBlockers = [];
     return tabs.filter(tab => Number.isInteger(tab.id) && !tab.discarded && tab.status !== 'unloaded');
   }
 
@@ -1136,6 +1153,8 @@
         response?.error?.message || 'Native Host update request failed.'
       );
     }
+    // Reuse existing status replies for display only. No view fields enter storage.
+    if (method === 'update.status') viewTransaction = response.result?.transaction || null;
     return response.result || {};
   }
 
@@ -1237,6 +1256,9 @@
   }
 
   function safeError(error) {
+    if (error?.code === 'update_reload_busy' && error.blockers) {
+      return { code: error.code, message: safeMessage(error), blockers: error.blockers };
+    }
     return { code: safeCode(error), message: safeMessage(error) };
   }
 
