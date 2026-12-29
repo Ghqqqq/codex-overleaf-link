@@ -11,58 +11,85 @@ function configuredRecord(value) {
 function providerDiagnosticSecrets(launch, headers) {
   const custom = configuredRecord(launch.customHeaders);
   const query = configuredRecord(launch.queryParams);
-  const values = [launch.apiKey, ...Object.values(custom), ...Object.values(query)];
-  if (headers) {
-    const names = new Set(Object.keys(custom).map(name => name.toLowerCase()));
-    const auth = String(launch.apiKeyHeaderName || '').toLowerCase();
-    for (const [name, value] of headers) {
-      if (names.has(name) || name === auth || /^(?:authorization|x-api-key|api-key)$/.test(name)) {
-        values.push(value);
+  const configured = [...Object.values(custom), ...Object.values(query)]
+    .filter(value => typeof value === 'string' && value.length >= 8 && !/\s/.test(value));
+  const auth = String(launch.apiKeyHeaderName || '').toLowerCase();
+  const credentials = [launch.apiKey];
+  for (const [name, value] of headers || Object.entries(custom)) {
+    if (name.toLowerCase() === auth || /^(?:authorization|x-api-key|api-key)$/i.test(name)) {
+      credentials.push(value);
+    }
+  }
+  return { credentials, configured };
+}
+
+// Each first capture is the label to preserve. Collect all spans against the
+// original input so an overlapping setting or auth scheme cannot hide a label.
+const CREDENTIAL_PATTERNS = [
+  /(Bearer\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+  /((?:api[_ -]?key|token|password|client[_ -]?secret|\bkey)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+  /(authorization["']?\s*[:=]\s*)(?:[\w.-]+\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+  /([?&][^?&=\s#"'<>]+=)[^&\s#"'<>]+/g,
+  /\bsk-[\w.-]+/gi
+];
+
+function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
+  const text = String(value || 'Provider operation failed.');
+  const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
+  let hidden;
+  function mark(start, end) {
+    hidden ||= new Uint8Array(text.length);
+    hidden.fill(1, start, end);
+  }
+  for (const pattern of CREDENTIAL_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      mark(match.index + (match[1]?.length || 0), match.index + match[0].length);
+    }
+  }
+  for (const token of secrets?.configured || []) {
+    for (let at = text.indexOf(token); at !== -1; at = text.indexOf(token, at + token.length)) {
+      if (!/[A-Za-z0-9_-]/.test(text.charAt(at - 1) + text.charAt(at + token.length))) {
+        mark(at, at + token.length);
       }
     }
   }
-  return values.filter(value => typeof value === 'string' && value.trim()).flatMap(value => {
-    const credential = value.trim();
-    const token = credential.match(/^(?:bearer|basic)\s+(.+)$/i)?.[1];
-    return token ? [credential, token] : [credential];
-  });
-}
 
-// Headers trims outer whitespace and diagnostics can wrap a credential at any
-// column. Match on non-whitespace characters, but keep the original line breaks
-// for CLI diagnostic selection. Mark overlaps before inserting any replacements.
-function redactKnownValues(text, secrets) {
-  const values = new Set((Array.isArray(secrets) ? secrets : [secrets])
-    .map(secret => String(secret || '').replace(/\s/g, '')).filter(Boolean));
-  if (!values.size) return text;
-  const compact = text.replace(/\s/g, '');
-  let hidden;
-  for (const value of values) {
-    for (let at = compact.indexOf(value); at !== -1; at = compact.indexOf(value, at + value.length)) {
-      hidden ||= new Uint8Array(compact.length);
-      hidden.fill(1, at, at + value.length);
+  // Only dedicated credentials can span whitespace inserted by a diagnostic.
+  let compact;
+  let offsets;
+  for (const credential of credentials) {
+    if (typeof credential !== 'string') continue;
+    const key = credential.trim().replace(/^(?:Bearer|Basic)\s+/i, '');
+    if (!key) continue;
+    const token = key.replace(/\s/g, '');
+    const fold = token.length >= 12;
+    const source = fold ? (compact ??= text.replace(/\s/g, '')) : text;
+    const needle = fold ? token : key;
+    for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + needle.length)) {
+      if (source === text) {
+        mark(at, at + needle.length);
+      } else {
+        if (!offsets) {
+          offsets = new Uint32Array(source.length);
+          let index = 0;
+          for (let i = 0; i < text.length; i++) {
+            if (!/\s/.test(text[i])) offsets[index++] = i;
+          }
+        }
+        mark(offsets[at], offsets[at + needle.length - 1] + 1);
+      }
     }
   }
-  if (!hidden) return text;
-  let index = 0;
-  return text.replace(/\S/g, character => {
-    const at = index++;
-    if (!hidden[at]) return character;
-    return hidden[at - 1] ? '' : '[redacted]';
-  });
-}
-
-function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
-  const text = redactKnownValues(String(value || 'Provider operation failed.'), secrets);
-  return text
-    // Mask nested credential labels before a malformed authorization scheme
-    // can consume them and leave the value behind.
-    .replace(/Bearer\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi, 'Bearer [redacted]')
-    .replace(/((?:api[_ -]?key|token|password|client[_ -]?secret|\bkey)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi, '$1[redacted]')
-    .replace(/(authorization["']?\s*[:=]\s*)(?:[\w.-]+\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi, '$1[redacted]')
-    .replace(/([?&][^?&=\s#"'<>]+=)[^&\s#"'<>]+/g, '$1[redacted]')
-    .replace(/\bsk-[\w.-]+/gi, '[redacted]')
-    .slice(0, maxLength);
+  if (!hidden) return text.slice(0, maxLength);
+  let safe = '';
+  let from = 0;
+  while (from >= 0 && safe.length < maxLength) {
+    const start = hidden.indexOf(1, from);
+    if (start === -1) return safe + text.slice(from, from + maxLength - safe.length);
+    safe += text.slice(from, start) + '[redacted]';
+    from = hidden.indexOf(0, start);
+  }
+  return safe.slice(0, maxLength);
 }
 
 function sanitizeProviderReason(value, secrets = []) {

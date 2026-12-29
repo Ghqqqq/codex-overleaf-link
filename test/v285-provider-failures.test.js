@@ -8,7 +8,8 @@ const path = require('node:path');
 const { translateRawError } = require('../extension/src/shared/agentTranscript');
 const { prepareProviderLaunch } = require('../native-host/src/codexProviderLaunch');
 const { classifyProviderFailure } = require('../native-host/src/codexProviderTest');
-const { sanitizeProviderMessage } = require('../native-host/src/providerRedaction');
+const { fetchProvider, readProviderText } = require('../native-host/src/providerHttp');
+const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('../native-host/src/providerRedaction');
 const { handleProviderRequest, providerErrorResponse } = require('../native-host/src/providerRuntime');
 
 const draft = {
@@ -145,16 +146,20 @@ test('a provider test retains the upstream code and reason when the CLI reports 
 const send = global.fetch;
 
 async function bridgeFailure(options, status) {
+  return JSON.parse(await bridgeText(options, status)).error;
+}
+
+async function bridgeText(options, status, request = {}, route = '/responses') {
   const prepared = await prepareProviderLaunch({
     wireApi: 'responses', baseUrl: draft.baseUrl, modelId: draft.defaultModelId, ...options
   });
   try {
-    const response = await send(prepared.launch.baseUrl + '/responses', {
+    const response = await send(prepared.launch.baseUrl + route, {
       method: 'POST', headers: { authorization: 'Bearer ' + prepared.launch.apiKey },
-      body: JSON.stringify({ model: draft.defaultModelId, input: 'probe' })
+      body: JSON.stringify({ model: draft.defaultModelId, input: 'probe', ...request })
     });
     assert.equal(response.status, status);
-    return (await response.json()).error;
+    return await response.text();
   } finally {
     await prepared.close();
   }
@@ -288,3 +293,124 @@ test('a multibyte error beyond the diagnostic byte budget reports its size witho
   assert.match(error.message, /oversized|too large|size limit/i);
   assert.doesNotMatch(error.message, /marker|測/);
 });
+
+const ordinaryOptions = { queryParams: { lang: 'en', v: '1' } };
+const contextError = 'Maximum context length is 8192 tokens. You requested 9101 tokens.';
+const padding = 'x'.repeat(256 * 1024);
+
+test('short settings cannot corrupt diagnostics or hide credential labels', () => {
+  const secrets = providerDiagnosticSecrets({
+    queryParams: { lang: 'en', v: '1', extra: 'ar', tag: 'query-marker' },
+    customHeaders: { 'X-Region': 'en', 'X-Client': 'two words', 'X-Label': 'header-marker' }
+  });
+  const text = 'Denied: token=sample-marker, Bearer demo-001, Authorization: Basic other-marker';
+  const safe = sanitizeProviderMessage(text, secrets);
+  assert.match(safe, /^Denied: token=\[redacted\], Bearer \[redacted\]/);
+  assert.doesNotMatch(safe, /sample-marker|demo-001|other-marker/);
+  const plain = '8191 tokens, two words, prefix-query-marker and header-marker_suffix, query- marker';
+  assert.equal(sanitizeProviderMessage(plain, secrets), plain);
+  assert.doesNotMatch(sanitizeProviderMessage('query-marker and header-marker', secrets), /-marker/);
+  const auth = providerDiagnosticSecrets({ apiKey: 'short-key ', apiKeyHeaderName: 'X-Vendor' },
+    new Headers({ 'X-Vendor': 'Basic vendor-marker ' }));
+  assert.equal(sanitizeProviderMessage('short- key', auth), 'short- key');
+  assert.doesNotMatch(sanitizeProviderMessage('short-key vendor-\nmarker', auth), /short|vendor|marker/);
+});
+
+test('non-quota recovery inputs and successful bodies match the original UTF-8 bytes', async t => {
+  let reply;
+  t.mock.method(global, 'fetch', async () => reply);
+  for (const [status, error] of [
+    [400, { message: contextError }], [400, { message: 'budget_tokens must be smaller' }],
+    [404, { code: 'model_not_found' }], [400, { code: 'unsupported_endpoint' }],
+    [400, { message: 'Invalid thinking signature', padding }],
+    [200, { message: '模型 8191 tokens, header-marker' }]
+  ]) {
+    const original = Buffer.from(' \n' + JSON.stringify({ error }, null, 2) + '\r\n');
+    reply = new Response(original, { status });
+    const response = await fetchProvider(draft.baseUrl, {}, { ...ordinaryOptions, connectionTest: {} });
+    const received = Buffer.from(await readProviderText(response));
+    assert.ok(received.equals(original), 'HTTP ' + status + ' ' + (error.code || error.message));
+  }
+});
+
+test('Chat recovers the original context length even with short settings and a padded rejection', async t => {
+  t.mock.method(global, 'fetch', async () => Response.json({
+    error: { message: contextError }, padding
+  }, { status: 400 }));
+  const sse = await bridgeText({ ...ordinaryOptions, wireApi: 'chat' }, 200);
+  assert.match(sse, /response\.failed/);
+  assert.match(sse, /context_length_exceeded/);
+  assert.match(sse, /8192 tokens/);
+});
+
+for (const correction of ['budget_tokens', 'signature']) {
+  test('Anthropic preserves the ' + correction + ' corrective retry', async t => {
+    const requests = [];
+    t.mock.method(global, 'fetch', async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      if (requests.length > 1) return Response.json({ message: 'Stopped after correction' }, { status: 418 });
+      return Response.json(correction === 'signature'
+        ? { message: 'Invalid thinking signature', padding }
+        : { message: 'budget_tokens must be smaller' }, { status: 400 });
+    });
+    await bridgeFailure({ ...ordinaryOptions, wireApi: 'anthropic', reasoningEffort: 'high' }, 418);
+    assert.equal(requests.length, 2);
+    assert.ok(requests[0].thinking);
+    if (correction === 'signature') assert.equal(requests[1].thinking, undefined);
+    else assert.equal(requests[1].thinking.budget_tokens, 32000);
+  });
+}
+
+test('quota, credit and balance evidence is recognized across messages and structured codes', () => {
+  for (const [status, message] of [[429, 'You have no remaining credits.'], [429, 'You have reached your monthly quota.'],
+    [403, 'Account balance is zero. Please top up.'], [429, 'Top-up required'], [403, '额度已耗尽']]) {
+    assert.equal(classifyProviderFailure('HTTP ' + status + ' ' + message, 1).code, 'provider_quota_exceeded', message);
+  }
+  for (const code of ['quota', 'balance', 'credit']) {
+    const body = JSON.stringify({ error: { code, message: 'Account disabled' } });
+    assert.equal(classifyProviderFailure('HTTP 429 ' + body, 1).code, 'provider_quota_exceeded', code);
+  }
+});
+
+for (const [status, code, expected, attempts] of [
+  [404, 'model_not_found', 'provider_model_not_found', 1],
+  [400, 'unsupported_endpoint', 'provider_protocol_incompatible', 3]
+]) {
+  test('Auto negotiation uses ' + code + ' without a display message', async t => {
+    const mixed = JSON.stringify({ message: 'Unavailable', error: { code } });
+    assert.equal(classifyProviderFailure('HTTP ' + status + ' ' + mixed, 1).code, expected);
+    const upstream = t.mock.method(global, 'fetch', async () => Response.json({ error: { code } }, { status }));
+    const result = await handleProviderRequest({
+      id: 'probe', method: 'codex.providers.test',
+      params: { draft: { ...draft, ...ordinaryOptions }, operationId: code }
+    }, probeEnvironment(t));
+    assert.equal(result.error.code, expected);
+    assert.equal(upstream.mock.callCount(), attempts);
+  });
+}
+
+test('quota in a CLI query is classified before the query is masked', () => {
+  const result = classifyProviderFailure('HTTP 429: /responses?error=insufficient_quota', 1);
+  assert.equal(result.code, 'provider_quota_exceeded');
+  assert.doesNotMatch(result.message, /insufficient_quota/);
+});
+
+for (const mode of ['JSON', 'SSE', 'compact']) {
+  test('Responses HTTP 200 ' + mode + ' sanitizes failures and preserves successful bytes', async t => {
+    const stream = mode === 'SSE';
+    const route = mode === 'compact' ? '/responses/compact' : '/responses';
+    const options = { ...custom, upstreamResponseMode: stream ? 'streaming' : 'buffered' };
+    const deliver = payload => stream
+      ? 'event: response.' + payload.status + '\r\ndata: ' + JSON.stringify({ type: 'response.' + payload.status, response: payload }) + '\r\n\r\n'
+      : JSON.stringify(payload) + (mode === 'compact' ? '\n' : '');
+    let text = deliver({ status: 'failed', error: { message: 'Denied header-marker query-marker' } });
+    t.mock.method(global, 'fetch', async () => new Response(text, {
+      headers: { 'content-type': stream ? 'text/event-stream' : 'application/json' }
+    }));
+    const failure = await bridgeText(options, 200, { stream }, route);
+    assert.match(failure, /Denied/);
+    assert.doesNotMatch(failure, /-marker/);
+    text = deliver({ status: 'completed', output: [{ text: '用户 header-marker query-marker' }] });
+    assert.equal(await bridgeText(options, 200, { stream }, route), text);
+  });
+}

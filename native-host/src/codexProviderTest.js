@@ -20,12 +20,14 @@ async function runProviderConnectionTest({ launch, env = process.env, signal } =
   throwIfTestCancelled(signal);
   return runOwnedNativeHelper(async ownedSignal => {
     throwIfTestCancelled(ownedSignal);
-    const prepared = await prepareProviderLaunch({ ...launch, connectionTest: {} }, { signal: ownedSignal });
+    const connectionTest = { classify: classifyProbeEvidence };
+    const prepared = await prepareProviderLaunch({ ...launch, connectionTest }, { signal: ownedSignal });
     try {
       throwIfTestCancelled(ownedSignal);
+      const secrets = providerDiagnosticSecrets(launch);
+      secrets.credentials.push(prepared.launch.apiKey);
       return await runProviderConnectionTestProcess({
-        launch: prepared.launch, env, signal: ownedSignal,
-        secrets: [...providerDiagnosticSecrets(launch), prepared.launch.apiKey]
+        launch: prepared.launch, env, signal: ownedSignal, secrets
       });
     } finally {
       await prepared.close();
@@ -168,19 +170,33 @@ function runProviderConnectionTestProcess({ launch, env = process.env, signal, s
 }
 
 function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) {
-  const message = upstream ? `HTTP ${upstream.status} ${upstream.reason || ''}` : String(text || '');
+  const message = String(text || '');
   const status = upstream?.status || Number(
     message.match(/\b(?:http(?:\/[\d.]+)?|status(?:[_ ]?code)?|error code)["':=\s]+(\d{3})\b/i)?.[1]
     || message.match(/(?:^\s*|\b(?:error|returned)[:\s]+)(402|403|429)\b/im)?.[1]
     || message.match(/\b(402|403|429) (?:payment required|forbidden|too many requests)\b/i)?.[1]
   );
-  const { reason, quota } = upstream || describeProviderFailure(status, message, secrets);
-  const failure = (code, fallback) => providerError(code, reason || fallback);
+  const { reason, quota, classification } = upstream || describeProviderFailure(status, message, secrets, classifyProbeEvidence);
   if (quota) {
-    return failure('provider_quota_exceeded', 'The provider quota or billing limit was reached.');
+    return providerError('provider_quota_exceeded', reason || 'The provider quota or billing limit was reached.');
   }
+  const match = classification || classifyProbeEvidence(status, '');
+  if (match) {
+    const safeReason = match.code === 'provider_stream_tool_parse_failed' ? '' : reason;
+    return providerError(match.code, safeReason || match.fallback);
+  }
+  return providerError('provider_response_invalid', reason || (upstream
+    ? `Provider returned HTTP ${status}.`
+    : `Provider connection test failed with exit code ${exitCode}.`));
+}
+
+// Classify the original provider diagnostics while the HTTP reader owns them.
+// Only a fixed code and fallback, never the raw evidence, enter the probe state.
+function classifyProbeEvidence(status, evidence) {
+  const message = status ? `HTTP ${status} ${evidence}` : evidence;
+  const failure = (code, fallback) => ({ code, fallback });
   if (hasLeakedToolControlTokens(message) || /provider_stream_tool_parse_failed/i.test(message)) {
-    return providerError('provider_stream_tool_parse_failed', 'The provider failed to parse streaming tool calls.');
+    return failure('provider_stream_tool_parse_failed', 'The provider failed to parse streaming tool calls.');
   }
   if (status !== 429 && /\b401\b|unauthori[sz]ed|invalid api key|incorrect api key|authentication/i.test(message)) {
     return failure('provider_auth_rejected', 'The provider rejected the API key.');
@@ -191,7 +207,7 @@ function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) 
   if (/\b429\b|rate.?limit|too many requests/i.test(message)) {
     return failure('provider_rate_limited', 'The provider rate limit was reached.');
   }
-  if (/model.{0,40}(not found|does not exist|unknown)|\b404\b.{0,80}model/i.test(message)) {
+  if (/model.{0,40}(not[_ -]found|does[_ -]not[_ -]exist|unknown)|\b404\b.{0,80}model/i.test(message)) {
     return failure('provider_model_not_found', 'The configured model was not found.');
   }
   if (/certificate|self.signed|tls|ssl/i.test(message)) {
@@ -209,9 +225,7 @@ function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) 
   if (/timed?\s*out|timeout/i.test(message)) {
     return failure('provider_connection_timeout', 'The provider connection timed out.');
   }
-  return failure('provider_response_invalid', upstream
-    ? `Provider returned HTTP ${status}.`
-    : `Provider connection test failed with exit code ${exitCode}.`);
+  return null;
 }
 
 function hasLeakedToolControlTokens(value) {
