@@ -7,15 +7,17 @@ const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location'
 // Parse a complete error before the bridges' smaller forwarding window. Never
 // parse or display a byte-truncated JSON string or a partial credential.
 const MAX_ERROR_BYTES = 256 * 1024;
-const QUOTA_MARKERS = /\b(?:quota|credits?|balance|billing|payment required|top up|exhausted)\b|余额|额度|配额/i;
+const QUOTA_MARKERS = /\b(?:quota|credits?|balance|billing|payment required|top up)\b|余额|额度|配额/i;
 const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has been|is) )?(?:reached|exceeded)\b/i;
+// RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
+const PLAN_EXHAUSTED = /\b(?:plan(?: (?:hard )?limit)?(?: is| has been)? exhausted|exhausted (?:your |the )?plan)\b/i;
 const errorContexts = new WeakMap();
 
 function isProviderQuotaError(status, evidence) {
   if (status === 402) return true;
   if (status !== 403 && status !== 429) return false;
   const normalized = evidence.replace(/[_ \t-]+/g, ' ');
-  return QUOTA_MARKERS.test(normalized) || LIMIT_REACHED.test(normalized);
+  return QUOTA_MARKERS.test(normalized) || LIMIT_REACHED.test(normalized) || PLAN_EXHAUSTED.test(normalized);
 }
 
 // Look only in diagnostic envelopes, including details[].reason. Metadata can

@@ -331,6 +331,23 @@ test('per-minute throttling on a named plan stays distinct from plan exhaustion'
   }
 });
 
+test('RESOURCE_EXHAUSTED with explicit throttling leaves the HTTP 429 body intact', async t => {
+  const message = 'Too many requests. Rate limit 5 requests/minute. Retry in 60 seconds.';
+  const body = ' \n' + JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message } }, null, 2) + '\r\n';
+  t.mock.method(global, 'fetch', async () => new Response(body, { status: 429 }));
+  assert.equal(classifyProviderFailure('HTTP 429: ' + body, 1).code, 'provider_rate_limited');
+  const response = await fetchProvider(draft.baseUrl, {}, { connectionTest: {} });
+  assert.equal(await readProviderText(response), body);
+  for (const wireApi of ['responses', 'chat', 'anthropic']) {
+    assert.equal((await bridgeFailure({ wireApi }, 429)).message, message);
+  }
+  const rpc = await handleProviderRequest({
+    id: 'probe', method: 'codex.providers.test', params: { draft, operationId: 'throttle' }
+  }, probeEnvironment(t));
+  assert.equal(rpc.error.code, 'provider_rate_limited');
+  assert.equal(classifyProviderFailure('HTTP 429: plan exhausted', 1).code, 'provider_quota_exceeded');
+});
+
 test('a padded quota error preserves its specific reason within the byte budget', async t => {
   t.mock.method(global, 'fetch', async () => Response.json({
     error: { message: 'Account disabled', code: 'insufficient_quota' }, padding: 'x'.repeat(65536)
