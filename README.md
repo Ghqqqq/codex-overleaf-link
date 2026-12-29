@@ -127,7 +127,7 @@ The installer sets up the native host and a managed copy of the extension, then 
 
 ### Finish in Chrome
 
-In `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the extension folder. Open an Overleaf project and the panel appears on the right.
+In `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the extension folder. Open (or refresh) an Overleaf project and the panel appears on the right. Tabs that were already open need a refresh first.
 
 <details>
 <summary>Other ways to install</summary>

@@ -11,6 +11,7 @@
   const PATCH_MESSAGE = 'codex-overleaf/global-preferences/patch';
   const DEFAULTS = Object.freeze({ theme: 'dark', locale: 'en', preloadProjectContext: true,
     loadCodexLocalSkills: true, loadCodexOverleafSkills: true });
+  const THEMES = Object.freeze(['dark', 'light', 'auto', 'overleaf']);
   const SKILL_MAP_FIELDS = Object.freeze(['codexOverleafSkillEnabled', 'codexLocalSkillEnabled']);
   const FIELDS = Object.freeze([...Object.keys(DEFAULTS), ...SKILL_MAP_FIELDS]);
   const MAX_SKILL_PREFERENCES = 200;
@@ -36,7 +37,7 @@
       if (validSkillId(id) && typeof enabled === 'boolean') overleafSkills[id] = enabled;
     }
     return {
-      theme: ['dark', 'light', 'auto'].includes(value.theme) ? value.theme : 'dark',
+      theme: THEMES.includes(value.theme) ? value.theme : 'dark',
       locale: value.locale === 'zh' ? 'zh' : 'en',
       preloadProjectContext: value.preloadProjectContext !== false,
       loadCodexLocalSkills: value.loadCodexLocalSkills !== false,
@@ -51,7 +52,7 @@
     const patch = {};
     for (const [key, item] of Object.entries(value)) {
       if (!FIELDS.includes(key)) throw new Error('Unknown global preference: ' + key);
-      if (key === 'theme' && !['dark', 'light', 'auto'].includes(item)
+      if (key === 'theme' && !THEMES.includes(item)
         || key === 'locale' && !['en', 'zh'].includes(item)
         || typeof DEFAULTS[key] === 'boolean' && typeof item !== 'boolean') {
         throw new Error('Invalid global preference: ' + key);
@@ -93,7 +94,17 @@
     return { schemaVersion: 1, revision: value.revision, values: pick(value.values) };
   }
 
-  function createStore(storage) {
+  // A profile without stored or legacy preferences starts in the browser's
+  // language and matching Overleaf's theme; existing choices are never reseeded.
+  function seedNewProfile(options = {}) {
+    let language = '';
+    try {
+      language = String(options.getUILanguage?.() || '');
+    } catch (_error) { /* fall back to English */ }
+    return { ...pick({}), theme: 'overleaf', locale: /^zh(?:[-_]|$)/i.test(language) ? 'zh' : 'en' };
+  }
+
+  function createStore(storage, options = {}) {
     let tail = Promise.resolve();
     function serial(work) {
       const pending = tail.then(work);
@@ -103,7 +114,8 @@
     async function read() {
       const stored = await storage.get([STORAGE_KEY, LEGACY_KEY]);
       if (stored[STORAGE_KEY] !== undefined) return validateSnapshot(stored[STORAGE_KEY]);
-      const snapshot = { schemaVersion: 1, revision: 1, values: pick(stored[LEGACY_KEY] || {}) };
+      const values = stored[LEGACY_KEY] !== undefined ? pick(stored[LEGACY_KEY] || {}) : seedNewProfile(options);
+      const snapshot = { schemaVersion: 1, revision: 1, values };
       await storage.set({ [STORAGE_KEY]: snapshot });
       return snapshot;
     }
@@ -122,7 +134,7 @@
   }
 
   function installBackground(chromeApi) {
-    const store = createStore(chromeApi.storage?.local);
+    const store = createStore(chromeApi.storage?.local, { getUILanguage: () => chromeApi.i18n?.getUILanguage?.() });
     chromeApi.runtime.onMessage.addListener((message, sender, respond) => {
       if (![READ_MESSAGE, PATCH_MESSAGE].includes(message?.type)) return undefined;
       let allowed = false;
@@ -143,6 +155,6 @@
     return store;
   }
 
-  return Object.freeze({ STORAGE_KEY, LEGACY_KEY, READ_MESSAGE, PATCH_MESSAGE, FIELDS,
+  return Object.freeze({ STORAGE_KEY, LEGACY_KEY, READ_MESSAGE, PATCH_MESSAGE, FIELDS, THEMES,
     normalizeSkillEnabledMap, pick, validatePatch, validateSnapshot, applyPatch, changedKeys, createStore, installBackground });
 });

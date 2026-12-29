@@ -12,6 +12,10 @@
       i18n: options.i18n || {},
       dismissInstalled: false,
       resultDismissed: false,
+      // The pill only claims "all checks passed" after Run all has completed.
+      fullChecksRun: false,
+      pendingCheck: null,
+      activeCheck: null,
       cleanup: []
     };
 
@@ -73,6 +77,7 @@
     `;
 
     bindStaticActions(instance);
+    syncOtDiagnosticsVisibility(instance);
     installDismiss(instance);
 
     return {
@@ -91,16 +96,42 @@
       instance.callbacks.onRefresh?.();
     });
     root.querySelector('[data-diagnostics-menu]')?.addEventListener('click', () => toggleMenu(instance));
-    root.querySelector('[data-diagnostics-run-all]')?.addEventListener('click', () => instance.callbacks.onRunAll?.());
-    root.querySelector('[data-diagnostics-native-env]')?.addEventListener('click', () => instance.callbacks.onNativeEnvironment?.());
-    root.querySelector('[data-diagnostics-page-state]')?.addEventListener('click', () => instance.callbacks.onPageState?.());
-    root.querySelector('[data-diagnostics-snapshot]')?.addEventListener('click', () => instance.callbacks.onSnapshot?.());
-    root.querySelector('[data-diagnostics-ot]')?.addEventListener('click', () => instance.callbacks.onOtDiagnostics?.());
+    for (const [selector, callback] of [
+      ['[data-diagnostics-run-all]', 'onRunAll'],
+      ['[data-diagnostics-native-env]', 'onNativeEnvironment'],
+      ['[data-diagnostics-page-state]', 'onPageState'],
+      ['[data-diagnostics-snapshot]', 'onSnapshot'],
+      ['[data-diagnostics-ot]', 'onOtDiagnostics']
+    ]) {
+      root.querySelector(selector)?.addEventListener('click', () => runCheck(instance, callback));
+    }
     root.querySelector('[data-diagnostics-export]')?.addEventListener('click', () => instance.callbacks.onExport?.());
     root.querySelector('[data-diagnostics-result-close]')?.addEventListener('click', () => {
       closeResult(instance);
       root.querySelector('[data-diagnostics-menu]')?.focus();
     });
+  }
+
+  // The check that opened the next result, so the result can run it again.
+  function runCheck(instance, callback) {
+    const check = () => instance.callbacks[callback]?.();
+    instance.pendingCheck = check;
+    check();
+  }
+
+  // The experimental OT mirror check is listed only while the runtime says it
+  // is relevant; Run all then describes the checks it actually runs.
+  function syncOtDiagnosticsVisibility(instance) {
+    const relevant = instance.callbacks.isOtDiagnosticsVisible;
+    const visible = typeof relevant === 'function' ? relevant() !== false : true;
+    const item = instance.container.querySelector('[data-diagnostics-ot]');
+    if (item) item.hidden = !visible;
+    const subtitle = instance.container.querySelector('[data-diagnostics-run-all] small');
+    if (subtitle) {
+      const key = visible ? 'diagnosticsRunAllSubtitle' : 'diagnosticsRunAllSubtitleNoOt';
+      subtitle.dataset.i18n = key;
+      subtitle.textContent = t(instance, key);
+    }
   }
 
   function toggleMenu(target, forceOpen) {
@@ -119,6 +150,7 @@
     if (open) {
       closeResult(instance);
       instance.callbacks.onBeforeOpen?.();
+      syncOtDiagnosticsVisibility(instance);
     }
     popover.hidden = !open;
     if (open) {
@@ -153,7 +185,11 @@
 
   function showLoading(target, title, subtitle) {
     const instance = target?._instance || target;
-    if (instance) instance.resultDismissed = false;
+    if (instance) {
+      instance.resultDismissed = false;
+      instance.activeCheck = instance.pendingCheck;
+      instance.pendingCheck = null;
+    }
     showResult(instance, {
       title,
       subtitle: subtitle || t(instance, 'diagnosticsLoading'),
@@ -200,6 +236,9 @@
 
   function showResult(target, result = {}) {
     const instance = target?._instance || target;
+    if (instance && Array.isArray(result.checks) && result.checks.length && result.status !== 'running') {
+      instance.fullChecksRun = true;
+    }
     if (instance?.resultDismissed) return;
     const root = instance?.container?.querySelector('[data-diagnostics-result]');
     if (!root) {
@@ -221,6 +260,8 @@
     root.querySelector('[data-diagnostics-result-subtitle]').textContent = result.subtitle || '';
 
     const body = root.querySelector('[data-diagnostics-result-body]');
+    const doc = root.ownerDocument || document;
+    const focusInBody = body.contains?.(doc.activeElement) === true;
     body.textContent = '';
     const facts = Array.isArray(result.facts) ? result.facts.filter(fact => fact?.label) : [];
     const notes = [
@@ -249,12 +290,34 @@
     if (result.installCommand) {
       renderInstallCommand(instance, body, result.installCommand);
     }
+    if (instance.activeCheck && result.status !== 'running') {
+      renderRecheck(instance, body);
+    }
 
     const details = root.querySelector('[data-diagnostics-result-details]');
     renderTechnicalDetails(details, result.technical);
     closeMenu(instance);
     openFloating(instance, root, 400);
     if (wasHidden) root.querySelector('[data-diagnostics-result-close]')?.focus({ preventScroll: true });
+    // Re-rendering removed the focused control; keep focus in the result.
+    else if (focusInBody) (body.querySelector('[data-diagnostics-recheck]')
+      || root.querySelector('[data-diagnostics-result-close]'))?.focus({ preventScroll: true });
+  }
+
+  function renderRecheck(instance, container) {
+    const actions = document.createElement('div');
+    actions.className = 'codex-diagnostics-result-actions';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.diagnosticsRecheck = 'true';
+    button.textContent = t(instance, 'diagnosticsCheckAgain');
+    const check = instance.activeCheck;
+    button.addEventListener('click', () => {
+      instance.pendingCheck = check;
+      check();
+    });
+    actions.append(button);
+    container.append(actions);
   }
 
   // Keep DOM ownership (theme, locale and callbacks), but render above clipping
@@ -576,7 +639,7 @@
     const trigger = instance?.container?.querySelector('[data-diagnostics-menu]');
     if (trigger) {
       const tooltipKey = {
-        ok: 'diagnosticsDotOk',
+        ok: instance.fullChecksRun ? 'diagnosticsDotOk' : 'diagnosticsDotConnected',
         warn: 'diagnosticsDotWarn',
         fail: 'diagnosticsDotFail',
         unknown: 'diagnosticsDotUnknown'

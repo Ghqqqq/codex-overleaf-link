@@ -5,6 +5,41 @@
 })(typeof window !== 'undefined' ? window : globalThis, function nativeCompatibilityControllerFactory() {
   'use strict';
 
+  // Methods the user starts directly. A blocked one always explains itself;
+  // background reads (catalogs, skills, mirror status) share one automatic
+  // explanation per page load.
+  const USER_ACTION_METHODS = new Set(['codex.run', 'task.run']);
+  // Notices name the feature the user lost, never the native method.
+  const FEATURE_KEYS = [
+    [/^(?:codex\.run|task\.run|codex\.steer)$/, 'nativeFeatureRuns'],
+    [/^codex\.models$/, 'nativeFeatureModels'],
+    [/^codex\.providers\./, 'nativeFeatureProviders'],
+    [/^mirror\./, 'nativeFeatureProjectSync'],
+    [/^skills\./, 'nativeFeatureSkills'],
+    [/^writing-style\./, 'nativeFeatureWritingStyle'],
+    [/^codex\.thread\.fork$/, 'nativeFeatureSessionFork'],
+    [/^codex\.history\./, 'nativeFeatureHistory'],
+    [/^asset\./, 'nativeFeatureAssets']
+  ];
+  const FIRST_RUN_PROMPT_KEY = 'codexOverleafSetupPromptShown';
+  const NATIVE_EVER_OK_KEY = 'codexOverleafNativeEverOk';
+  const NOTICE_KEY = 'native-compatibility';
+
+  function featureKeyForMethod(method) {
+    const name = String(method || '');
+    return FEATURE_KEYS.find(([pattern]) => pattern.test(name))?.[1] || 'nativeFeatureGeneric';
+  }
+
+  function isEditableElement(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (element.isContentEditable === true) return true;
+    const tag = String(element.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag !== 'INPUT') return false;
+    return !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']
+      .includes(String(element.type || 'text').toLowerCase());
+  }
+
   function create(options = {}) {
     const Compatibility = options.compatibility;
     const nativeChannel = options.nativeChannel;
@@ -14,6 +49,11 @@
 
     let installIdentity = options.getExtensionCompatibilityMetadata?.()?.installIdentity || {};
     let lastCompatibility = null;
+    // Per page load: one automatic dialog and one notice per unavailable feature.
+    let automaticGuidanceShown = false;
+    const announcedFeatures = new Set();
+    let activeGuidance = null;
+    let guidanceSequence = 0;
     function resolveInstallCommand(compatibility = {}) {
       const metadata = options.getExtensionCompatibilityMetadata?.() || {};
       installIdentity = { ...installIdentity, ...(metadata.installIdentity || {}), ...(compatibility.installIdentity || {}) };
@@ -56,7 +96,7 @@
       );
     }
 
-    async function ensureForMethod(method, { assertCurrent } = {}) {
+    async function ensureForMethod(method, { assertCurrent, userInitiated } = {}) {
       const metadata = options.getExtensionCompatibilityMetadata?.() || {};
       const params = Compatibility?.buildBridgePingParams
         ? Compatibility.buildBridgePingParams(metadata)
@@ -94,7 +134,7 @@
         requiredVersion: compatibility.requiredVersion || Compatibility?.BUILD_TARGET_VERSION || '',
         releaseUrl: compatibility.releaseUrl || ''
       };
-      notifyBlocked(error, compatibility, method);
+      notifyBlocked(error, compatibility, method, userInitiated === true || USER_ACTION_METHODS.has(method));
       return { ok: false, compatibility, response: { ok: false, error } };
     }
 
@@ -109,46 +149,120 @@
       };
     }
 
-    function notifyBlocked(error, compatibility = {}, method) {
+    function notifyBlocked(error, compatibility = {}, method, userInitiated = false) {
       const message = error?.message || String(error || '');
-      if (options.getCurrentRunView?.()) {
-        options.appendRunEvent?.({ title: message, status: 'failed' });
-        showUpdateGuidance(compatibility);
-        return;
+      // The status pill always reflects the blocked connection.
+      const classification = options.getNativeCompatibilityClassification?.(compatibility);
+      options.setDiagnosticsHealth?.(classification === 'update-available' ? 'warn' : 'fail');
+      const runView = options.getCurrentRunView?.();
+      if (runView) options.appendRunEvent?.({ title: message, status: 'failed' });
+      if (userInitiated || claimAutomaticGuidance(compatibility)) showUpdateGuidance(compatibility);
+      if (!runView) announceUnavailableFeature(compatibility, method, userInitiated);
+    }
+
+    // Background reads may open the guidance once per page load. A profile
+    // whose host was never installed follows the first-run prompt instead:
+    // it opens once automatically and its dismissal is final.
+    function claimAutomaticGuidance(compatibility = {}) {
+      if (automaticGuidanceShown) return false;
+      if (isFirstRunSetup(compatibility) && !claimFirstRunPrompt()) return false;
+      automaticGuidanceShown = true;
+      return true;
+    }
+
+    function isFirstRunSetup(compatibility = {}) {
+      const storage = options.localStorage;
+      if (!storage || nativeVersionOf(compatibility)) return false;
+      try {
+        return storage.getItem(NATIVE_EVER_OK_KEY) !== 'true';
+      } catch (_storageError) {
+        return false;
       }
-      showUpdateGuidance(compatibility);
-      const missing = compatibility.status === 'native_missing';
-      options.showPluginToast?.(missing ? tr('nativeCompatibilityMissingGuidance') : message, {
-        status: 'failed',
-        sticky: true,
-        ...(missing ? {
-          title: tr('nativeCompatibilityMissingTitle'),
-          groupKey: 'native-missing',
-          groupItem: method || 'native request',
-          groupSummary: count => tr('nativeCompatibilityUnavailableFeatures', { count })
-        } : {})
+    }
+
+    function claimFirstRunPrompt() {
+      try {
+        const storage = options.localStorage;
+        if (!storage || storage.getItem(FIRST_RUN_PROMPT_KEY) === 'true') return false;
+        storage.setItem(FIRST_RUN_PROMPT_KEY, 'true');
+        return true;
+      } catch (_storageError) {
+        return false;
+      }
+    }
+
+    function nativeVersionOf(compatibility = {}) {
+      return compatibility.currentNativeVersion || compatibility.nativeVersion || compatibility.native?.version || '';
+    }
+
+    // One grouped, transient notice. Background reads announce each lost
+    // feature once per page load; a user action always gets its notice.
+    function announceUnavailableFeature(compatibility = {}, method, userInitiated) {
+      const featureKey = featureKeyForMethod(method);
+      if (!userInitiated && announcedFeatures.has(featureKey)) return;
+      announcedFeatures.add(featureKey);
+      const notice = getNoticeKeys(compatibility.status);
+      const classification = options.getNativeCompatibilityClassification?.(compatibility);
+      options.showPluginToast?.(tr(notice.text), {
+        status: classification === 'update-available' ? 'warning' : 'failed',
+        sticky: false,
+        key: NOTICE_KEY,
+        title: tr(notice.title),
+        groupKey: NOTICE_KEY,
+        groupItem: tr(featureKey),
+        groupSummary: count => tr('nativeCompatibilityUnavailableFeatures', { count })
       });
+    }
+
+    function getNoticeKeys(status) {
+      switch (status || 'unknown_native') {
+        case 'native_missing':
+          return { title: 'nativeCompatibilityMissingTitle', text: 'nativeCompatibilityMissingGuidance' };
+        case 'native_too_old':
+          return { title: 'nativeCompatibilityNativeTooOldTitle', text: 'nativeCompatibilityNativeTooOldGuidance' };
+        case 'extension_too_old':
+          return { title: 'nativeCompatibilityExtensionTooOldTitle', text: 'nativeCompatibilityExtensionTooOldGuidance' };
+        case 'protocol_unsupported':
+          return { title: 'nativeCompatibilityProtocolTitle', text: 'nativeCompatibilityProtocolGuidance' };
+        case 'native_unhealthy':
+          return { title: 'nativeCompatibilityUnhealthyTitle', text: 'nativeCompatibilityUnhealthyGuidance' };
+        default:
+          return { title: 'nativeCompatibilityGenericTitle', text: 'nativeCompatibilityGenericGuidance' };
+      }
+    }
+
+    async function probeCompatibility() {
+      const metadata = options.getExtensionCompatibilityMetadata?.() || {};
+      const params = Compatibility?.buildBridgePingParams
+        ? Compatibility.buildBridgePingParams(metadata)
+        : {};
+      const response = await sendBackgroundNative({ method: 'bridge.ping', params });
+      const compatibility = Compatibility?.evaluateNativeCompatibility
+        ? Compatibility.evaluateNativeCompatibility(response, metadata)
+        : options.fallbackNativeCompatibility(response);
+      lastCompatibility = compatibility;
+      resolveInstallCommand(compatibility);
+      return compatibility;
+    }
+
+    function markCompatible(renderer) {
+      if (renderer?.headerEl) options.setBadge?.(renderer.headerEl, { type: 'none' });
+      options.setDiagnosticsHealth?.('ok');
+      // A later breakage is announced again.
+      announcedFeatures.clear();
+      try {
+        options.localStorage?.setItem(NATIVE_EVER_OK_KEY, 'true');
+      } catch (_storageError) {}
     }
 
     async function refreshBadge() {
       const renderer = options.getPanelRendererInstance?.();
       if (!renderer?.headerEl || !Compatibility?.evaluateNativeCompatibility) return;
       try {
-        const metadata = options.getExtensionCompatibilityMetadata?.() || {};
-        const params = Compatibility.buildBridgePingParams
-          ? Compatibility.buildBridgePingParams(metadata)
-          : {};
-        const response = await sendBackgroundNative({ method: 'bridge.ping', params });
-        const compatibility = Compatibility.evaluateNativeCompatibility(response, metadata);
-        lastCompatibility = compatibility;
-        resolveInstallCommand(compatibility);
+        const compatibility = await probeCompatibility();
         const classification = options.getNativeCompatibilityClassification(compatibility);
         if (classification === 'compatible') {
-          options.setBadge?.(renderer.headerEl, { type: 'none' });
-          options.setDiagnosticsHealth?.('ok');
-          try {
-            options.localStorage?.setItem('codexOverleafNativeEverOk', 'true');
-          } catch (_storageError) {}
+          markCompatible(renderer);
           return;
         }
         options.setDiagnosticsHealth?.(classification === 'update-available' ? 'warn' : 'fail');
@@ -175,24 +289,37 @@
     }
 
     function maybePromptFirstRunSetup() {
-      const storage = options.localStorage;
-      try {
-        if (!storage || storage.getItem('codexOverleafSetupPromptShown') === 'true') return;
-        if (storage.getItem('codexOverleafNativeEverOk') === 'true') return;
-        storage.setItem('codexOverleafSetupPromptShown', 'true');
-      } catch (_storageError) {
-        return;
-      }
-      showUpdateGuidance(options.fallbackNativeCompatibility({ ok: false }));
+      const compatibility = options.fallbackNativeCompatibility({ ok: false });
+      if (!isFirstRunSetup(compatibility) || !claimAutomaticGuidance(compatibility)) return;
+      showUpdateGuidance(compatibility);
     }
 
-    function showUpdateGuidance(compatibility = {}) {
+    function closeGuidance({ restoreFocus = true } = {}) {
+      const current = activeGuidance;
+      if (!current) return;
+      activeGuidance = null;
+      options.document.removeEventListener?.('keydown', current.onKeydown);
+      const hadFocus = current.overlay.contains?.(options.document.activeElement) === true;
+      current.overlay.remove();
+      if (restoreFocus && hadFocus && current.returnFocus?.isConnected !== false) {
+        current.returnFocus?.focus?.({ preventScroll: true });
+      }
+    }
+
+    // A blocked call never moves focus out of a field the user is typing in;
+    // the dialog then waits beside it and Escape still closes it.
+    function showUpdateGuidance(compatibility = {}, guidanceOptions = {}) {
       let panel = options.getPanel?.();
-      if (!panel) {
-        options.ensurePanelOpen?.();
+      if (!panel || panel.classList?.contains?.('is-open') === false) {
+        options.ensurePanelOpen?.({ reason: 'guidance' });
         panel = options.getPanel?.();
       }
       if (!panel) return;
+      const doc = options.document;
+      const previousFocus = doc.activeElement;
+      const previous = activeGuidance;
+      const returnFocus = previous?.overlay.contains?.(previousFocus) ? previous.returnFocus : previousFocus;
+      closeGuidance({ restoreFocus: false });
       panel.querySelector('[data-native-update-guidance]')?.remove();
       const native = compatibility.native || {};
       const extensionVersion = compatibility.extensionVersion || Compatibility?.BUILD_TARGET_VERSION || '';
@@ -204,11 +331,10 @@
       const resolvedCommand = resolveInstallCommand(compatibility);
       const command = codexUnavailable ? '' : resolvedCommand;
       const releaseUrl = compatibility.releaseUrl || '';
-      const overlay = options.document.createElement('div');
+      const overlay = doc.createElement('div');
       overlay.className = 'codex-plugin-confirm';
       overlay.dataset.nativeUpdateGuidance = 'true';
       overlay.setAttribute('role', 'dialog');
-      overlay.setAttribute('aria-modal', 'true');
       const nativeMissing = !native.version;
       overlay.setAttribute(
         'aria-label',
@@ -218,20 +344,20 @@
           ? tx('Set up the native host', '安装 Native host')
           : tx('Native host update available', 'Native host 可更新')
       );
-      const card = options.document.createElement('section');
+      const card = doc.createElement('section');
       card.className = 'codex-plugin-confirm-card';
-      const head = options.document.createElement('div');
+      const head = doc.createElement('div');
       head.className = 'codex-plugin-confirm-head';
-      const icon = options.document.createElement('img');
+      const icon = doc.createElement('img');
       icon.className = 'codex-plugin-confirm-icon';
       icon.alt = '';
       icon.setAttribute('aria-hidden', 'true');
       icon.src = options.getIconUrl?.() || '';
-      const titleWrap = options.document.createElement('div');
-      const brand = options.document.createElement('div');
+      const titleWrap = doc.createElement('div');
+      const brand = doc.createElement('div');
       brand.className = 'codex-plugin-confirm-brand';
       brand.textContent = 'Codex Overleaf Link';
-      const title = options.document.createElement('div');
+      const title = doc.createElement('div');
       title.className = 'codex-plugin-confirm-title';
       title.textContent = codexUnavailable
         ? tx('Codex Unavailable', 'Codex 不可用')
@@ -240,10 +366,12 @@
         : tx('Native host update available', 'Native host 可更新');
       titleWrap.append(brand, title);
       head.append(icon, titleWrap);
-      const body = options.document.createElement('div');
+      const body = doc.createElement('div');
       body.className = 'codex-plugin-confirm-body';
+      body.id = `codex-native-guidance-body-${++guidanceSequence}`;
+      overlay.setAttribute('aria-describedby', body.id);
       body.textContent = codexUnavailable ? [
-        tx('The extension reached the native host, but local Codex was not found, so tasks cannot start.', '插件已经连上 native host，但没有找到本机 Codex，所以不能启动任务。'),
+        tx('The extension reached the native host, but local Codex was not found, so tasks cannot start.', '扩展已经连上 native host，但没有找到本机 Codex，所以不能启动任务。'),
         tx('Make sure codex works in Terminal, then reload the extension.', '请确认终端里可以运行 codex，然后重新加载扩展。')
       ].join('\n\n') : [
         nativeMissing
@@ -262,12 +390,12 @@
             + (installIdentity.managed && (native.platform || installIdentity.platform) === 'win32'
               ? tx(' Use PowerShell.', ' 请使用 PowerShell。') : '')
       ].join('\n\n');
-      const commandCode = options.document.createElement('code');
+      const commandCode = doc.createElement('code');
       commandCode.className = 'codex-native-guidance-command';
       commandCode.textContent = command;
       if (!codexUnavailable) body.append(commandCode);
       if (!codexUnavailable && releaseUrl) {
-        const link = options.document.createElement('a');
+        const link = doc.createElement('a');
         link.className = 'codex-native-guidance-link';
         link.href = releaseUrl;
         link.target = '_blank';
@@ -275,9 +403,15 @@
         link.textContent = tx('Open GitHub Release', '打开 GitHub Release');
         body.append(link);
       }
-      const actions = options.document.createElement('div');
+      const status = doc.createElement('p');
+      status.className = 'codex-native-guidance-status';
+      status.setAttribute('role', 'status');
+      status.textContent = guidanceOptions.statusText || '';
+      status.hidden = !status.textContent;
+      body.append(status);
+      const actions = doc.createElement('div');
       actions.className = 'codex-plugin-confirm-actions';
-      const copy = options.document.createElement('button');
+      const copy = doc.createElement('button');
       copy.type = 'button';
       copy.className = 'codex-plugin-confirm-confirm';
       copy.textContent = tx('Copy command', '复制命令');
@@ -287,20 +421,67 @@
         await options.navigator.clipboard.writeText(command);
         copy.textContent = tx('Copied', '已复制');
       });
-      const close = options.document.createElement('button');
+      const close = doc.createElement('button');
       close.type = 'button';
       close.className = 'codex-plugin-confirm-cancel';
       close.textContent = tx('Close', '关闭');
-      close.addEventListener('click', () => overlay.remove());
-      actions.append(close);
+      close.addEventListener('click', () => closeGuidance());
+      const check = doc.createElement('button');
+      check.type = 'button';
+      check.className = codexUnavailable ? 'codex-plugin-confirm-confirm' : 'codex-plugin-confirm-cancel';
+      check.dataset.nativeGuidanceCheck = 'true';
+      check.textContent = tr('nativeCompatibilityCheckAgain');
+      check.addEventListener('click', () => {
+        checkAgain(check, status).catch(() => {});
+      });
+      actions.append(close, check);
       if (!codexUnavailable) actions.append(copy);
       card.append(head, body, actions);
       overlay.append(card);
       overlay.addEventListener('click', event => {
-        if (event.target === overlay) overlay.remove();
+        if (event.target === overlay) closeGuidance();
       });
+      const onKeydown = event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || activeGuidance?.overlay !== overlay) return;
+        event.preventDefault?.();
+        closeGuidance();
+      };
+      activeGuidance = { overlay, returnFocus, onKeydown };
+      doc.addEventListener?.('keydown', onKeydown);
       panel.append(overlay);
-      (command ? copy : close).focus();
+      // Modal only when it takes focus; beside an active field it stays non-modal.
+      const takeFocus = !isEditableElement(previousFocus);
+      overlay.setAttribute('aria-modal', takeFocus ? 'true' : 'false');
+      if (takeFocus) {
+        const target = guidanceOptions.focus === 'check' ? check : (command ? copy : close);
+        target.focus?.({ preventScroll: true });
+      }
+    }
+
+    // "Check again" pings the host; a working connection closes the dialog,
+    // otherwise the dialog reflects what the host reports now.
+    async function checkAgain(button, status) {
+      const overlay = activeGuidance?.overlay;
+      button.disabled = true;
+      button.textContent = tr('nativeCompatibilityChecking');
+      status.hidden = true;
+      let compatibility;
+      try {
+        compatibility = await probeCompatibility();
+      } catch (_error) {
+        compatibility = options.fallbackNativeCompatibility({ ok: false });
+      }
+      if (activeGuidance?.overlay !== overlay) return;
+      const classification = options.getNativeCompatibilityClassification?.(compatibility)
+        || (compatibility.status === 'ok' ? 'compatible' : 'incompatible');
+      if (classification === 'compatible') {
+        markCompatible(options.getPanelRendererInstance?.());
+        closeGuidance();
+        options.showPluginToast?.(tr('nativeCompatibilityRecovered'), { status: 'success', key: NOTICE_KEY });
+        return;
+      }
+      options.setDiagnosticsHealth?.(classification === 'update-available' ? 'warn' : 'fail');
+      showUpdateGuidance(compatibility, { statusText: tr('nativeCompatibilityStillBlocked'), focus: 'check' });
     }
 
     function scheduleFirstUseOnboardingTip() {
@@ -347,7 +528,7 @@
     }
 
     function formatBlockedMessage(method, compatibility = {}) {
-      const params = { method: method || 'native request' };
+      const params = { feature: tr(featureKeyForMethod(method)) };
       switch (compatibility.status || 'unknown_native') {
         case 'native_too_old':
           return tr('nativeCompatibilityBlockedNativeTooOld', params);

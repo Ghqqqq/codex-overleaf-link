@@ -6,6 +6,15 @@
   const RESIZE_THRESHOLD_PX = 3;
   const COMPACT_CLASS = 'codex-overleaf-panel-compact';
   const LAUNCHER_VISIBILITY_STORAGE_KEY = 'codex-overleaf:launcher-visible';
+  const PANEL_CLOSED_STORAGE_KEY = 'codex-overleaf:panel-closed';
+  const RESIZE_KEY_STEP_PX = 16;
+  const RESIZE_KEY_PERSIST_DELAY_MS = 400;
+  // Queued inputs run on their own; paused ones wait for the user.
+  const RUNNABLE_INPUT_STATUSES = new Set(['queued', 'claimed', 'executing', 'steering']);
+  // Update phases the panel must show: in progress, rolling back or failed.
+  const UPDATE_PANEL_STATES = new Set(['downloading', 'staged', 'waiting_for_idle', 'applying', 'awaiting_health',
+    'rolling_back', 'failed', 'rolled_back']);
+  let confirmSequence = 0;
 
   function codexIcon(name) {
     const icons = {
@@ -52,7 +61,7 @@
     panelEl.id = options.panelId || 'codex-overleaf-panel';
     panelEl.dataset.view = 'session';
     panelEl.innerHTML = `
-      <div class="codex-panel-resize-handle" data-panel-resize-handle title="Drag to resize the Codex panel. Double click to reset." aria-label="Drag to resize the Codex panel. Double click to reset." role="separator"></div>
+      <div class="codex-panel-resize-handle" data-panel-resize-handle title="Drag or use the arrow keys to resize the Codex panel. Double-click to reset." aria-label="Drag or use the arrow keys to resize the Codex panel. Double-click to reset." role="separator" aria-orientation="vertical" tabindex="0"></div>
       <div class="codex-vscode-head" data-panel-header>
         <div class="codex-vscode-title">CODEX</div>
         <div class="codex-thread-title codex-head-session" data-session-label>
@@ -105,6 +114,7 @@
       setWidth(instance, instance.defaultWidth, { notify: false });
       callbacks.onWidthChange?.(instance.defaultWidth, { persist: true });
     });
+    bind(instance, panelEl.querySelector('[data-panel-resize-handle]'), 'keydown', event => resizeWithKeyboard(instance, event));
     bind(instance, instance.window, 'resize', () => {
       setWidth(instance, instance.lastDesktopWidth || instance.defaultWidth, { notify: true, persist: false });
     });
@@ -184,6 +194,44 @@
     doc.addEventListener('pointercancel', onPointerUp, true);
   }
 
+  // Keyboard resizing for the focusable separator. The panel is docked on the
+  // right, so moving its edge left (ArrowLeft) widens it.
+  function resizeWithKeyboard(instance, event) {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event?.key) || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    event.preventDefault?.();
+    if (isCompactViewport(instance)) {
+      return;
+    }
+    const step = event.shiftKey ? RESIZE_KEY_STEP_PX * 4 : RESIZE_KEY_STEP_PX;
+    const current = instance.lastDesktopWidth || instance.defaultWidth;
+    const width = setWidth(instance, current + (event.key === 'ArrowLeft' ? step : -step), { notify: false });
+    // Persist once the keys come to rest, as a drag persists on release.
+    clearTimeout(instance.keyboardResizeTimer);
+    instance.keyboardResizeTimer = setTimeout(() => {
+      instance.keyboardResizeTimer = null;
+      instance.callbacks.onWidthChange?.(width, { persist: true });
+    }, RESIZE_KEY_PERSIST_DELAY_MS);
+  }
+
+  function syncResizeHandle(instance, width) {
+    const handle = instance.panelEl?.querySelector?.('[data-panel-resize-handle]');
+    if (typeof handle?.setAttribute !== 'function') {
+      return;
+    }
+    handle.setAttribute('aria-valuemin', String(instance.minWidth));
+    handle.setAttribute('aria-valuemax', String(Math.max(instance.minWidth, maxDesktopWidth(instance))));
+    handle.setAttribute('aria-valuenow', String(width));
+  }
+
+  function maxDesktopWidth(instance) {
+    const viewportWidth = Number(instance.window?.innerWidth);
+    return Number.isFinite(viewportWidth)
+      ? Math.min(instance.maxWidth, Math.max(instance.minWidth, viewportWidth - instance.pageMinWidth))
+      : instance.maxWidth;
+  }
+
   function setWidth(target, width, options = {}) {
     const instance = target?._instance || target;
     if (!instance) {
@@ -192,6 +240,7 @@
     const nextWidth = clampWidth(instance, width);
     const compact = updateCompactMode(instance);
     instance.document.documentElement.style.setProperty('--codex-overleaf-panel-width', `${nextWidth}px`);
+    syncResizeHandle(instance, nextWidth);
     if (!compact) {
       instance.lastDesktopWidth = nextWidth;
     }
@@ -291,10 +340,52 @@
     launcherEl.setAttribute('aria-hidden', launcherEl.hidden ? 'true' : 'false');
     if (options.persist === true) {
       Promise.resolve(instance.chromeApi?.storage?.local?.set?.({
-        [LAUNCHER_VISIBILITY_STORAGE_KEY]: nextVisible
+        [LAUNCHER_VISIBILITY_STORAGE_KEY]: nextVisible,
+        // Without the side button a remembered close could hide the panel for good.
+        ...(nextVisible ? {} : { [PANEL_CLOSED_STORAGE_KEY]: false })
       })).catch(() => {});
+      if (!nextVisible) instance.rememberedPanelClosed = false;
     }
     return nextVisible;
+  }
+
+  // A close is remembered only while the side button can reopen the panel;
+  // without the button the panel keeps opening on load so it cannot be lost.
+  function rememberPanelClosed(target, closed) {
+    const instance = target?._instance || target;
+    if (!instance) return false;
+    const remembered = Boolean(closed) && isLauncherVisible(instance);
+    const storage = instance.chromeApi?.storage?.local;
+    if (storage?.set && instance.rememberedPanelClosed !== remembered) {
+      instance.rememberedPanelClosed = remembered;
+      Promise.resolve(storage.set({ [PANEL_CLOSED_STORAGE_KEY]: remembered })).catch(() => {});
+    }
+    return remembered;
+  }
+
+  async function readPanelClosedPreference(chromeApi) {
+    const storage = chromeApi?.storage?.local;
+    if (typeof storage?.get !== 'function') return false;
+    try {
+      const values = await storage.get({ [PANEL_CLOSED_STORAGE_KEY]: false, [LAUNCHER_VISIBILITY_STORAGE_KEY]: true });
+      return values?.[PANEL_CLOSED_STORAGE_KEY] === true && values?.[LAUNCHER_VISIBILITY_STORAGE_KEY] !== false;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  // Work the user must see opens the panel even after a remembered close: an
+  // active or recovering run, queued input, or an update in progress or failed.
+  function needsPanelOnLoad({ sessions, runActive = false, updateView = null } = {}) {
+    if (runActive) return true;
+    for (const session of Array.isArray(sessions) ? sessions : []) {
+      if ((Array.isArray(session?.runs) ? session.runs : []).some(run => run?.status === 'running')) return true;
+      if ((Array.isArray(session?.pendingInputs) ? session.pendingInputs : [])
+        .some(item => RUNNABLE_INPUT_STATUSES.has(item?.status))) return true;
+    }
+    const update = updateView?.state;
+    return Boolean(updateView?.showPanel && update
+      && (UPDATE_PANEL_STATES.has(update.state) || update.recoveryPending || update.cancelRequested));
   }
 
   function isLauncherVisible(target) {
@@ -335,8 +426,10 @@
     }
 
     function show(config = {}) {
-      if (!options.getPanel?.()) {
-        options.ensurePanelOpen?.();
+      const current = options.getPanel?.();
+      // A confirm needs a visible panel even after the user closed it.
+      if (!current || current.classList?.contains?.('is-open') === false) {
+        options.ensurePanelOpen?.({ reason: 'confirm' });
       }
       const panel = options.getPanel?.();
       if (!panel) {
@@ -389,6 +482,10 @@
         const body = doc.createElement('div');
         body.className = 'codex-plugin-confirm-body';
         body.textContent = String(message);
+        if (body.textContent) {
+          body.id = `codex-plugin-confirm-body-${++confirmSequence}`;
+          overlay.setAttribute('aria-describedby', body.id);
+        }
         const actions = doc.createElement('div');
         actions.className = 'codex-plugin-confirm-actions';
         const buttons = (choices || [
@@ -461,6 +558,7 @@
   }
 
   function destroy(instance) {
+    clearTimeout(instance.keyboardResizeTimer);
     for (const { target, type, listener, options } of instance.listeners.splice(0)) {
       target.removeEventListener?.(type, listener, options);
     }
@@ -473,11 +571,15 @@
   }
 
   window.CodexOverleafPanelRenderer = {
+    PANEL_CLOSED_STORAGE_KEY,
     create,
     createConfirmController,
     setVisible,
     setLauncherVisible,
     isLauncherVisible,
+    rememberPanelClosed,
+    readPanelClosedPreference,
+    needsPanelOnLoad,
     setBadge,
     setWidth
   };

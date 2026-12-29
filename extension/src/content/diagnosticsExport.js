@@ -7,6 +7,7 @@
   function create(deps = {}) {
     const { root, window, document, Blob, URL, TextEncoder, AuditRecords, StorageDb, CodexOverleafCompatibility, getState, getCurrentRunView, getCurrentProjectId, findRunRecord, getMirrorFreshness, getExtensionCompatibilityMetadata, getModelDiscovery, getGovernanceRulesForCurrentProject, sendBackgroundNative, fallbackNativeCompatibility, isNativeCompatibilityCompatible, getNativeCompatibilityClassification, callPageBridge, showPluginToast, tr, RUN_SNAPSHOT_ZIP_TIMEOUT_MS } = deps;
     const pathRedaction = deps.PathRedaction || PathRedaction;
+    const ISSUE_URL = 'https://github.com/Ghqqqq/codex-overleaf-link/issues';
 
   function exposeSmokeHelper() {
     const helper = Object.freeze({
@@ -189,15 +190,36 @@
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
+    const fileName = `codex-overleaf-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
     link.href = url;
-    link.download = `codex-overleaf-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    link.download = fileName;
     document.body.append(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     const omitted = !includeHistory || (!active && runs.length > 0);
-    showPluginToast(tr(omitted ? 'diagnosticsExportWithoutHistory' : 'diagnosticsExportDone'),
-      { status: omitted ? 'warning' : 'completed' });
+    // Name the file and its place, state the redaction, and offer the next step.
+    showPluginToast(tr(omitted ? 'diagnosticsExportWithoutHistory' : 'diagnosticsExportDone', { file: fileName }), {
+      status: omitted ? 'warning' : 'success', sticky: true, key: 'diagnostics-export',
+      title: tr('diagnosticsExportDoneTitle')
+    });
+    appendReportIssueLink(fileName);
+  }
+
+  // Toasts carry text only; the export notice gains its issue link in place.
+  function appendReportIssueLink(fileName) {
+    const region = document?.querySelector?.('#codex-overleaf-panel [data-toast-region]');
+    const toast = Array.from(region?.children || []).reverse()
+      .find(item => String(item?.textContent || '').includes(fileName));
+    if (!toast || toast.querySelector?.('[data-diagnostics-report-issue]')) return;
+    const issueLink = document.createElement('a');
+    issueLink.className = 'codex-diagnostics-report-link';
+    issueLink.dataset.diagnosticsReportIssue = 'true';
+    issueLink.href = ISSUE_URL;
+    issueLink.target = '_blank';
+    issueLink.rel = 'noopener noreferrer';
+    issueLink.textContent = tr('diagnosticsReportIssue');
+    (toast.querySelector?.('.codex-toast-body') || toast).append(issueLink);
   }
 
   function redactDiagnosticString(value) {
