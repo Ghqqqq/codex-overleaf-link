@@ -3338,9 +3338,11 @@
     } catch (_error) { /* A failed notice cannot affect the release receipt or the reload gate. */ }
   }
 
-  function isAnswerStream(event) {
-    return event?.kind === 'stream' && event.streamRole === 'assistant' && !event.subagent
-      && event.streamPhase !== 'commentary' && event.activity?.messagePhase !== 'commentary';
+  function isAnswerStream(event, finalOnly = true) {
+    // switchNativeRequest prefixes earlier attempts' agent keys with their request ID.
+    return event?.kind === 'stream' && event.streamRole === 'assistant'
+      && (!event.streamKey || event.streamKey.startsWith('agent:'))
+      && (!finalOnly || (!event.subagent && event.streamPhase !== 'commentary' && event.activity?.messagePhase !== 'commentary'));
   }
 
   function containsAnswer(run, assistant) {
@@ -3356,7 +3358,7 @@
 
   // A peer's replay may change status and timestamps. Match the full answer
   // in the same account, project, session and run, never a clipped projection.
-  function savedAnswerRun(session, pending) {
+  function savedAnswerRun(session, pending, restoredRuns) {
     if (session?.id !== pending.sessionId || session.accountScopeId !== pending.accountScopeId
       || session.projectId !== pending.projectId || session.accountScopeUnavailable || !Array.isArray(session.runs)) return;
     const run = session.runs.find(item => item?.id === pending.runId);
@@ -3364,8 +3366,8 @@
       || (run.runAccountScopeId && run.runAccountScopeId !== pending.accountScopeId)) return;
     // A cross-tab merge can leave more runs than reload keeps. Check the
     // same record after both the session window and event filters apply.
-    const restored = Modules.SessionState.normalizeRuns(session.runs)
-      .find(item => Modules.SessionState.sameRunIdentity(item, run));
+    if (!restoredRuns.has(session)) restoredRuns.set(session, Modules.SessionState.normalizeRuns(session.runs));
+    const restored = restoredRuns.get(session).find(item => Modules.SessionState.sameRunIdentity(item, run));
     if (containsAnswer(restored, pending.assistant)) return run;
   }
 
@@ -3390,9 +3392,10 @@
           [id, await Modules.StorageDb.getRecord('sessions', id, { adopt: false })])));
         if (history && generation === spaRouteGeneration) {
           const sessions = new Map(history);
+          const restoredRuns = new Map();
           for (const item of candidates) {
             if (pendingTerminalSaves.get(item.requestId) === item && inAnswerScope(item)
-              && savedAnswerRun(sessions.get(item.sessionId), item)) retireTerminalSave(item);
+              && savedAnswerRun(sessions.get(item.sessionId), item, restoredRuns)) retireTerminalSave(item);
           }
         }
       }
@@ -3440,9 +3443,10 @@
   }
 
   function clearSavedTerminalJournals(written) {
-    if (!Array.isArray(written)) return;
+    if (!pendingTerminalSaves.size || !Array.isArray(written)) return;
+    const restoredRuns = new Map();
     for (const [requestId, pending] of pendingTerminalSaves) {
-      const run = savedAnswerRun(written.find(item => item?.id === pending.sessionId), pending);
+      const run = savedAnswerRun(written.find(item => item?.id === pending.sessionId), pending, restoredRuns);
       if (!run || run.nativeRequestId !== requestId || run.status !== pending.status
         || !run.finishedAt || run.finishedAt !== pending.finishedAt
         || (pending.reportAt && !run.events.some(event => event?.kind === 'report' && event.timestamp === pending.reportAt
@@ -4349,18 +4353,7 @@
       // Keep the actual response separate from awaitRunStep's local abort race.
       owner.pendingNativeRun = tracked.promise;
       const record = findRunRecord(owner.recordId, owner.sessionId);
-      if (record) {
-        // A retry can reuse item IDs. Keep the previous attempt's assistant
-        // rows distinct while leaving the live and replay stream keys aligned.
-        if (record.nativeRequestId) {
-          for (const event of record.events) {
-            if (event.kind === 'stream' && event.streamRole === 'assistant' && event.streamKey?.startsWith('agent:')) {
-              event.streamKey = record.nativeRequestId + ':' + event.streamKey;
-            }
-          }
-        }
-        record.nativeRequestId = tracked.id;
-      }
+      if (record) ActiveTurnControl.switchNativeRequest(record, tracked.id);
       activeTurnControl.bind({
         requestId: tracked.id,
         projectKey: owner.runProjectId,
@@ -8428,12 +8421,7 @@
     const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
     const events = Array.isArray(record?.events) ? record.events : [];
     const answers = events
-      .filter(event =>
-        event.kind === 'stream' &&
-        event.streamRole === 'assistant' &&
-        (!finalOnly || isAnswerStream(event)) &&
-        cleanFinalAnswer(event.title)
-      )
+      .filter(event => isAnswerStream(event, finalOnly))
       .map(event => cleanFinalAnswer(event.title))
       .filter(Boolean);
     return dedupeTextValues(answers).join('\n\n');

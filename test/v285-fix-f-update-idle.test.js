@@ -116,7 +116,7 @@ function siteDb() {
 // The worker writes real terminal journals to the in-memory session store.
 // Inject a conflict at the shared put boundary and a separate storage failure.
 async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer',
-  nativeError, streamPhase, streamEvents, beforeRetry, fullHistory = false, locale = 'en' } = {}) {
+  nativeError, streamPhase, streamEvents, beforeRetry, saveAttempt, fullHistory = false, locale = 'en' } = {}) {
   const { db, chromeApi, local } = createNetwork();
   db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
   local.codexOverleafPrefs = { locale, loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
@@ -235,11 +235,19 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   if (beforeRetry) {
     const first = run;
     await emitStreams(beforeRetry);
+    if (saveAttempt) {
+      fireTimers(1000);
+      await until(() => record()?.nativeEventSeq === beforeRetry.length, 'Missing first attempt stream snapshot');
+    }
     native.onMessage.emit({ id: first.id, ok: false, error: { code: 'thread_resume_failed', message: 'Invalid thread' } });
     await until(() => window.document.dialog?.className === 'codex-plugin-confirm', 'Missing retry prompt');
     window.document.emit('keydown', { key: 'Enter' });
     await until(() => run.id !== first.id, 'Missing retry request');
     assert.equal(run.params.clientRunId, first.params.clientRunId);
+    if (saveAttempt === 'retry') {
+      fireTimers(200);
+      await until(() => record()?.nativeRequestId === run.id, 'Missing snapshot before the first retry event');
+    }
   }
   await emitStreams(streamEvents || (streamPhase ? [{ method: 'item/completed',
     params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } }] : []));
@@ -337,11 +345,14 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
         && emptyList(), 'New project did not hydrate');
     },
     async stableProbe() { await probe(); now += 4000; return probe(); },
-    async retrySave() {
+    saveComposer() {
       conflict = false;
       task.value = 'Next question';
       task.emit('input');
       task.emit('change');
+    },
+    async retrySave() {
+      this.saveComposer();
       await until(() => record()?.status === 'completed' && !toasts().some(item => item.dataset.status === 'failed'), 'Save retry failed');
     }
   };
@@ -710,6 +721,63 @@ test('a retry reusing a commentary item ID protects its unphased answer after a 
   assert.ok(h.workflow().some(row => row.kind === 'message' && row.text === 'Answer from retry'));
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   assert.ok(h.copyAction());
+});
+
+const priorCommentary = [
+  { method: 'item/started', params: { item: { type: 'agentMessage', id: 'same', phase: 'commentary', text: '' } } },
+  { method: 'item/agentMessage/delta', params: { itemId: 'same', delta: 'Checking files' } }
+];
+const retryAnswer = { method: 'item/completed', params: { item: { type: 'agentMessage', id: 'same', text: 'Answer from retry' } } };
+const retryError = { code: 'provider_auth_rejected', message: 'Access rejected' };
+const assistantRows = h => h.record().events.filter(event => event.streamRole === 'assistant');
+
+test('only the retry answer is tracked for a later composer save and used for an empty terminal report', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true, nativeError: retryError,
+    beforeRetry: [{ method: 'item/completed', params: { item: {
+      type: 'agentMessage', id: 'same', phase: 'final_answer', text: 'Earlier answer'
+    } } }], streamEvents: [retryAnswer] });
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+  h.saveComposer();
+  await until(() => h.record()?.status === 'failed', 'Failed run was not saved with the new draft');
+  assert.deepEqual(assistantRows(h).map(event => event.title), ['Earlier answer', 'Answer from retry']);
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.copyAction());
+
+  const success = await runAnswer({ answer: '', beforeRetry: priorCommentary, streamEvents: [retryAnswer] });
+  const report = success.record().events.find(event => event.kind === 'report');
+  assert.equal(report.detailStructured.conclusion, 'Answer from retry');
+  assert.ok(!success.workflow().some(row => row.kind === 'message' && row.text === 'Answer from retry'));
+});
+
+test('peer replay switches from the failed request without appending to or replacing its commentary', async () => {
+  const delta = { method: 'item/agentMessage/delta', params: { itemId: 'same', delta: 'Answer from retry' } };
+  for (const event of [delta, retryAnswer]) {
+    const h = await runAnswer({ conflict: true, nativeError: retryError, beforeRetry: priorCommentary,
+      saveAttempt: 'first', streamEvents: [event] });
+    assert.ok(h.journal().supersedes.includes(h.record().nativeRequestId));
+    assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+    await h.peerRecovery();
+    const rows = assistantRows(h);
+    assert.deepEqual(rows.map(row => row.title), ['Checking files', 'Answer from retry']);
+    assert.equal(rows[0].streamPhase, 'commentary');
+    assert.notEqual(rows[1].streamPhase, 'commentary');
+    assert.equal((await h.stableProbe()).idle, true);
+    assert.ok(!h.copyAction());
+  }
+});
+
+test('peer replay restores sequence one after the retry request was saved before its first event', async () => {
+  const h = await runAnswer({ conflict: true, nativeError: retryError, beforeRetry: priorCommentary, saveAttempt: 'retry',
+    streamEvents: [retryAnswer] });
+  assert.equal(h.record().nativeRequestId, h.journal().requestId);
+  assert.equal(h.journal().events[0].sequence, 1);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  await h.peerRecovery();
+  assert.deepEqual(assistantRows(h).map(event => event.title), ['Checking files', 'Answer from retry']);
+  assert.equal(h.record().nativeEventSeq, 1);
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.copyAction());
 });
 
 test('an empty commentary snapshot keeps its phase across unphased deltas on the same item', async () => {
