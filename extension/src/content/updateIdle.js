@@ -44,6 +44,8 @@
       } catch (_error) {
         saveResult = { ok: false, state: 'unavailable' };
       }
+      // Replay storage is shared across tabs and can change during the page save check.
+      if (options.getRecoveryBlockers) blockers.push(...await options.getRecoveryBlockers());
       blockers.push(...sample());
       const saved = saveResult?.ok === true && ['verified_saved', 'verified_quiet'].includes(saveResult?.state);
       if (saveResult?.identity !== saveIdentity) { stableSavedSince = 0; saveIdentity = saveResult?.identity; }

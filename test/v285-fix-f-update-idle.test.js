@@ -61,6 +61,7 @@ function page() {
       removeEventListener(type, fn) { events.get(type)?.removeListener(fn); },
       emit(type, fields = {}) { events.get(type)?.emit({ type, target: this, preventDefault() {}, ...fields }); }
     };
+    if (tag === 'dialog') document.dialog = node;
     return node;
   }
   Object.assign(document, element('document'), {
@@ -100,12 +101,13 @@ function siteDb() {
 
 // The worker writes real terminal journals to the in-memory session store.
 // Inject a conflict at the shared put boundary and a separate storage failure.
-async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer' } = {}) {
+async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer', nativeError } = {}) {
   const { db, chromeApi, local } = createNetwork();
   db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
   local.codexOverleafPrefs = { loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
   const session = {}, timers = new Map(), onMessage = event();
-  let run, retained, released, historyRead, finishing = false, failedWrites = 0, now = Date.now();
+  const inventory = { paused: false, pending: false };
+  let run, retained, released, resumeHistory, finishing = false, failedWrites = 0, now = Date.now();
   const native = { onMessage: event(), onDisconnect: event(), postMessage(request) {
     if (request.method === 'codex.run') { run = request; return; }
     const result = request.method === 'bridge.ping' ? { version: manifest.version,
@@ -130,6 +132,8 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   const runtime = { id: chromeApi.runtime.id, getManifest: () => manifest, getURL: file => extension + file,
     onMessage: event(), onConnect: event(), connectNative: () => native };
   const sender = { id: runtime.id, tab: { id: 1, url }, url, frameId: 0, documentId: crypto.randomUUID() };
+  const peer = { ...sender, tab: { id: 2, url }, documentId: crypto.randomUUID() };
+  const send = (message, from = sender) => new Promise(resolve => runtime.onMessage.emit(structuredClone(message), from, resolve));
   const globals = { crypto, console, URL, Event, TextEncoder, TextDecoder, Blob, AbortController, structuredClone,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} };
   const chrome = { storage, runtime, tabs: { onRemoved: event(), onUpdated: event(), query: async () => [sender.tab],
@@ -138,9 +142,9 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
     importScripts: file => vm.runInContext(source('src/' + file.replace(extension + 'src/', '')), worker) });
   vm.runInContext(source('src/background.js'), worker);
   const tab = { ...runtime, onMessage,
-    connect({ name }) {
+    connect({ name }, from = sender) {
       const client = { name, onMessage: event(), onDisconnect: event() };
-      const server = { ...client, sender, onMessage: event() };
+      const server = { ...client, sender: from, onMessage: event() };
       client.postMessage = value => queueMicrotask(() => {
         server.onMessage.emit(structuredClone(value));
         if (value.type === 'release') released = value.requestId;
@@ -157,11 +161,15 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
       if (finishing && conflict && ['put', 'put-compressed'].includes(message.method)) {
         return Promise.resolve({ ok: false, error: { code: 'shared_session_conflict', message: 'Concurrent save' } });
       }
-      if (holdHistory && retained?.ok && message.method === 'get' && !message.lockToken) {
-        historyRead = true;
+      if (holdHistory && !resumeHistory && retained?.ok && message.method === 'get' && !message.lockToken) {
+        const snapshot = send(message);
+        return new Promise(resolve => { resumeHistory = () => resolve(snapshot); });
+      }
+      if (inventory.paused && message.type === 'codex-overleaf/run-journal/list') {
+        inventory.pending = true;
         return new Promise(() => {});
       }
-      return new Promise(resolve => runtime.onMessage.emit(structuredClone(message), sender, resolve));
+      return send(message);
     }
   };
   const window = page();
@@ -186,15 +194,46 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   fireTimers(200);
   await until(() => record()?.nativeRequestId === run.id, 'Missing running snapshot');
   finishing = true;
-  native.onMessage.emit({ id: run.id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
+  native.onMessage.emit(nativeError ? { id: run.id, ok: false, error: nativeError }
+    : { id: run.id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
   await until(() => released === run.id && (!conflict || retained), 'Run did not settle');
   await tick();
   if (failJournal) assert.ok(failedWrites > 0 && !retained.ok);
-  if (holdHistory) await until(() => historyRead, 'Missing history check');
-  else if (conflict) await until(() => toasts().some(item => item.dataset.status === 'failed'), 'Terminal warning missing');
+  if (holdHistory) await until(() => resumeHistory, 'Missing history check');
+  else if (conflict && !nativeError) await until(() => toasts().some(item => item.dataset.status === 'failed'), 'Terminal warning missing');
   now += 31000;
   return {
-    record, toasts, probe, retained, fireTimers, session,
+    record, toasts, probe, retained, fireTimers, session, inventory,
+    get resumeHistory() { return resumeHistory; },
+    pauseHistory() { holdHistory = true; },
+    journal: () => session['codex-overleaf:run-journal:' + run.id],
+    peerList: () => send({ type: 'codex-overleaf/run-journal/list', projectKey: projectId, accountScopeId }, peer),
+    async peerRecovery() {
+      const other = page();
+      const client = { ...tab, onMessage: event(), connect: options => tab.connect(options, peer), sendMessage: msg => send(msg, peer) };
+      const context = vm.createContext(Object.assign(other, globals, { indexedDB: siteDb(), chrome: { storage, runtime: client } }));
+      other.window = vm.runInContext('globalThis', context);
+      bundle.runInContext(context);
+      await until(() => !this.journal() && record()?.status === 'interrupted', 'Peer did not replay and acknowledge the journal');
+    },
+    async deleteSession() {
+      const list = window.querySelector('[data-session-list]');
+      const button = list.children.flatMap(row => row.children).find(item => item.className === 'codex-session-delete');
+      button.emit('click', { stopPropagation() {} });
+      await until(() => window.document.dialog?.className === 'codex-plugin-confirm', 'Missing deletion confirmation');
+      window.document.dialog.children[0].children.at(-1).children.at(-1).emit('click');
+      await until(() => !record() && !list.children.some(row => row.className === 'codex-session-row'), 'Session was not deleted');
+    },
+    async navigate() {
+      const next = 'abcdef0123456789abcdef01';
+      window.location.pathname = '/project/' + next;
+      sender.tab.url = sender.url = window.location.href;
+      window.emit('popstate');
+      fireTimers(0);
+      const list = window.querySelector('[data-session-list]');
+      await until(() => window.__codexOverleafLifecycle.getActiveProjectId() === next
+        && !list.children.some(row => row.className === 'codex-session-row'), 'New project did not hydrate');
+    },
     async stableProbe() { await probe(); now += 4000; return probe(); },
     async retrySave() {
       conflict = false;
@@ -263,19 +302,140 @@ test('a retained journal cannot allow reload while the history check is pending 
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
 });
 
-test('eviction of a previously retained answer in this tab blocks a later update', async () => {
-  const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
+function fillJournal(h) {
   for (let i = 0; i < 16; i++) {
     h.session['codex-overleaf:run-journal:' + i] = {
       accountScopeId, projectKey: projectId, sessionId: 'other', clientRunId: 'other-' + i, requestId: String(i),
       createdAt: '2099-01-01T00:00:00.000Z', ownerLost: true, pendingRecovery: true, terminal: true, events: []
     };
   }
+}
+
+test('eviction of a previously retained answer in this tab blocks a later update', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  fillJournal(h);
   h.fireTimers(900);
   await until(() => h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'), 'Missing eviction notice');
   await tick();
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+});
+
+test('a peer can evict the only replay copy without notifying this tab', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  fillJournal(h);
+  assert.equal((await h.peerList()).evicted, 1);
+  assert.equal(h.journal(), undefined);
+  assert.equal(h.record().status, 'running');
+  const result = await h.probe();
+  assert.equal(result.idle, false);
+  assert.ok(result.blockers.includes('unsaved_answer'));
+});
+
+test('a peer eviction during the probe’s history read is visible before the idle decision', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  h.pauseHistory();
+  const probe = h.probe();
+  await until(() => h.resumeHistory, 'Probe did not start its history read');
+  fillJournal(h);
+  assert.equal((await h.peerList()).evicted, 1);
+  assert.equal(h.journal(), undefined);
+  h.resumeHistory();
+  const result = await probe;
+  assert.equal(result.idle, false);
+  assert.ok(result.blockers.includes('unsaved_answer'));
+});
+
+test('a timed-out inventory cannot authorize reload from an old receipt', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  h.inventory.paused = true;
+  const probe = h.probe();
+  await until(() => h.inventory.pending, 'Probe did not request a fresh inventory');
+  h.fireTimers(1500);
+  const result = await probe;
+  assert.equal(result.idle, false);
+  assert.ok(result.blockers.includes('storage'));
+  h.inventory.paused = false;
+  assert.equal((await h.stableProbe()).idle, true);
+});
+
+test('a local eviction invalidates a probe already waiting on shared history', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  h.pauseHistory();
+  const probe = h.probe();
+  await until(() => h.resumeHistory, 'Probe did not start its history read');
+  fillJournal(h);
+  h.fireTimers(900);
+  await until(() => !h.journal(), 'Journal was not evicted');
+  h.resumeHistory();
+  assert.equal((await probe).idle, false);
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  await h.navigate();
+  assert.ok(!h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'
+    || item.dataset.toastKey?.startsWith('bgsw-save-conflict:')));
+});
+
+test('eviction during a history read invalidates the earlier retention receipt before the next probe', async () => {
+  const h = await runAnswer({ conflict: true, holdHistory: true });
+  fillJournal(h);
+  h.fireTimers(900);
+  await until(() => h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'), 'Missing eviction notice');
+  assert.equal(h.journal(), undefined);
+  h.resumeHistory();
+  await until(() => h.toasts().some(item => item.dataset.status === 'failed' && item.dataset.toastKey.startsWith('bgsw-save-conflict:')),
+    'Missing terminal notice');
+  assert.ok(h.toasts().flatMap(item => item.children).flatMap(item => item.children).some(item => item.className === 'codex-toast-action'));
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+});
+
+test('peer replay clears the copy warning despite the changed status and timestamps', async () => {
+  const h = await runAnswer({ conflict: true, holdHistory: true });
+  h.fireTimers(1500);
+  await tick();
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  await h.peerRecovery();
+  assert.ok(h.record().events.some(event => event.detailStructured?.conclusion === 'Full answer'));
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.toasts().some(item => item.dataset.toastKey?.startsWith('bgsw-save-conflict:')));
+});
+
+test('a peer report for the same run with different content cannot release the warning', async () => {
+  const h = await runAnswer({ conflict: true, holdHistory: true });
+  h.fireTimers(1500);
+  await tick();
+  h.journal().final.assistantMessage = 'Different answer';
+  await h.peerRecovery();
+  assert.ok(h.record().events.some(event => event.detailStructured?.conclusion === 'Different answer'));
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+});
+
+test('confirmed session deletion retires the full-answer copy warning', async () => {
+  const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  await h.deleteSession();
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.toasts().some(item => item.dataset.toastKey?.startsWith('bgsw-truncated:')));
+});
+
+test('a replacement project does not display or count a previous project’s copy warning', async () => {
+  const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
+  const warning = () => h.toasts().find(item => item.dataset.toastKey?.startsWith('bgsw-truncated:'));
+  warning().children.find(item => item.className === 'codex-toast-close').emit('click');
+  await h.navigate();
+  const result = await h.stableProbe();
+  assert.ok(!warning());
+  assert.ok(!result.blockers.includes('unsaved_answer'));
+});
+
+test('an error-only Native response has no answer to protect even when both writes fail', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true,
+    nativeError: { code: 'provider_auth_rejected', message: 'Access rejected' } });
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.toasts().flatMap(item => item.children).flatMap(item => item.children).some(item => item.className === 'codex-toast-action'));
 });
 
 async function updateCopy(locale) {
