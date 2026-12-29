@@ -181,6 +181,12 @@
       fallbackUserMessage: 'The deletion was cancelled and was not applied. Other allowed changes in this run may still proceed.',
       fallbackNextAction: 'Review the other changes. If deletion is still intended, request it in a new task.'
     },
+    // Declining the asset-upload confirmation is a user choice, like a declined deletion.
+    binary_confirmation_rejected: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: false,
+      fallbackUserMessage: 'You skipped this file upload, so it was not written. Other allowed changes in this run may still proceed.',
+      fallbackNextAction: 'If you still need this file, upload it in Overleaf or request it in a new task.'
+    },
     binary_write_blocked: {
       stage: 'preflight', severity: 'blocked', defaultRetryable: false,
       fallbackUserMessage: 'Codex tried to write unsupported binary content.',
@@ -782,6 +788,12 @@
     'native_untracked_undo_pending_changes'
   ]);
   const REVIEW_DISPLAY_TEMPLATES = [
+    // Before the code joined the catalog, a declined upload was stored as unknown_legacy_failure.
+    ['binary_confirmation_rejected', 'Binary asset writeback requires explicit confirmation and was skipped.'],
+    ['binary_confirmation_rejected', '二进制资源写回需要显式确认，已跳过。'],
+    // The skip reason a declined deletion records; shown as "Why nothing changed".
+    ['delete_confirmation_rejected', 'Delete requires explicit confirmation and was skipped.'],
+    ['delete_confirmation_rejected', '删除需要显式确认，已跳过。'],
     ['governance_readonly', 'Project governance marked this path read-only, so Codex did not write it.'],
     ['governance_readonly', '项目治理规则将此路径标记为只读，因此 Codex 没有写入。'],
     ['governance_readonly', '项目文件规则将此操作涉及的路径标记为只读。Codex 未执行此操作。'],
@@ -1047,6 +1059,17 @@
     return failure;
   }
 
+  // A declined upload or deletion is the user's choice, not a write failure.
+  // Records stored before the upload code existed keep it as the original code.
+  const USER_DECLINED_CODES = new Set(['delete_confirmation_rejected', 'binary_confirmation_rejected']);
+  function isUserDeclinedFailure(failure) {
+    if (!failure || typeof failure !== 'object') return false;
+    if (USER_DECLINED_CODES.has(failure.code)) return true;
+    return failure.code === 'unknown_legacy_failure'
+      && (USER_DECLINED_CODES.has(failure.evidence?.originalCode || failure.diagnostic?.originalCode)
+        || USER_DECLINED_CODES.has(recoverDisplayFailure(failure).code));
+  }
+
   function isUnconfirmedWriteFailure(failure) {
     if (!failure || typeof failure !== 'object') return false;
     return failure.terminalState === 'needs_review' || failure.mayHaveMutated === true
@@ -1184,6 +1207,7 @@
     normalizeWritebackFailure,
     captureProjectZipFailure,
     isUnconfirmedWriteFailure,
+    isUserDeclinedFailure,
     selectPrimaryWritebackFailure,
     selectPrimaryFailure,
     localizeFailureReason,

@@ -25,6 +25,42 @@
     return out;
   }
 
+  // The run card's labelled recovery actions (runRecoveryActions.js) and the
+  // Next text share these availability rules, so the text names only buttons
+  // that are rendered.
+  function canRetrySync(run) {
+    return Boolean(run) && !run.forkSnapshot && run.retryWriteback?.operations?.length > 0
+      && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
+  }
+  function canCheckSave(run) {
+    return Boolean(run) && !run.forkSnapshot && !(run.retryWriteback?.operations?.length > 0)
+      && run.saveCheck?.files?.length > 0 && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
+  }
+  // The label of an actionable Undo button, or '' when none is rendered. Mirrors
+  // runTimelineView.configureUndoButton: Track runs show "Undo changes"; only an
+  // untracked partial write shows "Undo written parts".
+  function undoActionLabel(run, t, projectRunSettlement) {
+    if (!run || run.forkSnapshot === true || typeof projectRunSettlement !== 'function') return '';
+    const tracked = (typeof run.trackedChangeStatus === 'string' && run.trackedChangeStatus)
+      || (Array.isArray(run.undoTrackedChanges) && run.undoTrackedChanges.length > 0);
+    if (tracked) {
+      return ['pending', 'needs_review'].includes(run.trackedChangeStatus) && projectRunSettlement(run)?.canUndo
+        ? t('undoRun') : '';
+    }
+    const payload = run.recoveryPayload && typeof run.recoveryPayload === 'object' ? run.recoveryPayload : run;
+    const reversible = Array.isArray(payload.appliedOperations) ? payload.appliedOperations.filter(operation =>
+      !['create', 'binary-create', 'overwrite-binary'].includes(operation?.type)) : null;
+    const projection = reversible && reversible.length !== payload.appliedOperations.length
+      ? projectRunSettlement({ ...run, recoveryPayload: { ...payload, appliedOperations: reversible } })
+      : projectRunSettlement(run);
+    if (!projection?.canUndo || run.undoStatus === 'applied'
+      || (run.undoStatus === 'running' && !run.undoRecoveryCheckRequired)) return '';
+    return t(run.partialWriteback ? 'undoPartialRun' : 'undoRun');
+  }
+  function joinSentences(locale, ...parts) {
+    return parts.filter(Boolean).join(locale === 'zh' ? '' : ' ');
+  }
+
   // Read only persisted product evidence; never infer a launch outcome from
   // arbitrary answer text or change the run's archived status.
   function projectNotStartedRun(run, locale = 'en') {
@@ -173,6 +209,28 @@
     if (reloadInterrupted) return { ...base, kind: 'didnt-finish', tone: 'warning',
       status: t('runOutcomeIncomplete'), title: t('runOutcomeCause_panel_reload_interrupted'),
       body: t(run.mode === 'ask' ? 'runOutcomeNoWrites' : 'runOutcomeReloadUnknownBody') };
+    // Declining an upload or a deletion is the user's choice: a neutral outcome,
+    // never a partial failure that asks to send again.
+    const settledFailures = Array.isArray(facts.failures) ? facts.failures : [];
+    if (skipped > 0 && settledFailures.length && !facts.compaction?.omittedFailures
+      && settledFailures.every(item => FailureReasons.isUserDeclinedFailure?.(item))) {
+      const entries = files.flatMap(item => {
+        const result = [];
+        if (['complete', 'partial'].includes(item.applied) && item.documentEffect !== 'unchanged') result.push({ file: item.path, written: true });
+        if (['failed', 'partial'].includes(item.applied)) {
+          const cause = settledFailures.find(candidate => candidate?.file === item.path) || {};
+          const code = cause.code === 'unknown_legacy_failure'
+            ? cause.evidence?.originalCode || cause.diagnostic?.originalCode : cause.code;
+          const deletion = cause.operationType === 'delete' || code === 'delete_confirmation_rejected';
+          result.push({ file: item.path, written: false, declined: true,
+            reason: t(deletion ? 'runOutcomeDeclinedDelete' : 'runOutcomeDeclinedUpload') });
+        }
+        return result;
+      });
+      return { ...base, kind: 'declined', tone: 'neutral', status: t('runOutcomeDeclined'),
+        title: wrote > 0 ? t('runOutcomeDeclinedTitle', { wrote, total: wrote + skipped }) : t('runOutcomeDeclinedNoneTitle'),
+        body: '', files: entries.sort((a, b) => Number(b.written) - Number(a.written)), nextStep: t('runOutcomeDeclinedNext') };
+    }
     if (wrote > 0 && skipped > 0) {
       const failures = Array.isArray(facts.failures) ? facts.failures : [];
       const entries = files.flatMap(item => {
@@ -188,14 +246,16 @@
         }
         return result;
       });
-      // Same availability as the run's Retry sync button (runTimelineView.configureWritebackButton).
-      const retrySync = !run.forkSnapshot && run.retryWriteback?.operations?.length > 0
-        && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
+      // The card renders a labelled Retry sync exactly when canRetrySync holds,
+      // and names Undo only by the label its button actually shows.
+      const undoLabel = undoActionLabel(run, t, projectRunSettlement);
       return { ...base, kind: 'partly-written', tone: 'warning', status: t('runOutcomePartial'),
         title: t('runOutcomePartialTitle', { wrote, total: wrote + skipped }), body: '',
         files: entries.sort((a, b) => Number(b.written) - Number(a.written)),
         nextStep: retryStale(failure) || failure?.code === 'ambiguous_retry_history' ? base.nextStep
-          : t(retrySync ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext') };
+          : joinSentences(locale, t(canRetrySync(run) ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'),
+            undoLabel ? t('runOutcomePartialUndoNext', { undo: undoLabel }) : '',
+            canCheckSave(run) ? t('runOutcomeSaveCheckNext') : '') };
     }
     if (wrote === 0 && skipped > 0 && retryStale(failure)) return { ...base, kind: 'not-written', tone: 'warning',
       status: t('runOutcomeIncomplete'), title: t('retrySourceChanged', { file }), body: '' };
@@ -203,16 +263,22 @@
       return { ...base, kind: 'not-written', tone: 'warning', status: t('runOutcomeNotWritten'),
         title: shortTitle || t('runOutcomeNotWritten'),
         body: shortTitle ? t('runOutcomeNotWrittenBody') : display?.userMessage || t('runOutcomeNotWrittenBody'),
-        nextStep: failure.code === 'stale_source_changed' ? t('runOutcomeStaleNext') : base.nextStep };
+        // A retryable skip is replayed by Retry sync, not by waiting and sending again.
+        nextStep: failure.code === 'stale_source_changed' ? t('runOutcomeStaleNext')
+          : canRetrySync(run) ? t('runOutcomePartialRetryNext') : base.nextStep };
     }
     if (noWrites && ['cancelled', 'rejected'].includes(run.status)) return { ...base, kind: 'cancelled', tone: 'neutral' };
     if (noWrites && (event.status === 'failed' || run.status === 'failed') && failure) {
+      const locked = failure.code === 'codex_project_locked';
       const body = zipBlock && source.key === 'warm_mirror_stale' ? projectCompletionConclusion(event, run, locale)
         : shortTitle ? t('runOutcomeNoWrites') : display?.userMessage || t('runOutcomeNoWrites');
       return { ...base, kind: 'didnt-finish', tone: 'warning', status: t('runOutcomeIncomplete'),
-        title: shortTitle || t('runOutcomeIncomplete'), body,
+        title: shortTitle || t('runOutcomeIncomplete'),
+        // The blocked send records whether the shared session store already showed another tab running.
+        body: locked && failure.evidence?.runningElsewhere === true ? joinSentences(locale, t('runOutcomeLockedOtherTab'), body) : body,
         nextStep: failure.code === 'codex_context_limit' ? t('runOutcomeContextNext')
-          : failure.code === 'native_request_failed' && failure.source !== 'panel_reload' ? t('runOutcomeNativeNext') : base.nextStep };
+          : failure.code === 'native_request_failed' && failure.source !== 'panel_reload' ? t('runOutcomeNativeNext')
+            : locked ? t('runOutcomeLockedNext') : base.nextStep };
     }
     if (source.key === 'writeback' && source.outcome === 'synced' && source.hasCompile && source.errorCount > 0
       && !['failed', 'cancelled', 'rejected'].includes(run.status)) {
@@ -279,6 +345,17 @@
       ['Continue the conversation or run the next task.', '可以继续追问，或运行下一项任务。']
     ]
   };
+  // Skipped-write next steps are composed from the outcome copy and name only
+  // the recovery buttons the card renders; every combination relocalizes.
+  for (const first of ['runOutcomePartialRetryNext', 'runOutcomePartialNext']) {
+    for (const undo of ['', 'undoRun', 'undoPartialRun']) {
+      META_COPY.nextStep.push(['en', 'zh'].map(locale => joinSentences(locale, I18n.t(locale, first),
+        undo ? trForRun(locale, 'codex', 'runOutcomePartialUndoNext', { undo: I18n.t(locale, undo) }) : '')));
+    }
+  }
+  for (const key of ['runOutcomeDeclinedNext', 'runOutcomeSaveCheckNext', 'runOutcomeLockedNext']) {
+    META_COPY.nextStep.push(['en', 'zh'].map(locale => I18n.t(locale, key)));
+  }
 
   let errorNextSteps;
   const errorNextStepTemplates = [];
@@ -386,10 +463,41 @@
     return { body: bodySections.join('\n\n'), meta };
   }
 
+  const REPORT_BODY_SECTIONS = [['Checked', '检查范围'], ['Findings', '发现'], ['Planned changes', '计划修改'],
+    ['Changes', '修改'], ['Skipped', '跳过原因']];
+
+  // A stored skipped-write Next names recovery buttons as they were when the
+  // run finished. Re-project it from the run's current state, so it names only
+  // the buttons the card renders now; other product and model text stays.
+  const LEGACY_PARTIAL_NEXT = ['Review the skipped reasons. You can use "Undo written parts" to roll back what already reached Overleaf, then fix conflicts and retry.',
+    '请查看跳过原因。已写入的部分可以点击“撤销已写入部分”回退，处理冲突后再重试。'];
+  const PARTIAL_NEXT_VARIANTS = [LEGACY_PARTIAL_NEXT, ...META_COPY.nextStep.filter(pair =>
+    pair[0].startsWith(I18n.t('en', 'runOutcomePartialRetryNext')) || pair[0].startsWith(I18n.t('en', 'runOutcomePartialNext')))];
+  const SYNCED_NEXT = ['Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。'];
+  function projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement }) {
+    if (row?.key !== 'nextStep' || run.forkSnapshot) return row;
+    if (canCheckSave(run) && row.value === tx(...SYNCED_NEXT)) return { ...row, value: tr('runOutcomeSaveCheckNext') };
+    if (!PARTIAL_NEXT_VARIANTS.some(pair => tx(...pair) === row.value)) return row;
+    const undo = undoActionLabel(run, tr, projectRunSettlement);
+    return { ...row, value: joinSentences(locale, tr(canRetrySync(run) ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'),
+      undo ? tr('runOutcomePartialUndoNext', { undo }) : '', canCheckSave(run) ? tr('runOutcomeSaveCheckNext') : '') };
+  }
+
+  // A successful Retry sync adds one product line after the original body.
+  const RETRY_SYNC_LINE = /(?:^|\n\n)(?:Retry sync wrote (\d+) edits?\.|重试同步已写入 (\d+) 处修改。)$/;
+  function formatRetrySyncLine(count, tx) {
+    return tx(`Retry sync wrote ${count} edit${count === 1 ? '' : 's'}.`, `重试同步已写入 ${count} 处修改。`);
+  }
+
   function projectCompletionBody(body, tx = value => value) {
     if (typeof body !== 'string' || !body) return body;
-    const sections = [['Checked', '检查范围'], ['Findings', '发现'], ['Planned changes', '计划修改'],
-      ['Changes', '修改'], ['Skipped', '跳过原因']];
+    const retry = RETRY_SYNC_LINE.exec(body);
+    if (retry) {
+      const rest = body.slice(0, retry.index);
+      const line = formatRetrySyncLine(Number(retry[1] ?? retry[2]), tx);
+      return rest ? `${projectCompletionBody(rest, tx)}\n\n${line}` : line;
+    }
+    const sections = REPORT_BODY_SECTIONS;
     let rest = body, previous = -1, language;
     const projected = [];
     while (rest) {
@@ -446,6 +554,119 @@
     });
   }
 
+  function parseReportBody(body) {
+    const parsed = { language: undefined, sections: [], extra: [] };
+    let current = -1;
+    for (const part of String(body || '').split('\n\n')) {
+      if (!part) continue;
+      let found = null;
+      REPORT_BODY_SECTIONS.forEach((pair, index) => pair.forEach((label, language) => {
+        const prefix = label + (language ? '：\n' : ':\n');
+        if (!found && part.startsWith(prefix)) found = { index, language, items: part.slice(prefix.length) };
+      }));
+      if (found) {
+        if (parsed.language === undefined) parsed.language = found.language;
+        parsed.sections[found.index] = found.items;
+        current = found.index;
+      } else if (current >= 0) parsed.sections[current] += '\n\n' + part;
+      else parsed.extra.push(part);
+    }
+    return parsed;
+  }
+
+  const WRITE_RESULT = /^(?:wrote (\d+) items?, skipped (\d+) items?|已写入 (\d+) 项，跳过 (\d+) 项)$/;
+  function readWriteResult(meta) {
+    const counts = WRITE_RESULT.exec(String(meta.find(row => row?.key === 'writeResult')?.value || ''));
+    return counts ? { wrote: Number(counts[1] ?? counts[3]), skipped: Number(counts[2] ?? counts[4]) } : null;
+  }
+
+  // The answer Codex gave before writeback, proven by its product source.
+  function originalAnswerPrefix(structured) {
+    const source = structured?.conclusionSource, raw = structured?.conclusion;
+    if (source?.origin !== 'product' || source.key !== 'writeback' || source.prefixKey
+      || !(source.prefixLength > 0) || typeof raw !== 'string'
+      || AgentTranscript.projectProductConclusion(source, 'en', undefined, raw, { brand: 'antigravity' }) == null) return '';
+    return raw.slice(0, source.prefixLength);
+  }
+
+  // Put the original answer in place of the retry's product prefix. The result
+  // must verify against its source, or the retry conclusion stays unchanged.
+  function spliceRetryConclusion(prefix, retry) {
+    const source = retry.conclusionSource;
+    if (!prefix || source?.origin !== 'product' || source.key !== 'writeback' || !(source.prefixLength >= 0)) return null;
+    let suffix = '';
+    if (source.prefixLength > 0) suffix = retry.conclusion.slice(source.prefixLength);
+    else if (!source.hasCompile && source.outcome !== 'synced') {
+      // A bare outcome sentence becomes the note that follows an answer.
+      const match = ['en', 'zh'].flatMap(language => ['codex', 'antigravity'].map(brand => ({ language, brand })))
+        .find(({ language, brand }) => AgentTranscript.projectProductConclusion({ origin: 'product', key: source.outcome },
+          language, undefined, '', { brand }) === retry.conclusion);
+      if (!match) return null;
+      suffix = '\n\n' + AgentTranscript.projectProductConclusion({ origin: 'product', key: `${source.outcome}_note` },
+        match.language, undefined, '', { brand: match.brand });
+    } else return null;
+    const conclusion = prefix + suffix;
+    const conclusionSource = { ...source, prefixLength: prefix.length, prefixKey: '' };
+    return AgentTranscript.projectProductConclusion(conclusionSource, 'en', undefined, conclusion, { brand: 'antigravity' }) == null
+      ? null : { conclusion, conclusionSource };
+  }
+
+  // One report for a run after Retry sync: Codex's original answer and body,
+  // the Changes from both attempts, the retry's current skips and meta, and a
+  // line that counts the edits the retry wrote. Counts stay readable by
+  // projectFinishedRun; Undo/save rows come from the retry (the run's state).
+  function mergeRetryReport(original, retry, { locale = 'en' } = {}) {
+    if (!retry || typeof retry !== 'object' || typeof retry.conclusion !== 'string') return null;
+    const tx = (en, zh) => locale === 'zh' ? zh : en;
+    const before = original && typeof original === 'object' ? original : {};
+    const retryMeta = Array.isArray(retry.meta) ? retry.meta : [];
+    const beforeMeta = Array.isArray(before.meta) ? before.meta : [];
+    const written = readWriteResult(retryMeta)?.wrote || 0;
+    const spliced = spliceRetryConclusion(originalAnswerPrefix(before), retry);
+    const strip = body => String(body || '').replace(RETRY_SYNC_LINE, '');
+    const old = parseReportBody(strip(before.body)), next = parseReportBody(strip(retry.body));
+    const language = old.language ?? next.language ?? (locale === 'zh' ? 1 : 0);
+    const changes = [...new Set([old.sections[3], next.sections[3]].filter(Boolean)
+      .flatMap(items => items.split('\n')).filter(Boolean))];
+    const sections = [old.sections[0], old.sections[1], changes.length ? '' : old.sections[2] || next.sections[2],
+      changes.join('\n'), next.sections[4]];
+    const body = [...old.extra, ...sections.flatMap((items, index) => items
+      ? [REPORT_BODY_SECTIONS[index][language] + (language ? '：\n' : ':\n') + items] : []), ...next.extra,
+    ...(written > 0 ? [formatRetrySyncLine(written, tx)] : [])].join('\n\n');
+    const counts = readWriteResult(beforeMeta), retryCounts = readWriteResult(retryMeta);
+    const present = [...new Set([beforeMeta, retryMeta].flatMap(meta => String(meta.find(row => row?.key === 'alreadyPresent')?.value || '')
+      .split(', ').filter(Boolean)))].join(', ');
+    const meta = retryMeta.map(row => {
+      if (row?.key === 'writeResult' && counts && retryCounts) {
+        const wrote = counts.wrote + retryCounts.wrote, skipped = retryCounts.skipped;
+        return { ...row, value: tx(`wrote ${wrote} item${wrote === 1 ? '' : 's'}, skipped ${skipped} item${skipped === 1 ? '' : 's'}`,
+          `已写入 ${wrote} 项，跳过 ${skipped} 项`) };
+      }
+      return row?.key === 'alreadyPresent' && present ? { ...row, value: present } : row;
+    });
+    if (present && !meta.some(row => row?.key === 'alreadyPresent')) {
+      meta.unshift({ key: 'alreadyPresent', label: I18n.t(locale, 'writeAlreadyPresent'), value: present });
+    }
+    const structured = { ...retry, ...(spliced || {}), body, meta };
+    return { structured, text: formatMergedReportText(structured, locale) };
+  }
+
+  // The flat report text that rides beside the structured payload.
+  function formatMergedReportText(structured, locale = 'en') {
+    const zh = locale === 'zh';
+    const sections = [];
+    if (structured?.conclusion) sections.push(zh ? `结论：${structured.conclusion}` : `Conclusion: ${structured.conclusion}`);
+    if (structured?.body) sections.push(structured.body);
+    const meta = Array.isArray(structured?.meta) ? structured.meta : [];
+    // The order formatHumanReport writes; splitFlatCompletionReport reads any order.
+    for (const key of ['alreadyPresent', 'unchangedReason', 'writeResult', 'undo', 'nextStep', 'saveState']) {
+      const entry = FLAT_REPORT_STATUS_SECTIONS.find(item => item.key === key);
+      const value = meta.find(row => row?.key === key)?.value;
+      if (value) sections.push(entry.prefixes[zh ? 1 : 0] + (zh ? '' : ' ') + value);
+    }
+    return sections.join('\n\n');
+  }
+
   function projectCompletionMeta(meta, run, options) {
     const { trackedChangeInFlight, isTrackedChangeLifecycleRun, projectRunSettlement } = options;
     if (!Array.isArray(meta) || !run) return meta;
@@ -456,7 +677,8 @@
     const runOptions = { ...options, tx, tr, getLocale: () => locale, brand };
     const undone = run.undoStatus === 'applied' || run.trackedChangeStatus === 'rejected';
     const rows = (undone ? meta.filter(row => row?.key !== 'saveState') : meta).map(row => localizeMetaRow(row, runOptions))
-      .filter(row => row?.key !== 'recoveryRetention' && row?.key !== 'directoryObservation');
+      .filter(row => row?.key !== 'recoveryRetention' && row?.key !== 'directoryObservation')
+      .map(row => projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement }));
     const pending = run.pendingDirectoryCleanup;
     if (!run.forkSnapshot && pending?.v === 1 && pending.runId === run.id
       && pending.projectId === run.runProjectId && pending.projectId === options.projectId
@@ -601,5 +823,6 @@
     return { facts, open: attention, warnKeys };
   }
 
-  return { splitFlatCompletionReport, projectNotStartedRun, projectFinishedRun, projectCompletionConclusion, projectCompletionBody, projectCompletionMeta, summarizeCompletionMeta };
+  return { splitFlatCompletionReport, projectNotStartedRun, projectFinishedRun, projectCompletionConclusion, projectCompletionBody, projectCompletionMeta, summarizeCompletionMeta,
+    canRetrySync, canCheckSave, mergeRetryReport, formatMergedReportText };
 });

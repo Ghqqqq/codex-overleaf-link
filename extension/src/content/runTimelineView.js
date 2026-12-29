@@ -114,11 +114,12 @@
     return brandCopy(text, brand);
   };
   const failureNotice = RunFailureNotice?.create({ tr, I18n, getLocale, projectRunSettlement, sanitizeText: sanitizeAssistantVisibleText });
-  const { buildRecoveryButton, appendRecoveryActionForFailure } = RunRecoveryActions.create({
+  const { buildRecoveryButton, appendRecoveryActionForFailure, canOfferForceRelease } = RunRecoveryActions.create({
     document: typeof document === 'undefined' ? undefined : document,
     window: typeof window === 'undefined' ? undefined : window,
     tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
-    openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject
+    openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject,
+    retryWriteback, getCurrentRunView, getState
   });
   const presence = RunPresence?.create({ tx: baseTx, getLocale, formatElapsed });
   const getNotStartedRun = run => RunResultActions.projectNotStartedRun?.(run, getLocale());
@@ -1137,10 +1138,19 @@
     const count = run?.retryWriteback?.operations?.length || 0;
     const available = !run?.forkSnapshot && (count || run?.saveCheck?.files?.length)
       && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected' && typeof retryWriteback === 'function';
-    button.hidden = !available;
-    if (!available) return;
-    button.disabled = typeof options.running === 'boolean' ? options.running : Boolean(getCurrentRunView?.());
-    button.title = count ? tx('Retry sync (' + count + ' files)', '重试同步（' + count + ' 个文件）')
+    const running = typeof options.running === 'boolean' ? options.running : Boolean(getCurrentRunView?.());
+    // The card's labelled Retry sync / Check save is the one entry point; the
+    // icon remains only for a card that could not render it.
+    const cardActions = root.querySelectorAll('[data-recovery-action="retry-sync"], [data-recovery-action="check-save"]');
+    for (const action of cardActions) action.disabled = running;
+    // A newer run or active task makes a blocked card's Force-release stale.
+    for (const action of root.querySelectorAll('[data-recovery-action="force-release"]')) {
+      if (!canOfferForceRelease?.(run)) action.hidden = true;
+    }
+    button.hidden = !available || cardActions.length > 0;
+    if (button.hidden) return;
+    button.disabled = running;
+    button.title = count ? tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`)
       : tx('Check save status', '检查保存状态');
     button.setAttribute('aria-label', button.title);
     button.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 7A7 7 0 0 0 4 5L2 7m0-4v4h4M3.5 13A7 7 0 0 0 16 15l2-2m0 4v-4h-4"/></svg>';

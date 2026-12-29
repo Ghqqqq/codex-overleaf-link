@@ -2814,7 +2814,8 @@
             ? buildContentFailure('codex_project_locked', { path: 'codex.run' }, {
               technicalMessage: runErrorMessage,
               evidence: {
-                errorCode: response.error?.code || ''
+                errorCode: response.error?.code || '',
+                runningElsewhere: isProjectRunningElsewhere()
               }
             })
           : !isAntigravityProvider(runProviderId) && !runThreadId.startsWith('agy:') && /Codex CLI was not found/i.test(runErrorMessage)
@@ -2839,6 +2840,8 @@
               errorCode: response.error?.code || ''
             }
         });
+        // Only a block this page just saw may offer a live Force-release.
+        if (response.error?.code === 'project_locked') Modules.RunRecoveryActions.markLiveBlockedRun?.(currentRunView?.recordId);
         appendRunEvent({
           title: translated.conclusion,
           status: response.error?.code === 'project_locked' ? 'blocked' : 'failed',
@@ -3792,6 +3795,17 @@
       ));
       return { ok: false, reason: 'no_project_key' };
     }
+    // The lock may belong to a healthy task in another tab; only an explicit
+    // confirmation sends the cancel. Cancel is the focused default.
+    const confirmed = await showPluginConfirm({
+      title: tr('forceReleaseConfirmTitle'),
+      message: [isProjectRunningElsewhere() ? tr('runOutcomeLockedOtherTab') : '', tr('forceReleaseConfirmMessage')]
+        .filter(Boolean).join(getLocale() === 'zh' ? '' : ' '),
+      confirmLabel: tr('forceReleaseConfirmAction'),
+      cancelLabel: tr('confirmDefaultCancel'),
+      destructive: true
+    });
+    if (confirmed !== true) return { ok: false, reason: 'not_confirmed' };
     const response = await sendBackgroundNative({
       method: 'codex.cancel',
       params: {
@@ -3802,6 +3816,15 @@
     appendPlainLog(Modules.RunRecoveryActions.formatForceCancelOutcome(response, tx));
     if (response?.ok !== true && response?.error?.message) appendPlainLog(localizeVisibleReason(response.error.message));
     return response;
+  }
+
+  // Shared session history shows a run of this project still running that is
+  // not this page's own run: another tab holds the project.
+  function isProjectRunningElsewhere() {
+    const projectId = getCurrentProjectId();
+    return Boolean(projectId) && (state?.sessions || []).some(session => (session?.runs || []).some(run =>
+      run?.status === 'running' && run.id !== currentRunView?.recordId
+      && (run.runProjectId || session.projectId) === projectId));
   }
 
   function throwIfRunCancellationRequested() {
@@ -8411,8 +8434,15 @@
     await flushQueuedSaveState();
   }
 
-  function appendRetryReport(report, unresolved, incomplete) {
-    if (!incomplete) return appendCompletionReport(report);
+  function appendRetryReport(report, unresolved, incomplete, original) {
+    // The run keeps one report: Codex's original answer and Changes, merged
+    // with what Retry sync wrote. Undo and save rows come from the run itself.
+    const mergeReport = built => {
+      const merged = Modules.RunRecoveryActions.mergeRetryReport?.(original, built.structured, { locale: getLocale() });
+      return merged?.structured && typeof merged.structured === 'object' && typeof merged.text === 'string'
+        ? { structured: merged.structured, text: merged.text } : {};
+    };
+    if (!incomplete) return appendCompletionReport({ ...report, mergeReport });
     const blocked = new Map(unresolved.filter(failure => failure.code === 'ambiguous_retry_history').map(failure => [failure.file, failure]));
     const skipped = unresolved.filter(failure => failure.code !== 'ambiguous_retry_history'
       || !unresolved.some(other => other.file === failure.file && other.code !== failure.code)).map(original => {
@@ -8426,7 +8456,7 @@
       conclusion = `${conclusion.slice(0, length)}\n\n${note}${conclusion.slice(length)}`;
       conclusionSource = { ...conclusionSource, outcome: 'partial_sync' };
     }
-    appendCompletionReport({ ...report, conclusion, conclusionSource, status: 'failed',
+    appendCompletionReport({ ...report, conclusion, conclusionSource, status: 'failed', mergeReport,
       ...(skipped.length ? { applyResults: [...(report.applyResults || []), { skipped }], failure: undefined, nextStep: undefined } : {}) });
   }
 
@@ -8441,6 +8471,7 @@
       || owner.accountScopeId !== cachedAccountScopeId || owner.sessionId !== session.id
       || owner.runId !== record.id || record.undoStatus === 'applied' || record.trackedChangeStatus === 'rejected') return;
     const originalStatus = record.status;
+    const originalReport = (record.events || []).filter(event => event?.kind === 'report').at(-1)?.detailStructured || null;
     const replay = intent && Modules.WritebackIntent.partitionRetry(intent);
     const retryRequireReviewing = typeof record.executionSnapshot?.requireReviewing === 'boolean'
       ? record.executionSnapshot.requireReviewing : intent?.requireReviewing === true;
@@ -8527,7 +8558,7 @@
           current.partialWriteback = facts.evidence.applied === 'partial';
         }
         const incomplete = result.hasSkippedOperations || facts?.failures?.length || facts?.compaction?.omittedFailures;
-        if (retryView.retryReport) appendRetryReport(retryView.retryReport, unresolved, incomplete);
+        if (retryView.retryReport) appendRetryReport(retryView.retryReport, unresolved, incomplete, originalReport);
         await finishRunView(incomplete ? tx('Sync incomplete', '同步未完成') : tx('Synced', '已同步'),
           incomplete ? 'failed' : 'completed');
         finished = true;
@@ -9051,6 +9082,7 @@
       failure,
       includeWriteResult: true
     });
+    if (typeof input.mergeReport === 'function') Object.assign(report, input.mergeReport(report));
 
     appendRunEvent({
       kind: 'report',
@@ -9234,7 +9266,7 @@
       return;
     }
     const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
-    const undoAvailable = getRunUndoCount(record) > 0;
+    const undoLabel = writebackUndoLabel(record, applied.length > 0);
     appendRunEvent({
       title: applied.length
         ? tx(
@@ -9247,11 +9279,11 @@
         ),
       status: 'failed',
       detail: {
-        [tx('Recovery', '恢复操作')]: undoAvailable
-          ? tx('Use this run\'s "Undo written parts" button to roll back the changes already written to Overleaf.', '点击本轮的“撤销已写入部分”按钮，可以先回退已经进入 Overleaf 的改动。')
+        [tx('Recovery', '恢复操作')]: undoLabel
+          ? tx(`Use this run's "${undoLabel}" button to roll back the changes already written to Overleaf.`, `点击本轮的“${undoLabel}”按钮，可以先回退已经进入 Overleaf 的改动。`)
           : tx('No automatic undo is available for this run. Review the file list below manually.', '本轮没有可自动撤销的写入；请按下面的文件列表手动检查。')
         ,
-        [tx('Written; can be rolled back with Undo written parts', '已经写入，可点“撤销已写入部分”回退')]: applied.map(item => ({
+        [undoLabel ? tx(`Written; can be rolled back with ${undoLabel}`, `已经写入，可点“${undoLabel}”回退`) : tx('Written', '已经写入')]: applied.map(item => ({
           [tr('detailAction')]: formatOperationType(item.operation?.type),
           [tr('detailFile')]: item.operation?.path || item.operation?.to || tr('unknownFile')
         })),
@@ -9264,13 +9296,31 @@
     });
   }
 
+  // Names an Undo button only by the label the card renders: Track runs show
+  // "Undo changes"; "Undo written parts" exists only for an untracked partial write.
+  function writebackUndoLabel(record, partial) {
+    if (!record || getRunUndoCount(record) <= 0) return '';
+    return tr(isTrackedChangeLifecycleRun(record) || !partial ? 'undoRun' : 'undoPartialRun');
+  }
+
   function formatWritebackSkippedNextStep(result = {}) {
-    const stale = getSkippedEntries(result).find(entry => entry.result?.reasonKey === 'retrySourceChanged');
+    const skippedEntries = getSkippedEntries(result);
+    const stale = skippedEntries.find(entry => entry.result?.reasonKey === 'retrySourceChanged');
     if (stale) return tr('retrySourceChanged', { file: stale.operation.path });
-    const appliedCount = getAppliedEntries(result).length;
-    if (appliedCount > 0) {
-      return tx('Review the skipped reasons. You can use "Undo written parts" to roll back what already reached Overleaf, then fix conflicts and retry.', '请查看跳过原因。已写入的部分可以点击“撤销已写入部分”回退，处理冲突后再重试。');
+    // A declined upload or deletion is the user's choice, not something to fix.
+    if (skippedEntries.length && skippedEntries.every(entry => FailureReasons.isUserDeclinedFailure?.({ code: entry.result?.code }))) {
+      return tr('runOutcomeDeclinedNext');
     }
+    const appliedCount = getAppliedEntries(result).length;
+    const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
+    // Retry sync renders on the card only for a run with retryable skipped edits.
+    const retry = Boolean(record && !record.forkSnapshot && record.retryWriteback?.operations?.length > 0);
+    if (appliedCount > 0) {
+      const undo = writebackUndoLabel(record, true);
+      return [tr(retry ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'), undo ? tr('runOutcomePartialUndoNext', { undo }) : '']
+        .filter(Boolean).join(getLocale() === 'zh' ? '' : ' ');
+    }
+    if (retry) return tr('runOutcomePartialRetryNext');
     return tx('Nothing was written in this run. Review the skipped reasons, fix them, and retry.', '这轮没有任何内容写入。请查看跳过原因，处理后重试。');
   }
 

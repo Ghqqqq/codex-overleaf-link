@@ -8396,6 +8396,7 @@ button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2
 #codex-overleaf-panel .run-status[data-presence="check-overleaf"] { color: var(--tl-fail) !important; }
 #codex-overleaf-panel .run-card[data-outcome-tone="neutral"] .run-status { color: var(--tl-fg-2) !important; }
 #codex-overleaf-panel .run-card:has(.run-outcome [data-recovery-action="edit-resend"]) [data-run-edit] { display: none; }
+#codex-overleaf-panel .run-card:has(.run-completion-report :is([data-recovery-action="retry-sync"], [data-recovery-action="check-save"])) [data-run-sync-retry] { display: none; }
 #codex-overleaf-panel .run-outcome { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--tl-border); border-radius: 8px; display: grid; gap: 6px; }
 #codex-overleaf-panel .run-outcome > * { min-width: 0; }
 /* A finished run shows its report right under the collapsed process row, so
@@ -8425,6 +8426,8 @@ button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2
 #codex-overleaf-panel .run-outcome-file-icon .codex-glyph { stroke-width: 1.5; }
 #codex-overleaf-panel .run-outcome-files [data-written="true"] { color: var(--tl-ok); }
 #codex-overleaf-panel .run-outcome-files [data-written="false"] { color: var(--tl-review); }
+/* A change the user declined is a choice, not a problem to fix. */
+#codex-overleaf-panel .run-outcome[data-outcome="declined"] .run-outcome-files [data-written="false"] { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-outcome-file-name { color: var(--tl-fg-1); }
 #codex-overleaf-panel .run-outcome-file-reason { grid-column: 2; font-size: var(--tl-text-sm, 12px); line-height: 1.4; color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-status[data-presence="partly-written"] > .codex-glyph { width: 12px; height: 12px; }
