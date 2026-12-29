@@ -105,7 +105,7 @@ const trackedRun = (refs = [nativeRef('c1')]) => ({ id: 'r1', task: 'Polish the 
   runProjectId: 'p1', trackedChangeStatus: 'pending', undoTrackedChanges: refs,
   undoExpectedFiles: [...new Set(refs.map(ref => ref.path))].map(path => ({ path, content: 'Original manuscript.\n' })),
   appliedOperations: [], undoOperations: [], undoBaseFiles: [], events: [] });
-const files = (...entries) => ({ ok: true, files: entries.map(([path, state]) => ({ path, state })) });
+const files = (...entries) => ({ ok: true, files: entries.map(([path, state, reason]) => ({ path, state, ...(reason ? { reason } : {}) })) });
 
 test('a run whose captured changes are gone is projected as reviewed in Overleaf without touching its stored state', async () => {
   const run = trackedRun(), h = harness(run, { checks: [files(['main.tex', 'absent']), files(['main.tex', 'absent'])] });
@@ -113,21 +113,22 @@ test('a run whose captured changes are gone is projected as reviewed in Overleaf
   assert.equal(h.controller.isReviewedInOverleaf(run), true);
   assert.deepEqual(h.log.checks, [{ runProjectId: 'p1', trackedChanges: [{ key: run.undoTrackedChanges[0].key, id: 'c1', path: 'main.tex' }] }]);
   assert.equal(h.log.refreshed, 1);
-  assert.deepEqual(h.log.events.map(event => event.title), [I18n.t('en', 'runReviewedInOverleafEvent')]);
-  // Render-time requests are throttled; a forced re-check does not log the event twice.
+  // The projection is view state only: no event is added to the saved run history (v2.8.5 fix-e E7).
+  assert.deepEqual(h.log.events, []);
+  // Render-time requests are throttled; a forced re-check adds nothing either.
   assert.equal(await h.controller.syncReviewedInOverleaf('r1'), true);
   assert.equal(h.log.checks.length, 1);
   assert.equal(await h.controller.syncReviewedInOverleaf('r1', { force: true }), true);
   assert.equal(h.log.checks.length, 2);
-  assert.equal(h.log.events.length, 1);
+  assert.equal(h.log.events.length, 0);
   assert.equal(run.trackedChangeStatus, 'pending');
   assert.equal(run.undoTrackedChanges.length, 1);
 });
 
 test('multi-file runs need every file proven absent, and reappearing changes restore the actions', async () => {
   const run = trackedRun([nativeRef('c1', 'main.tex'), nativeRef('c2', 'intro.tex')]);
-  const h = harness(run, { checks: [files(['main.tex', 'absent'], ['intro.tex', 'unknown']),
-    files(['main.tex', 'unknown'], ['intro.tex', 'absent']), files(['main.tex', 'present'], ['intro.tex', 'unknown'])] });
+  const h = harness(run, { checks: [files(['main.tex', 'absent'], ['intro.tex', 'unknown', 'file_not_active']),
+    files(['main.tex', 'unknown', 'file_not_active'], ['intro.tex', 'absent']), files(['main.tex', 'present'], ['intro.tex', 'unknown', 'file_not_active'])] });
   assert.equal(await h.controller.syncReviewedInOverleaf('r1', { force: true }), false);
   assert.equal(await h.controller.syncReviewedInOverleaf('r1', { force: true }), true);
   assert.equal(h.controller.isReviewedInOverleaf(run), true);

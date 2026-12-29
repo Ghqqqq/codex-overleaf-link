@@ -159,6 +159,7 @@ test('the one-time notice waits behind an active update and for a visible tab', 
   await tick();
   assert.equal(behind.notice().dataset.state, 'awaiting_health');
   behind.push(idleView({ state: 'committed', currentVersion: running, latestVersion: running, lastCheckedAt: 1 }));
+  await tick(); // The version is claimed when the notice shows (v2.8.5 fix-e S6/E9).
   assert.equal(behind.notice().dataset.state, 'updated');
 
   // A release without the stored key counts only with the coordinator's record of this update.
@@ -166,6 +167,7 @@ test('the one-time notice waits behind an active update and for a visible tab', 
   await tick();
   assert.equal(legacy.notice().dataset.state, 'awaiting_health');
   legacy.push(idleView({ state: 'committed', currentVersion: running, latestVersion: running, lastCheckedAt: 1 }));
+  await tick();
   assert.equal(legacy.notice().dataset.state, 'updated');
 
   const hidden = loadNotice({ stored: '1.0.0', visibility: 'hidden' });

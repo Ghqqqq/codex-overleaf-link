@@ -130,10 +130,14 @@
     if (!doc || typeof view?.setInterval !== 'function') {
       return function noopDisposer() {};
     }
+    // The settle timeout and the poll are separate callbacks: only the settle
+    // callback clears its own handle, so a poll can never orphan a pending
+    // timeout that dispose would then fail to cancel. Every callback checks
+    // `disposed` so a late timer cannot override a newly selected theme.
     let timer = null;
+    let disposed = false;
     const check = () => {
-      timer = null;
-      if (doc.hidden) return;
+      if (disposed || doc.hidden) return;
       const resolved = resolveTheme('overleaf', undefined, doc);
       if (resolved === panelRoot.getAttribute?.('data-theme')) return;
       applyTheme('overleaf', panelRoot);
@@ -141,8 +145,12 @@
         onChange(resolved);
       }
     };
+    const settle = () => {
+      timer = null;
+      check();
+    };
     const schedule = () => {
-      if (timer === null) timer = view.setTimeout(check, OVERLEAF_THEME_SETTLE_MS);
+      if (!disposed && timer === null) timer = view.setTimeout(settle, OVERLEAF_THEME_SETTLE_MS);
     };
     let observer = null;
     if (typeof view.MutationObserver === 'function') {
@@ -155,9 +163,11 @@
     const mql = prefersLightMedia();
     mql?.addEventListener?.('change', schedule);
     return function disposeOverleafWatcher() {
+      disposed = true;
       observer?.disconnect();
       view.clearInterval(interval);
       if (timer !== null) view.clearTimeout(timer);
+      timer = null;
       mql?.removeEventListener?.('change', schedule);
     };
   }

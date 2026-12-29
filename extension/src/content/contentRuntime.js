@@ -1327,7 +1327,9 @@
         return (await nativeCompatibilityController.ensureForMethod('bridge.ping')).compatibility?.installIdentity;
       },
       confirm: options => showPluginConfirm(options),
-      getLocale: () => state?.locale || 'en'
+      getLocale: () => state?.locale || 'en',
+      // "Updated to vX" is claimed only while the user can see it in the open panel.
+      isPanelVisible: () => isPanelOpen()
     });
     // v1.8.1: on a non-editor route the panel must NEVER first paint the
     // per-project session UI (composer + probe line) and then swap — mount
@@ -1627,6 +1629,7 @@
 
     if (show === false) return;
     PanelRenderer.setVisible(panelRendererInstance, true);
+    Modules.UpdateNotice?.panelShown?.();
     if (reason) return;
     panelVisibilityChosenByUser = true;
     PanelRenderer.rememberPanelClosed?.(panelRendererInstance, false);
@@ -1647,12 +1650,22 @@
       if (panel && !isPanelOpen() && !panelVisibilityChosenByUser) ensurePanelOpen({ reason });
     };
     Promise.resolve(runRecovery).then(() => {
-      if (describePanelRuns() !== runsBeforeRecovery
+      if (recoveryOutcomeNeedsPanel || describePanelRuns() !== runsBeforeRecovery
         || PanelRenderer.needsPanelOnLoad?.({ sessions: state?.sessions, runActive: Boolean(currentRunView) })) reopen('run');
     }).catch(() => {});
     Promise.resolve(chrome.runtime.sendMessage?.({ type: 'codex-overleaf/consent-update-get-state' })).then(response => {
       if (response?.ok && PanelRenderer.needsPanelOnLoad?.({ updateView: response.result })) reopen('update');
     }).catch(() => {});
+  }
+
+  // Journal recovery outcomes the user must see: a recovered run or answer, or
+  // an answer that could not be restored (history full) or only in part. Run
+  // IDs and statuses can stay the same, so these open the panel themselves,
+  // like a running run, unless the user has opened or closed it since load.
+  let recoveryOutcomeNeedsPanel = false;
+  function revealRecoveryOutcome() {
+    recoveryOutcomeNeedsPanel = true;
+    if (panel && !isPanelOpen() && !panelVisibilityChosenByUser) ensurePanelOpen({ reason: 'run' });
   }
 
   function describePanelRuns() {
@@ -4234,11 +4247,14 @@
       getActiveSession: () => getActiveSession(state),
       createInterruptedRun: journal => ActiveTurnControl.createInterruptedRun(journal, projectKey, tr('restoredRunStoppedStatus')),
       projectAnswer: answer => Modules.StorageDb.projectAnswerForStorage(sanitizeAssistantVisibleText(answer)),
-      onTruncated: runId => showTruncatedAnswer(runId, true),
-      onHistoryFull: runId => showPluginToast(tx(
-        'This session is full. An unsaved answer could not be restored without removing an earlier answer.',
-        '此会话的历史记录已满，恢复未保存的回答会移除较早的回答，因此未恢复。'
-      ), { status: 'failed', sticky: true, key: 'bgsw-history-full:' + runId }),
+      onTruncated: runId => { showTruncatedAnswer(runId, true); revealRecoveryOutcome(); },
+      onHistoryFull: runId => {
+        showPluginToast(tx(
+          'This session is full. An unsaved answer could not be restored without removing an earlier answer.',
+          '此会话的历史记录已满，恢复未保存的回答会移除较早的回答，因此未恢复。'
+        ), { status: 'failed', sticky: true, key: 'bgsw-history-full:' + runId });
+        revealRecoveryOutcome();
+      },
       recoverAnswer: (session, record, assistantMessage, at) => {
         const result = buildSessionHistoryResult({ assistantMessage });
         return {
@@ -4265,6 +4281,7 @@
     });
     if (isCurrent() && recovery.changed) applyStateToPanel();
     else if (isCurrent() && recovery.displayChanged && !currentRunView) renderRunHistory({ preserveScroll: true });
+    if (isCurrent() && recovery.recoveredRuns?.length) revealRecoveryOutcome();
   }
 
   async function createAuditDraftForRun(input = {}) {

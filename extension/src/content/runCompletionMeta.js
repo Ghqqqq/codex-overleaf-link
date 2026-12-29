@@ -38,9 +38,11 @@
   }
   // The label of an actionable Undo button, or '' when none is rendered. Mirrors
   // runTimelineView.configureUndoButton: Track runs show "Undo changes"; only an
-  // untracked partial write shows "Undo written parts".
-  function undoActionLabel(run, t, projectRunSettlement) {
-    if (!run || run.forkSnapshot === true || typeof projectRunSettlement !== 'function') return '';
+  // untracked partial write shows "Undo written parts". Suggestions handled in
+  // Overleaf's Review panel (`reviewed`, a transient page-local projection)
+  // hide Undo, so the Next text never names it then.
+  function undoActionLabel(run, t, projectRunSettlement, reviewed = false) {
+    if (!run || reviewed === true || run.forkSnapshot === true || typeof projectRunSettlement !== 'function') return '';
     const tracked = (typeof run.trackedChangeStatus === 'string' && run.trackedChangeStatus)
       || (Array.isArray(run.undoTrackedChanges) && run.undoTrackedChanges.length > 0);
     if (tracked) {
@@ -143,7 +145,7 @@
 
   // Like projectNotStartedRun, this is a view of intact product reports, never
   // a new terminal state. Counts remain in storage (retry replacement reads them).
-  function projectFinishedRun(run, locale = 'en', { projectRunSettlement } = {}) {
+  function projectFinishedRun(run, locale = 'en', { projectRunSettlement, reviewedInOverleaf = false } = {}) {
     if (!run || run.status === 'running' || run.retryingWriteback || projectNotStartedRun(run, locale)) return null;
     const event = (Array.isArray(run.events) ? run.events : []).filter(item => item?.kind === 'report').at(-1);
     const structured = event?.detailStructured, source = structured?.conclusionSource;
@@ -251,7 +253,7 @@
       });
       // The card renders a labelled Retry sync exactly when canRetrySync holds,
       // and names Undo only by the label its button actually shows.
-      const undoLabel = undoActionLabel(run, t, projectRunSettlement);
+      const undoLabel = undoActionLabel(run, t, projectRunSettlement, reviewedInOverleaf);
       return { ...base, kind: 'partly-written', tone: 'warning', status: t('runOutcomePartial'),
         title: t('runOutcomePartialTitle', { wrote, total: wrote + skipped }), body: '',
         files: entries.sort((a, b) => Number(b.written) - Number(a.written)),
@@ -499,11 +501,11 @@
   const PARTIAL_NEXT_VARIANTS = [LEGACY_PARTIAL_NEXT, ...META_COPY.nextStep.filter(pair =>
     pair[0].startsWith(I18n.t('en', 'runOutcomePartialRetryNext')) || pair[0].startsWith(I18n.t('en', 'runOutcomePartialNext')))];
   const SYNCED_NEXT = ['Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。'];
-  function projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement }) {
+  function projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement, reviewed = false }) {
     if (row?.key !== 'nextStep' || run.forkSnapshot) return row;
     if (canCheckSave(run) && row.value === tx(...SYNCED_NEXT)) return { ...row, value: tr('runOutcomeSaveCheckNext') };
     if (!PARTIAL_NEXT_VARIANTS.some(pair => tx(...pair) === row.value)) return row;
-    const undo = undoActionLabel(run, tr, projectRunSettlement);
+    const undo = undoActionLabel(run, tr, projectRunSettlement, reviewed);
     return { ...row, value: joinSentences(locale, tr(canRetrySync(run) ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'),
       undo ? tr('runOutcomePartialUndoNext', { undo }) : '', canCheckSave(run) ? tr('runOutcomeSaveCheckNext') : '') };
   }
@@ -694,6 +696,8 @@
 
   function projectCompletionMeta(meta, run, options) {
     const { trackedChangeInFlight, isTrackedChangeLifecycleRun, projectRunSettlement } = options;
+    // Transient: suggestions handled in Overleaf's Review panel. Saved rows stay as stored.
+    const reviewed = options.reviewedInOverleaf === true;
     if (!Array.isArray(meta) || !run) return meta;
     const locale = options.getLocale?.() || (options.tx?.('en', 'zh') === 'zh' ? 'zh' : 'en');
     const brand = brandForRun(run);
@@ -703,7 +707,7 @@
     const undone = run.undoStatus === 'applied' || run.trackedChangeStatus === 'rejected';
     const rows = (undone ? meta.filter(row => row?.key !== 'saveState') : meta).map(row => localizeMetaRow(row, runOptions))
       .filter(row => row?.key !== 'recoveryRetention' && row?.key !== 'directoryObservation')
-      .map(row => projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement }));
+      .map(row => projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement, reviewed }));
     const pending = run.pendingDirectoryCleanup;
     if (!run.forkSnapshot && pending?.v === 1 && pending.runId === run.id
       && pending.projectId === run.runProjectId && pending.projectId === options.projectId

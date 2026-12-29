@@ -80,11 +80,6 @@
       overleafReviews.delete(runId);
       return failure ? { ...failure, evidence: { ...failure.evidence, reviewRequestStarted: true } } : failure;
     }
-    function hasReviewedEvent(run) {
-      const titles = new Set(['en', 'zh'].map(locale => Modules.I18n?.t?.(locale, 'runReviewedInOverleafEvent'))
-        .concat(tr('runReviewedInOverleafEvent')).filter(Boolean));
-      return (run.events || []).some(event => titles.has(event?.title));
-    }
     // Render calls are throttled; Accept/Undo clicks force a fresh check.
     function syncReviewedInOverleaf(runId, options = {}) {
       const run = findRunRecord(runId);
@@ -111,15 +106,18 @@
         const live = findRunRecord(runId);
         if (overleafReviews.get(runId) !== current || !reviewCheckAllowed(live, options) || reviewSignature(live) !== signature
           || result?.ok !== true || !Array.isArray(result.files)) return current.reviewed;
-        // Only the active file can be read; earlier proofs for other files stay valid.
+        // Only the active file can be read, so a proof for a file that is merely
+        // not active stays valid. Any other unknown reading drops that file's
+        // proof, and a suggestion present again drops every proof of this run.
+        if (result.files.some(file => file?.state === 'present')) current.absent.clear();
         for (const file of result.files) {
           if (file?.state === 'absent') current.absent.add(file.path);
-          else if (file?.state === 'present') current.absent.delete(file.path);
+          else if (file?.state === 'unknown' && file.reason !== 'file_not_active') current.absent.delete(file.path);
         }
         const reviewed = live.undoTrackedChanges.every(ref => current.absent.has(ref.path));
+        // View state only: nothing is appended to the run's saved history.
         if (reviewed !== current.reviewed) {
           current.reviewed = reviewed;
-          if (reviewed && !hasReviewedEvent(live)) appendRunRecordEvent(runId, { title: tr('runReviewedInOverleafEvent'), status: 'info' });
           refreshRunCardControls(runId);
         }
         return reviewed;
