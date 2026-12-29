@@ -1066,6 +1066,8 @@
   function blockerCopy(value) {
     return {
       unsaved: tx('Overleaf has not confirmed that this document is saved.', 'Overleaf 尚未确认当前文档已保存。'),
+      unsaved_answer: tx('Copy the unsaved answer in the affected Overleaf tab. Then select “I\'ve copied it” in the warning or close that tab.',
+        '请在相应的 Overleaf 标签页中复制未保存的回答，然后点击警告中的“我已复制”或关闭该标签页。'),
       active_run: tx('A Codex task is still running.', 'Codex 任务仍在运行。'),
       run: tx('A Codex task is still running in an Overleaf tab.', '某个 Overleaf 标签页中的 Codex 任务仍在运行。'),
       cancelling: tx('Cancellation is still settling.', '取消操作仍在收尾。'),
