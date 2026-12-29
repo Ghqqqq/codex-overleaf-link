@@ -15,8 +15,7 @@ function configuredRecord(value) {
 function providerDiagnosticSecrets(launch, headers) {
   const custom = configuredRecord(launch.customHeaders);
   const configured = [];
-  const labeledHeaders = [];
-  const shortQuery = [];
+  const labeled = [];
   const auth = String(launch.apiKeyHeaderName || '').trim().toLowerCase();
   const isAuth = name => (auth && name.trim().toLowerCase() === auth)
     || /auth|api[-_]?key|token|secret|signature|passphrase|password|cookie|session|credential/i.test(name);
@@ -24,7 +23,7 @@ function providerDiagnosticSecrets(launch, headers) {
   function addCredential(header, value) {
     if (typeof value !== 'string' || !value.trim()) return;
     credentials.push(value);
-    if (header) labeledHeaders.push({ header, value });
+    if (header) labeled.push({ name: header, value, credential: true });
   }
   addCredential(auth, launch.apiKey);
   for (const [name, value] of Object.entries(custom)) {
@@ -33,11 +32,10 @@ function providerDiagnosticSecrets(launch, headers) {
     const header = name.trim();
     if (isAuth(header)) {
       addCredential(header, value);
-    } else if (header && /^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed)) {
-      // Keep ordinary phrases available for labeled and encoded matches.
-      labeledHeaders.push({ header, value, prose: true });
-    } else if (trimmed.length >= MIN_SETTING_LENGTH) {
-      configured.push(value);
+    } else {
+      const prose = /^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed);
+      if (header && (prose || trimmed.length >= MIN_SETTING_LENGTH)) labeled.push({ name: header, value, prose });
+      if (!prose && trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
     }
   }
   for (const [name, value] of headers || []) {
@@ -47,14 +45,10 @@ function providerDiagnosticSecrets(launch, headers) {
     if (typeof value !== 'string' || !name.trim()) continue;
     const trimmed = value.trim();
     if (!trimmed) continue;
-    // Preserve bare locale/version metadata in prose. The URL pattern below
-    // always masks query parameters, including these names and short values.
-    if (/^(?:lang(?:uage)?|locale)$/i.test(name) && /^[a-z]{2}$/i.test(trimmed)) continue;
-    if (/^(?:v|version)$/i.test(name) && /^\d{1,2}$/.test(trimmed)) continue;
+    labeled.push({ name: name.trim(), value });
     if (trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
-    else shortQuery.push([name.trim(), value]);
   }
-  return { credentials, configured, labeledHeaders, shortQuery };
+  return { credentials, configured, labeled };
 }
 
 function credentialVariants(credentials, stripScheme = true) {
@@ -144,27 +138,34 @@ function secretMatcher(text, folded, mark, compact = false) {
     }
     return offsets[index];
   }
-  return (value, { whole = false, header = '', query = '', exact = false } = {}) => {
-    const needle = foldCase(value);
-    const prefix = query ? foldCase(query) + '=' : '';
-    const anchor = header ? foldCase(header) : prefix + needle;
+  return (value, { whole = false, label = '', exact = false } = {}) => {
+    const needle = foldCase(compact ? value.replace(/\s/g, '') : value);
+    const anchor = label ? foldCase(label.replace(/\s/g, '')) : needle;
+    // Walk the two ordered match streams once. Rechecking a long value at
+    // every occurrence of a repeated label could otherwise be quadratic.
+    const values = label && matchStarts(source, needle);
+    let nextValue;
     // Merge overlapping spans before filling the original-text bitmap.
     let pending = -1;
     let coveredEnd = 0;
     for (const at of matchStarts(source, anchor)) {
-      let start = at + prefix.length;
-      if (header) {
-        const after = at + anchor.length;
-        const separator = source.slice(after).match(/^["']?\s*[:=]\s*/);
-        if (!separator) continue;
-        start = after + separator[0].length;
-        if (!source.startsWith(needle, start) && /["']/.test(source.charAt(start))) start++;
-        if (!source.startsWith(needle, start)) continue;
+      let start = at;
+      if (label) {
+        // Labels and values are matched on the compact view, including
+        // padding inside quotes. Check token boundaries in the original.
+        start += anchor.length;
+        if (/["']/.test(source.charAt(start))) start++;
+        if (!/[:=]/.test(source.charAt(start))) continue;
+        start++;
+        while (!nextValue || (!nextValue.done && nextValue.value < start)) nextValue = values.next();
+        if (nextValue.done) break;
+        if (nextValue.value !== start && /["']/.test(source.charAt(start))) start++;
+        if (nextValue.value !== start) continue;
       }
       const end = start + needle.length;
-      if (whole && /[A-Za-z0-9_-]/.test(source.charAt(at - 1) + source.charAt(end))) continue;
       const from = original(start);
       const to = original(end - 1) + 1;
+      if (whole && /[A-Za-z0-9_-]/.test(text.charAt(original(at) - 1) + text.charAt(to))) continue;
       if (exact && text.slice(from, to) !== value) continue;
       if (pending === -1 || from > coveredEnd) {
         if (pending !== -1) mark(pending, coveredEnd);
@@ -178,6 +179,13 @@ function secretMatcher(text, folded, mark, compact = false) {
 
 function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   const text = String(value || 'Provider operation failed.');
+  // Match against the complete source so a cap cannot expose a prefix.
+  // A new boundary can in turn make a short credential a whole token.
+  const safe = maskProviderText(text, secrets, maxLength);
+  return safe.length === maxLength ? maskProviderText(safe, secrets, maxLength) : safe;
+}
+
+function maskProviderText(text, secrets, maxLength) {
   const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
   let hidden;
   function mark(start, end) {
@@ -191,29 +199,27 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   }
   const folded = foldCase(text);
   const match = secretMatcher(text, folded, mark);
+  let compact;
   for (const token of credentialVariants(secrets?.configured || [], false)) match(token, { whole: true });
-  for (const { header, value, prose } of secrets?.labeledHeaders || []) {
-    const trimmed = value.trim();
-    match(trimmed, { header, whole: true });
-    if (!prose) continue;
-    for (const token of credentialVariants([value], false)) {
+  for (const { name, value, prose, credential } of secrets?.labeled || []) {
+    for (const token of credentialVariants([value], credential === true)) {
       // A JSON string can be identical to ordinary prose once unquoted.
-      match(token === value || token === trimmed ? JSON.stringify(token) : token);
+      if (prose) match(token === value || token === value.trim() ? JSON.stringify(token) : token);
+      // Longer credentials already match everywhere on the compact view.
+      if (credential && foldCase(token.replace(/\s/g, '')).length >= 4) continue;
+      compact ??= secretMatcher(text, folded, mark, true);
+      compact(token, { label: name, whole: true });
     }
   }
-  for (const [query, value] of secrets?.shortQuery || []) {
-    for (const token of credentialVariants([value], false)) match(token, { whole: true, query });
-  }
 
-  // Only credentials can span inserted whitespace. Measure the folded form
+  // In prose, only credentials can span added whitespace. Measure the folded form
   // so expanding characters participate in overlap detection. Short codes
   // like ID must not match inside words or in a different case in prose.
-  let compact;
   for (const key of credentialVariants(credentials)) {
     const token = key.replace(/\s/g, '');
     if (foldCase(token).length >= 4) {
       compact ??= secretMatcher(text, folded, mark, true);
-      compact(token);
+      compact(key);
     } else match(key, { whole: true, exact: true });
   }
   if (!hidden) return text.slice(0, maxLength);
@@ -229,7 +235,12 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
 }
 
 function sanitizeProviderReason(value, secrets = []) {
-  return sanitizeProviderMessage(value, secrets, 300).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+  // Protect original spellings that normalization could destroy, then check
+  // the exact form that will be displayed. The marker is added by the caller.
+  const text = String(value || 'Provider operation failed.');
+  const normalize = source => source.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+  const normalized = normalize(text) === text ? text : normalize(sanitizeProviderMessage(text, secrets, Infinity));
+  return normalized && sanitizeProviderMessage(normalized, secrets, 300);
 }
 
 module.exports = { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason };

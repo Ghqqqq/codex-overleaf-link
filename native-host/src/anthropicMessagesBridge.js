@@ -295,7 +295,8 @@ function forwardUpstreamError(response, errorText, res, secrets) {
     const parsed = JSON.parse(errorText || '{}');
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, response.status, 'provider_upstream_error', providerBridgeMessage(response, message, secrets));
+  const failure = providerBridgeMessage(response, message, secrets);
+  sendJsonError(res, response.status, 'provider_upstream_error', failure.message);
 }
 
 function rememberHistory(history, responseId, messages, metadata = {}) {

@@ -380,7 +380,8 @@ test('short settings cannot corrupt diagnostics or hide credential labels', () =
   const safe = sanitizeProviderMessage(text, secrets);
   assert.match(safe, /^Denied: token=\[redacted\], Bearer \[redacted\]/);
   assert.doesNotMatch(safe, /sample-marker|demo-001|other-marker/);
-  const plain = 'lang=en v=1, 8191 tokens, two words, prefix-query-marker and header-marker_suffix, query- marker';
+  assert.equal(sanitizeProviderMessage('lang=en v=1', secrets), 'lang=[redacted] v=[redacted]');
+  const plain = 'en, 1, 8191 tokens, two words, prefix-query-marker and header-marker_suffix, query- marker';
   assert.equal(sanitizeProviderMessage(plain, secrets), plain);
   assert.doesNotMatch(sanitizeProviderMessage('query-marker and header-marker', secrets), /-marker/);
   const auth = providerDiagnosticSecrets({ apiKey: 'short-key ', apiKeyHeaderName: 'X-Vendor' },

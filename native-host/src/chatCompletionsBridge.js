@@ -399,19 +399,21 @@ function bridgeErrorMessage(code) {
 }
 
 async function forwardUpstreamError(upstream, res, secrets, onActivity, clientStream) {
-  const text = (await readProviderText(upstream, onActivity)).slice(0, MAX_ERROR_BYTES);
+  const text = await readProviderText(upstream, onActivity);
   let message = `Provider returned HTTP ${upstream.status}.`;
   let error;
   try {
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(text.slice(0, MAX_ERROR_BYTES));
     error = parsed?.error || parsed;
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  if ([400, 413, 422].includes(upstream.status) && isContextLimitError(error || text)) {
-    sendContextLimitError(res, sanitizeProviderMessage(error ? message : text, secrets), clientStream);
+  const typedContext = [400, 413, 422].includes(upstream.status);
+  const failure = providerBridgeMessage(upstream, message, secrets, typedContext ? (error ? message : text) : undefined);
+  if (typedContext && isContextLimitError(failure.code)) {
+    sendContextLimitError(res, failure.message, clientStream);
     return;
   }
-  sendJsonError(res, upstream.status, 'provider_upstream_error', providerBridgeMessage(upstream, message, secrets));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', failure.message);
 }
 
 function sendContextLimitError(res, message, stream) {

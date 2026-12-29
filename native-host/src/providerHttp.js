@@ -1,6 +1,7 @@
 'use strict';
 
 const { providerError } = require('./providerProfile');
+const { isContextLimitError } = require('./providerContextError');
 const { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'];
@@ -12,7 +13,6 @@ const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has 
 // RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
 const PLAN_EXHAUSTED = /\b(?:plan(?: (?:hard )?limit)?(?: is| has been)? exhausted|exhausted (?:your |the )?plan)\b/i;
 const errorContexts = new WeakMap();
-const classifiedMessages = new WeakMap();
 
 function isProviderQuotaError(status, evidence) {
   if (status === 402) return true;
@@ -46,13 +46,37 @@ function parseProviderError(text) {
   }
 }
 
+// Classify the full diagnostics, never a redacted or display-sized excerpt.
+// Keep the same narrow legacy context forms recognized by the panel even
+// when a CLI wrapper or a second diagnostic field surrounds the error code.
+function classifyUpstreamFailure(status, body, evidence) {
+  if (isProviderQuotaError(status, evidence)) {
+    return { code: 'provider_quota_exceeded', fallback: 'The provider quota or billing limit was reached.' };
+  }
+  if (isContextLimitError(body) || isContextLimitError(evidence)
+    || /\b(?:codex_context_limit|context_length_exceeded|context_window_exceeded)\b/i.test(evidence)
+    || /maximum context length is \d+ tokens[\s\S]*?resulted in \d+ tokens/i.test(evidence)) {
+    return { code: 'codex_context_limit', fallback: 'The model context limit was exceeded.' };
+  }
+  if (status === 429) {
+    return { code: 'provider_rate_limited', fallback: 'The provider rate limit was reached.' };
+  }
+  return null;
+}
+
 function describeProviderFailure(status, value, secrets = [], classify) {
-  const body = parseProviderError(value);
-  const evidence = body ? diagnosticEvidence(body) : String(value || '');
-  const quota = isProviderQuotaError(status, evidence);
-  const classification = classify?.(status, evidence);
+  const text = String(value || '');
+  const oversized = Buffer.byteLength(text) > MAX_ERROR_BYTES;
+  const body = oversized ? null : parseProviderError(text);
+  const evidence = body ? diagnosticEvidence(body) : text;
+  const upstream = classifyUpstreamFailure(status, body, evidence);
+  const classification = upstream || classify?.(status, evidence);
   let reason;
-  if (body) {
+  if (oversized) {
+    // Still examine the complete raw text above, but never parse or forward
+    // a fragment of an oversized JSON body or of a reflected credential.
+    reason = 'The provider returned an oversized error response.';
+  } else if (body) {
     const error = body.error || body.errors?.[0] || body;
     reason = [error.message, body.message, error, error.detail, body.detail, error.description,
       body.error_description, error.msg, error.reason].find(item => typeof item === 'string' && item.trim());
@@ -65,7 +89,7 @@ function describeProviderFailure(status, value, secrets = [], classify) {
   }
   return {
     status,
-    quota,
+    quota: upstream?.code === 'provider_quota_exceeded',
     classification,
     reason: reason ? sanitizeProviderReason(reason, secrets) : ''
   };
@@ -93,7 +117,7 @@ async function fetchProvider(url, options, launch = {}) {
     const response = await fetch(current, { ...options, method, body, headers, redirect: 'manual' });
     const location = response.headers.get('location');
     if (!REDIRECT_STATUSES.has(response.status) || location === null) {
-      if (!response.ok && (launch.connectionTest || [402, 403, 429].includes(response.status))) {
+      if (!response.ok) {
         const failure = { status: response.status, quota: response.status === 402 };
         if (launch.connectionTest) launch.connectionTest.failure = failure;
         errorContexts.set(response, {
@@ -123,35 +147,39 @@ async function fetchProvider(url, options, launch = {}) {
   }
 }
 
-// The bridges forward only error.message, and the CLI can discard even that.
-// Retain the sanitized failure for this probe only, using the same body read
-// and idle deadline as the bridge. Keep the trusted classification tied to
-// the actual response, independent of the provider's message text.
+// The CLI can discard the upstream reason. The bridge and its connection
+// probe share one classification from the same complete, activity-aware read.
 function providerResponseText(response, text) {
   const context = errorContexts.get(response);
   if (!context) return text;
-  errorContexts.delete(response);
   const { failure, secrets, classify } = context;
-  if (Buffer.byteLength(text) > MAX_ERROR_BYTES) {
-    const prefix = Buffer.from(text.slice(0, MAX_ERROR_BYTES)).subarray(0, MAX_ERROR_BYTES).toString('utf8');
-    failure.quota = isProviderQuotaError(response.status, prefix);
-    failure.classification = classify?.(response.status, prefix);
-    failure.reason = 'The provider returned an oversized error response.';
-  } else {
-    Object.assign(failure, describeProviderFailure(response.status, text, secrets, classify));
-  }
-  if (!failure.quota && response.status !== 429) return text;
-  const message = failure.quota
-    ? '[provider_quota_exceeded] ' + (failure.reason || 'The provider quota or billing limit was reached.')
-    : '[provider_rate_limited] ' + (failure.reason || 'The provider rate limit was reached.');
-  classifiedMessages.set(response, message);
-  // Keep non-quota inputs intact for context recovery and Anthropic correction.
-  return failure.quota ? JSON.stringify({ error: { message } }) : text;
+  Object.assign(failure, describeProviderFailure(response.status, text, secrets, classify));
+  // Preserve the quota-only rewrite. Protocol recovery and Anthropic
+  // correction still consume the original bytes for every other status.
+  return failure.quota ? JSON.stringify({ error: { message: classifiedMessage(failure) } }) : text;
 }
 
-function providerBridgeMessage(response, message, secrets) {
-  // Only the HTTP reader can supply an already sanitized, classified reason.
-  return classifiedMessages.get(response) || sanitizeProviderMessage(message, secrets);
+// Only the HTTP reader supplies these codes. Never exempt marker-shaped
+// upstream text from masking, or pass a trusted marker to the sanitizer.
+function classifiedMessage({ classification, reason }) {
+  return `[${classification.code}] ${reason || classification.fallback}`;
+}
+
+function providerBridgeMessage(response, message, secrets, typedContextMessage) {
+  const context = errorContexts.get(response);
+  errorContexts.delete(response);
+  const failure = context?.failure;
+  const code = failure?.classification?.code;
+  const diagnosticSecrets = context?.secrets || secrets;
+  // Chat already carries the code in its typed JSON/SSE envelope. Use the
+  // actual wire credentials here too, without adding an in-band marker.
+  if (code === 'codex_context_limit' && typedContextMessage !== undefined) {
+    return { code, message: sanitizeProviderMessage(typedContextMessage, diagnosticSecrets) };
+  }
+  if (code && (failure.quota || failure.status === 429 || code === 'codex_context_limit')) {
+    return { code, message: classifiedMessage(failure) };
+  }
+  return { message: sanitizeProviderMessage(message, diagnosticSecrets) };
 }
 
 // Preserve ordinary Response.text()/json() capacity and UTF-8 semantics while

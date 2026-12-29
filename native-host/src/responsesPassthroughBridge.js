@@ -740,7 +740,8 @@ async function forwardUpstreamError(upstream, res, secrets, onActivity) {
     const parsed = JSON.parse(text);
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, upstream.status, 'provider_upstream_error', providerBridgeMessage(upstream, message, secrets));
+  const failure = providerBridgeMessage(upstream, message, secrets);
+  sendJsonError(res, upstream.status, 'provider_upstream_error', failure.message);
 }
 
 function pruneHistory(history) {

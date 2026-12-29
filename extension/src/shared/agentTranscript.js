@@ -1282,7 +1282,23 @@
 
   function translateRawErrorCopy(message, context = {}) {
     const locale = normalizeLocale(context);
-    const text = String(message || '');
+    let text = String(message || '');
+    // A CLI wrapper can precede the bridge marker. Resolve the explicit code
+    // without letting a heuristic match words in its accompanying reason.
+    for (const [, marker] of text.matchAll(/\[(provider_[a-z0-9_]+|codex_context_limit)\]/gi)) {
+      const code = marker.toLowerCase();
+      if (code === 'codex_context_limit') {
+        text = code;
+        break;
+      }
+      const explicit = translateProviderError('', locale, code);
+      if (explicit) return explicit;
+      const reasons = getFailureReasonsModule();
+      if (reasons?.FAILURE_CODE_CATALOG?.[code]) {
+        const copy = reasons.localizeFailureReason({ code }, locale, failureI18nLookup(locale));
+        return { conclusion: copy.userMessage, nextStep: copy.nextAction, failureCode: code };
+      }
+    }
     // Each branch returns the user-visible {conclusion, nextStep} pair and,
     // when the error maps to a structured FailureReason code in the v1.3.8
     // catalog, the `failureCode`. Callers that emit a content-side failure
