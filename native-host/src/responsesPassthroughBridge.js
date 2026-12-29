@@ -4,8 +4,9 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const {
+  fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, sanitizeBridgeDiagnostic
+} = require('./providerHttp');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -36,7 +37,7 @@ async function startResponsesPassthroughBridge({ launch, signal } = {}) {
     handleRequest({ req, res, launch, headers, secrets, clientToken, activeRequests, history }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, secrets) || bridgeErrorMessage(code);
+      const message = sanitizeBridgeDiagnostic(error?.message, secrets) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -586,7 +587,7 @@ function sanitizeProtocolErrors(payload, secrets, failedEvent = false) {
   let changed = false;
   const clean = value => {
     if (typeof value === 'string' && value) {
-      const safe = sanitizeProviderMessage(value, secrets, MAX_ERROR_BYTES);
+      const safe = sanitizeBridgeDiagnostic(value, secrets, MAX_ERROR_BYTES);
       changed ||= safe !== value;
       return safe;
     }

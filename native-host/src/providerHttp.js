@@ -20,6 +20,8 @@ const FAILURE_MARKERS = /\[(?:provider_[a-z0-9_]+|codex_context_limit)\]/gi;
 const MASKED_MARKERS = /\[[a-z0-9_]*\[redacted\](?:[a-z0-9_]|\[redacted\])*\]/gi;
 const INLINE_METADATA = /\b(?:request|metadata)\s*[:=]\s*/;
 const INLINE_JSON_START = new RegExp(`(?:${INLINE_METADATA.source})?(?:${ENVELOPE_START.source})`, 'gi');
+const LABELED_JSON = new RegExp(`${INLINE_METADATA.source}(?:${ENVELOPE_START.source})`, 'i');
+const METADATA_PREFIX = new RegExp(`${INLINE_METADATA.source}$`, 'i');
 const QUOTA_MARKERS = /\b(?:quota|credits?|balance|billing|payment required|top up)\b|余额|额度|配额/i;
 const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has been|is) )?(?:reached|exceeded)\b/i;
 // RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
@@ -67,9 +69,9 @@ function completeFields(prefix) {
 
 // Zero means ordinary brace-delimited prose, -1 an unfinished candidate.
 // JSON.parse validates the container types and contents after balancing.
-function candidateEnd(text, start) {
+function candidateEnd(text, start, labeled = false) {
   let end = start + 1;
-  if (text[start] === '{') {
+  if (!labeled && text[start] === '{') {
     while (end < text.length && /\s/.test(text[end])) end++;
     if (text[end] !== '"' && text[end] !== '}') return 0;
   }
@@ -87,40 +89,63 @@ function candidateEnd(text, start) {
   return depth ? -1 : end;
 }
 
-// Each candidate consumes a disjoint range, even on parse failure. The
-// total input to JSON.parse is therefore bounded by the diagnostic length.
+// Never display the body of a labeled request, including a truncated one.
+// Classification can still use diagnostic prose after a closed fragment.
 function scanDiagnosticText(text, structured, first) {
   if (!text.includes('{') && !text.includes('[')) return { text, lead: text };
   const pattern = new RegExp(INLINE_JSON_START);
+  const label = text.search(LABELED_JSON);
+  let lead = label < 0 ? text : text.slice(0, label).trimEnd();
+  let tail = text.length;
+  while (tail && text[tail - 1] !== ']' && text[tail - 1] !== '}' && /[\s\p{P}]/u.test(text[tail - 1])) tail--;
   let hidden;
-  let lead = text;
+  let inlineArrayEnd = 0;
   let lastEnd = 0;
   let previous;
   let valid;
   for (let match; (match = pattern.exec(text));) {
     const start = pattern.lastIndex - 1;
-    const end = first?.start === start ? first.end : candidateEnd(text, start);
+    const labeled = start !== match.index;
+    const array = text[start] === '[';
+    // Inline arrays can describe fields or allowed values. Still inspect
+    // objects inside them, without rebalancing each nested array.
+    if (!labeled && array && (start < inlineArrayEnd || text[tail - 1] !== ']')) continue;
+    const end = first?.start === start ? first.end : candidateEnd(text, start, labeled);
     if (!end) continue;
-    if (end < 0) break;
-    pattern.lastIndex = end;
-    if (end - start > MAX_DIAGNOSTIC_CHARS) continue;
-    // Repeated malformed fragments need only one parser exception.
-    const candidate = text.slice(start, end);
-    if (candidate !== previous) {
-      previous = candidate;
-      try { JSON.parse(candidate); valid = true; }
-      catch (_) { valid = false; }
+    if (end < 0) {
+      // An unclosed example can itself precede a truncated request echo.
+      const nested = labeled ? -1 : text.slice(start).search(LABELED_JSON);
+      if (labeled || nested >= 0) {
+        hidden ||= new Uint8Array(text.length);
+        hidden.fill(1, labeled ? match.index : start + nested);
+      }
+      break;
     }
-    if (!valid) {
-      if (first?.start === start) return { text, lead: '', hidden: new Uint8Array(text.length).fill(1) };
+    if (!labeled && array && end !== tail) {
+      inlineArrayEnd = end;
       continue;
     }
-    if (!hidden) {
-      hidden = new Uint8Array(text.length);
-      // Keep a decoded message consisting solely of a quoted JSON value
-      // on its existing display redaction path (e.g. wrapped header echoes).
-      if (!structured || start || end !== text.length) lead = text.slice(0, match.index).trimEnd();
+    pattern.lastIndex = end;
+    if (!labeled) {
+      if (end - start > MAX_DIAGNOSTIC_CHARS) continue;
+      // Only disjoint candidates reach the parser, at most once each.
+      const candidate = text.slice(start, end);
+      if (candidate !== previous) {
+        previous = candidate;
+        try { JSON.parse(candidate); valid = true; }
+        catch (_) { valid = false; }
+      }
+      if (!valid) {
+        if (first?.start === start) return { text, lead: '', hidden: new Uint8Array(text.length).fill(1) };
+        continue;
+      }
+      // Preserve inline examples and the existing redaction of a decoded
+      // message that consists solely of a wrapped header echo.
+      if (label < 0 && end === tail && (!structured || start || end !== text.length)) {
+        lead = text.slice(0, start).trimEnd();
+      }
     }
+    hidden ||= new Uint8Array(text.length);
     // A run of adjacent fragments needs only one exclusion in the evidence.
     const from = lastEnd && !text.slice(lastEnd, match.index).trim() ? lastEnd : match.index;
     hidden.fill(1, from, end);
@@ -136,7 +161,9 @@ function diagnosticParts(source, truncated) {
   const start = text.startsWith('"') ? 0 : text.search(ENVELOPE_START);
   if (start < 0) return { plain: text };
   const prefix = text.slice(0, start).trimEnd();
-  if (prefix && !/(?:\b\d{3}|\[\d{3}\])(?:[ \t][a-z \t]*)?:?$/i.test(prefix)) return { plain: text };
+  if (prefix && (METADATA_PREFIX.test(prefix) || !/(?:\b\d{3}|\[\d{3}\])(?:[ \t][a-z \t]*)?:?$/i.test(prefix))) {
+    return { plain: text };
+  }
   if (!truncated && text[start] !== '"') {
     // A status followed by a fragment and more prose is not an envelope.
     // Reuse the candidate boundary in the plain-text scan.
@@ -227,14 +254,30 @@ function classifyProviderDiagnostic(status, diagnostic, secrets, classify, selec
   return classify?.(status, evidence);
 }
 
+// A display cut may split a credential. Only keep a prefix that matches
+// the redaction of the entire, uncut diagnostic.
+function sanitizeDiagnosticLead(text, lead, secrets, maxLength) {
+  const safe = sanitizeProviderMessage(lead, secrets, maxLength);
+  return sanitizeProviderMessage(text, secrets, maxLength).startsWith(safe) ? safe : '';
+}
+
+// HTTP 200 protocol errors bypass the HTTP failure reader. Apply the same
+// disclosure boundary without changing each bridge's diagnostic budget.
+function sanitizeBridgeDiagnostic(value, secrets, maxLength) {
+  const text = String(value || '');
+  const label = text.search(LABELED_JSON);
+  if (label < 0) return sanitizeProviderMessage(text, secrets, maxLength);
+  const lead = text.slice(0, label).trimEnd();
+  return (lead && sanitizeDiagnosticLead(text, lead, secrets, maxLength))
+    || sanitizeProviderMessage('', secrets, maxLength);
+}
+
 function displayReason(text, reason, structured, marker, secrets) {
   if (!reason) return '';
-  // A metadata boundary, a bracketed marker or a CLI line break can occur
-  // inside a credential. Protect the complete string before removing any of
-  // those parts. Omit the reason if the cut would split a masked value.
+  // Protect the original diagnostic before removing markers or CLI lines.
   if (reason !== text) {
-    reason = sanitizeProviderMessage(reason, secrets, Infinity);
-    if (!sanitizeProviderMessage(text, secrets, Infinity).startsWith(reason)) return '';
+    reason = sanitizeDiagnosticLead(text, reason, secrets, Infinity);
+    if (!reason) return '';
   } else if (marker || !structured) {
     reason = sanitizeProviderMessage(reason, secrets, Infinity);
   }
@@ -400,6 +443,6 @@ async function readProviderJson(response, onActivity) {
 }
 
 module.exports = {
-  classifyProviderDiagnostic, describeProviderFailure, prepareProviderHeaders,
+  classifyProviderDiagnostic, describeProviderFailure, prepareProviderHeaders, sanitizeBridgeDiagnostic,
   fetchProvider, providerBridgeMessage, readProviderText, readProviderJson
 };

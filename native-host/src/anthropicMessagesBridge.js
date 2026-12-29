@@ -13,8 +13,9 @@ const {
 const { writeConvertedResponseAsSse } = require('./chatBridgeResponse');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const {
+  fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson, sanitizeBridgeDiagnostic
+} = require('./providerHttp');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -40,7 +41,7 @@ async function startAnthropicMessagesBridge({ launch, signal } = {}) {
     handleRequest({ req, res, launch, headers, clientToken, activeRequests, history, continuationState }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, secrets) || 'The Anthropic provider bridge failed.';
+      const message = sanitizeBridgeDiagnostic(error?.message, secrets) || 'The Anthropic provider bridge failed.';
       if (res.headersSent) {
         res.end(`event: response.failed\ndata: ${JSON.stringify({
           type: 'response.failed',

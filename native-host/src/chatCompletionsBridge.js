@@ -11,8 +11,9 @@ const {
 const { requiresReasoningContentReplay } = require('./providerReasoning');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const {
+  fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson, sanitizeBridgeDiagnostic
+} = require('./providerHttp');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -52,7 +53,7 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, secrets) || bridgeErrorMessage(code);
+      const message = sanitizeBridgeDiagnostic(error?.message, secrets) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -261,7 +262,7 @@ async function handleRequest({
       throw providerError('provider_connection_timeout', 'The provider request was cancelled or timed out.');
     }
     if (error?.code === 'context_length_exceeded' && !res.headersSent) {
-      sendContextLimitError(res, sanitizeProviderMessage(error.message, secrets), requestBody.stream !== false);
+      sendContextLimitError(res, sanitizeBridgeDiagnostic(error.message, secrets), requestBody.stream !== false);
       return;
     }
     throw error;
