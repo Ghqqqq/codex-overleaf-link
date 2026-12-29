@@ -1540,7 +1540,9 @@
 .codex-provider-dialog-root select:disabled,
 .codex-provider-dialog-root textarea:disabled { cursor: not-allowed; opacity: var(--provider-disabled-opacity); }
 
-.codex-provider-dialog-root[data-theme="light"] .codex-provider-experimental-badge {
+/* Also the Settings > Models badge, which sits in the panel, not the dialog. */
+.codex-provider-dialog-root[data-theme="light"] .codex-provider-experimental-badge,
+#codex-overleaf-panel[data-theme="light"] .codex-provider-experimental-badge {
   border-color: rgba(148, 102, 8, 0.34);
   background: rgba(148, 102, 8, 0.08);
   color: #855d09;
@@ -2911,9 +2913,14 @@
   justify-content: flex-end;
 }
 
+/* The result popover sits inside the header actions, so undo the 26px icon
+   square of `.codex-vscode-head-actions button` for this text button. */
 #codex-overleaf-panel .codex-diagnostics-result-actions button {
+  width: auto;
+  height: auto;
   min-height: 28px;
   padding: 4px 10px;
+  white-space: nowrap;
   color: var(--tl-fg-1);
   font-size: var(--tl-text-sm, 12px);
   border: 1px solid var(--tl-border);
@@ -3448,7 +3455,7 @@
   --tl-fail-wash: rgba(192, 57, 43, 0.10);
   --tl-review-wash: rgba(138, 101, 8, 0.12);
   --tl-run: #1f9c86;
-  --tl-ok: #2e9e54;
+  --tl-ok: #21733d;              /* 5.9:1 on white, 5.3 on surface-0, 4.7 on ok-wash; #2e9e54 was 3.4:1 */
   --tl-fail: #c0392b;
   --tl-review: #8a6508;          /* 5.3:1 on white; #b8860b was 3.3:1 */
   --tl-run-wash: rgba(31, 156, 134, 0.12);

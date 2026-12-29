@@ -2,7 +2,7 @@
   color-scheme: dark;
   --popup-bg: light-dark(#ffffff, #1b201d);
   --popup-text: light-dark(#28312b, #e5eae6);
-  --popup-muted: light-dark(#717b74, #a3aea6);
+  --popup-muted: light-dark(#66706a, #a3aea6); /* light: 5.1:1 on bg, 4.8 on surface (#717b74 was 4.4/4.1) */
   --popup-border: light-dark(#e8ece9, #333c36);
   --popup-surface: light-dark(#f6f8f6, #242c27);
   --popup-green: light-dark(#35734a, #9ccdab);
