@@ -2093,15 +2093,37 @@
       .replace(/(^|\n)[\t ]*-->[\t ]*$/g, '$1');
   }
 
+  // Prose lines are trimmed, inner whitespace runs collapse and blank-line runs
+  // shrink to one. Fenced code (``` or ~~~, any info string) keeps its lines
+  // verbatim, less the opening fence's own indent, so LaTeX keeps its layout.
+  // An unterminated fence runs to the end, as in CommonMark.
   function cleanVisibleMarkdownText(text) {
-    return String(text || '')
-      .replace(/\r\n?/g, '\n')
-      .replace(/[^\S\n]+/g, ' ')
-      .split('\n')
-      .map(line => line.trim())
-      .join('\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const lines = [];
+    let fence = null;
+    let blank = false;
+    for (const line of String(text || '').replace(/\r\n?/g, '\n').split('\n')) {
+      if (fence) {
+        const close = /^([^\S\n]*)(`{3,}|~{3,})[^\S\n]*$/.exec(line);
+        if (close && close[2][0] === fence.marker[0] && close[2].length >= fence.marker.length
+          && close[1].length <= fence.indent + 3) {
+          lines.push(close[2]);
+          fence = null;
+        } else {
+          lines.push(line.replace(fence.indentPattern, ''));
+        }
+        blank = false;
+        continue;
+      }
+      const cleaned = line.replace(/[^\S\n]+/g, ' ').trim();
+      const open = /^([^\S\n]*)(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[2][0] === '`' && open[3].includes('`'))) {
+        fence = { indent: open[1].length, marker: open[2], indentPattern: new RegExp(`^[^\\S\\n]{0,${open[1].length}}`) };
+      }
+      if (!cleaned && blank) continue;
+      blank = !cleaned;
+      lines.push(cleaned);
+    }
+    return lines.join('\n').trim();
   }
 
   function addListSection(sections, label, values, locale = 'en') {
