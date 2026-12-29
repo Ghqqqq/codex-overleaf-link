@@ -198,6 +198,7 @@ async function bootComposer(options = {}) {
     RunInputQueue: require('../extension/src/shared/runInputQueue'),
     RunExecutionSnapshot,
     RunQueueScheduler: require('../extension/src/content/runQueueScheduler'),
+    SkillCatalog: require('../extension/src/shared/skillCatalog'),
     GlobalPreferencesController: { create: () => withInert({ initialize: async () => {}, overlay: value => value, refreshView() {} }) },
     ScopedPersistenceCoordinator: { createController: () => null },
     StorageMigration: withInert({ runMigrationIfNeeded: async () => ({ prefs: { locale: options.locale || 'en' },
