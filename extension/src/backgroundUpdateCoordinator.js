@@ -45,7 +45,6 @@
 
   const policy = root.CodexOverleafUpdateConsent;
   const revocation = root.CodexOverleafUpdateRevocation;
-  const projection = root.CodexOverleafManagedUpdateProjection;
   let nativeBridge = null;
   let initialized = false;
   let policyTail = Promise.resolve();
@@ -54,11 +53,9 @@
   let runtimeStatus = null;
   let runtimeStatusAt = 0;
   let runtimeStatusRead = null;
-  let confirmedUpdate = null;
-  let runtimeReloadWait = null;
-  // Startup publishes after Bootstrap yields ownership. Until then, an
-  // incoming alarm or tab handoff must not publish a partial snapshot.
-  let nextCheckAt;
+  let runtimeReloadMessage = '';
+  let runtimeReloadBlockers = [];
+  let viewTransaction = null;
   let operationGeneration = 0;
   let activeOperation = null;
   let cancellationPromise = null;
@@ -87,7 +84,6 @@
 
     chrome.alarms?.onAlarm?.addListener(alarm => {
       if (alarm?.name === CHECK_ALARM) {
-        if (nextCheckAt !== undefined) void refreshCheckSchedule().then(publishView).catch(() => {});
         void enqueuePolicyAction(() => checkOnly({ manual: false })).catch(() => {});
       }
       if (alarm?.name === WATCHDOG_ALARM) {
@@ -99,11 +95,7 @@
     });
 
     chrome.storage?.onChanged?.addListener((changes, area) => {
-      if (area !== 'local') return;
-      if (!changes[UPDATE_STATE_KEY] && !changes[CONSENT_STATE_KEY]) {
-        if (changes[MANUAL_RELOAD_TABS_KEY] && nextCheckAt !== undefined) void publishView().catch(() => {});
-        return;
-      }
+      if (area !== 'local' || (!changes[UPDATE_STATE_KEY] && !changes[CONSENT_STATE_KEY])) return;
       void handleObservedStateChange();
     });
 
@@ -112,7 +104,7 @@
 
   async function startup() {
     if (!await waitForBootstrapOwnership()) return;
-    const checkAlarm = chrome.alarms?.create?.(CHECK_ALARM, {
+    chrome.alarms?.create?.(CHECK_ALARM, {
       delayInMinutes: 0.5,
       periodInMinutes: CHECK_INTERVAL_MINUTES
     });
@@ -120,7 +112,6 @@
       delayInMinutes: WATCHDOG_INTERVAL_MINUTES,
       periodInMinutes: WATCHDOG_INTERVAL_MINUTES
     });
-    await refreshCheckSchedule(checkAlarm);
     await recoverInterruptedCheck();
     await reconcileRecoveryState();
     await settleTerminalConsent();
@@ -133,17 +124,6 @@
     }
     if (await claimStartupCheck()) {
       void enqueuePolicyAction(() => checkOnly({ manual: false })).catch(() => {});
-    }
-  }
-
-  async function refreshCheckSchedule(created) {
-    try {
-      await created;
-      const alarm = await chrome.alarms?.get?.(CHECK_ALARM);
-      nextCheckAt = Number.isFinite(alarm?.scheduledTime) && alarm.scheduledTime > Date.now()
-        ? alarm.scheduledTime : 0;
-    } catch (_error) {
-      nextCheckAt = 0;
     }
   }
 
@@ -164,8 +144,17 @@
 
   async function handleMessage(message) {
     switch (message.type) {
-      case 'codex-overleaf/consent-update-get-state':
-        return getView();
+      case 'codex-overleaf/consent-update-get-state': {
+        const view = await getView();
+        view.state.nextCheckAt = 0;
+        try {
+          const alarm = await chrome.alarms?.get?.(CHECK_ALARM);
+          if (Number.isFinite(alarm?.scheduledTime) && alarm.scheduledTime > Date.now()) {
+            view.state.nextCheckAt = alarm.scheduledTime;
+          }
+        } catch (_error) { /* The schedule is optional presentation data. */ }
+        return view;
+      }
       case 'codex-overleaf/consent-update-recover':
         await reconcileRecoveryState();
         return getView();
@@ -730,14 +719,13 @@
           transaction = status.transaction;
         }
         if (['committed', 'rolled_back'].includes(transaction?.state)
-          && !projection.matchesTerminalTransaction(state, transaction, {
+          && !root.CodexOverleafManagedUpdateProjection.matchesTerminalTransaction(state, transaction, {
             consent: recoveryOwner.consent, authorization: status.authorization,
             canSettleRevocation: authorizationSettled(status.authorization)
           })) return state;
         if (transaction?.state === 'committed' && status.installedAligned
           && status.activeVersion === transaction.targetVersion) {
           return setRecoveredTerminalState({ state: 'committed', currentVersion: transaction.targetVersion,
-            ...projection.transactionDetails('committed', transaction),
             latestVersion: transaction.targetVersion, transactionId: transaction.id,
             recoveryPending: false, cancelRequested: false, code: '', message: ''
           }, recoveryOptions);
@@ -760,7 +748,6 @@
               } });
           }
           const value = { state: 'rolled_back', currentVersion: transaction.sourceVersion,
-            ...projection.transactionDetails('rolled_back', transaction),
             transactionId: transaction.id, recoveryPending: false, cancelRequested: false,
             code: transaction.reasonCode || 'update_rolled_back', message: 'The previous version has been restored.'
           };
@@ -772,7 +759,7 @@
             : await setRecoveredTerminalState(value, recoveryOptions);
           runtimeStatus = null;
           if (userRestore) {
-            try { await requireReloadSafePoint(transaction.sourceVersion); } catch (_error) { return restored; }
+            try { await requireReloadSafePoint(); } catch (_error) { return restored; }
           }
           if (recoveryOwner.generation !== operationGeneration) return getUpdateState();
           setTimeout(() => chrome.runtime.reload(), 0);
@@ -823,11 +810,11 @@
     return enqueueStateWrite(async () => {
       const [state, consent] = await Promise.all([getUpdateState(), getConsentState()]);
       if (activeOperation || cancellationPromise || !matchesRecoveryOwner(owner, state, consent)) return false;
-      const reconciled = projection.reconcile(state, status.transaction, {
+      const reconciled = root.CodexOverleafManagedUpdateProjection.reconcile(state, status.transaction, {
         currentVersion: currentVersion(), consent, authorization: status.authorization
       });
       if (reconciled.action !== 'reload_tabs') return false;
-      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: { ...reconciled.state, ...reminderFields(consent) } });
+      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: reconciled.state });
       return true;
     });
   }
@@ -860,9 +847,8 @@
       // Invalidate older awaits before yielding to storage, including recovery
       // responses that describe this same retired transaction.
       operationGeneration += 1;
-      const cleared = policy.normalizeConsentState({});
-      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: { ...next, ...reminderFields(cleared) },
-        [CONSENT_STATE_KEY]: cleared, [UPDATE_RELOAD_TABS_KEY]: [] });
+      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: next,
+        [CONSENT_STATE_KEY]: policy.normalizeConsentState({}), [UPDATE_RELOAD_TABS_KEY]: [] });
       runtimeStatus = null;
       return next;
     });
@@ -886,9 +872,7 @@
   }
 
   async function getView() {
-    const stored = await chrome.storage.local.get([UPDATE_STATE_KEY, CONSENT_STATE_KEY, MANUAL_RELOAD_TABS_KEY]);
-    let state = normalizeStoredUpdate(stored[UPDATE_STATE_KEY]);
-    const consent = policy.normalizeConsentState(stored[CONSENT_STATE_KEY]);
+    let [state, consent] = await Promise.all([getUpdateState(), getConsentState()]);
     const busy = state.state === 'checking' || policy.isExecutionState(state.state) || consent.authorizationId || state.cancelRequested;
     const runtime = busy ? { state: 'transaction_active' } : await readRuntimeStatus();
     if (!state.recoveryPending && !state.cancelRequested && runtime.state === 'aligned' && ['failed', 'rolled_back'].includes(state.state) &&
@@ -900,18 +884,6 @@
       currentVersion: currentVersion(),
       now: Date.now()
     });
-    // The fixed Bootstrap writes a fresh committed receipt without a transaction
-    // ID. Decorate it on the first view after confirm, before startup discovery
-    // can replace it. Never use this match to settle a transaction or reload.
-    const fields = reminderFields(consent);
-    if (state.state === 'committed' && !state.transactionId && !state.operationId
-      && !state.recoveryPending && !state.committedAt && !revocation.hasPending(consent)
-      && runtime.state === 'aligned' && confirmedUpdate?.version === state.currentVersion
-      && state.latestVersion === state.currentVersion && confirmedUpdate.details.committedAt <= state.lastCheckedAt) {
-      Object.assign(fields, confirmedUpdate.details);
-    }
-    // The consent policy intentionally only projects its own allowlist.
-    Object.assign(view.state, projection?.transactionDetails(state), fields);
     view.runtime = runtime;
     // Native decides availability: a committed pair with its source still on
     // disk, or any unsettled installation that recovery must finish anyway.
@@ -919,45 +891,20 @@
       && (runtime.rollbackAvailable?.sourceVersion || (state.recoveryPending && state.transactionId))
       ? { version: runtime.rollbackAvailable?.sourceVersion || '' } : null;
     view.actions = { ...view.actions, restorePrevious: Boolean(view.restorePrevious) };
-    const pending = stored[MANUAL_RELOAD_TABS_KEY];
+    const pending = (await chrome.storage.local.get(MANUAL_RELOAD_TABS_KEY))?.[MANUAL_RELOAD_TABS_KEY];
     const pagesPending = runtime.state === 'aligned' && pending?.targetVersion === runtime.installedVersion && pending.tabIds?.length;
     if (!state.recoveryPending && (runtime.state === 'reload_required' || pagesPending)) {
-      const wait = runtimeReloadWait?.version === runtime.installedVersion ? runtimeReloadWait : null;
       view.showPanel = true;
-      view.state = { ...view.state, state: pagesPending ? 'reload_tabs_required' : 'reload_required',
+      view.state = { ...state, state: pagesPending ? 'reload_tabs_required' : 'reload_required',
         currentVersion: runtime.extensionVersion, latestVersion: runtime.installedVersion,
-        blocker: wait?.blockers[0] || '', blockers: wait?.blockers || [],
-        code: 'update_reload_required', message: wait?.message || '' };
+        blocker: runtimeReloadBlockers[0] || '', blockers: runtimeReloadBlockers,
+        code: 'update_reload_required', message: runtimeReloadMessage };
       view.badge = { text: 'UP', color: '#3578bd' };
     }
-    await syncViewFields(stored, fields, view.state).catch(() => {});
-    return view;
-  }
-
-  function reminderFields(consent) {
-    return { nextCheckAt: nextCheckAt || 0, snoozedVersion: consent.snoozedVersion, snoozedUntil: consent.snoozedUntil };
-  }
-
-  // The popup watches the update key. Mirror view-only changes there without
-  // replacing the underlying transaction phase or its idle blockers.
-  async function syncViewFields(stored, fields, visible) {
-    const state = stored[UPDATE_STATE_KEY];
-    if (!state || nextCheckAt === undefined) return;
-    const reload = ['reload_required', 'reload_tabs_required'].includes(visible.state)
-      ? { state: visible.state, latestVersion: visible.latestVersion, blockers: visible.blockers } : null;
-    const previous = state.runtimeReload;
-    if (Object.keys(fields).every(key => state[key] === fields[key])
-      && previous?.state === reload?.state && previous?.latestVersion === reload?.latestVersion
-      && JSON.stringify(previous?.blockers) === JSON.stringify(reload?.blockers)) return;
-    await enqueueStateWrite(async () => {
-      const keys = [UPDATE_STATE_KEY, CONSENT_STATE_KEY, MANUAL_RELOAD_TABS_KEY];
-      const latest = await chrome.storage.local.get(keys);
-      if (nextCheckAt !== fields.nextCheckAt || keys.some(key => JSON.stringify(latest[key]) !== JSON.stringify(stored[key]))) return;
-      const next = { ...state, ...fields };
-      if (reload) next.runtimeReload = reload;
-      else delete next.runtimeReload;
-      await chrome.storage.local.set({ [UPDATE_STATE_KEY]: next });
+    Object.assign(view.state, root.CodexOverleafManagedUpdateProjection?.transactionViewFields(state, viewTransaction), {
+      snoozedVersion: consent.snoozedVersion, snoozedUntil: consent.snoozedUntil
     });
+    return view;
   }
 
   async function readRuntimeStatus(force = false) {
@@ -970,17 +917,12 @@
       runtimeStatus = { ...root.CodexOverleafUpdateRuntimeIdentity.inspectInstalledRuntime(status, {
         extensionVersion: chrome.runtime.getManifest().version, runtimeVersion: currentVersion()
       }), rollbackAvailable: status.rollbackAvailable || null };
-      const transaction = status.transaction;
-      confirmedUpdate = transaction?.state === 'committed' && transaction.targetVersion === status.activeVersion
-        && authorizationSettled(status.authorization)
-        ? { version: transaction.targetVersion, details: projection.transactionDetails('committed', transaction) }
-        : null;
       return runtimeStatus;
     }).catch(() => ({ state: 'unknown' })).finally(() => { runtimeStatusRead = null; });
     return runtimeStatusRead;
   }
 
-  async function requireReloadSafePoint(version) {
+  async function requireReloadSafePoint() {
     const tabs = await chrome.tabs.query({ url: OVERLEAF_MATCHES });
     const probes = await Promise.all(tabs.filter(isUsableEditorTab).map(tab => probeTabIdle(tab.id)));
     const nativeGate = await requestNative('update.canApply').then(result => ({ ok: true, result }))
@@ -988,13 +930,12 @@
     const blockers = root.CodexOverleafUpdateStatus?.collectBlockers(probes, nativeGate) || ['busy'];
     if (nativeBridge?.getPendingState?.().executionRequests > 0) blockers.push('background_execution_pending');
     if (blockers.length) {
-      const message = 'Reload is waiting for Overleaf to be saved and idle (' + blockers.join(', ') + ').';
-      const codes = policy.normalizeUpdateState({ blockers }).blockers;
-      runtimeReloadWait = { version, message, blockers: codes };
-      void publishView().catch(() => {});
-      throw Object.assign(codedError('update_reload_busy', message), { blockers: codes });
+      runtimeReloadMessage = 'Reload is waiting for Overleaf to be saved and idle (' + blockers.join(', ') + ').';
+      runtimeReloadBlockers = policy.normalizeUpdateState({ blockers }).blockers;
+      throw Object.assign(codedError('update_reload_busy', runtimeReloadMessage), { blockers: runtimeReloadBlockers });
     }
-    runtimeReloadWait = null;
+    runtimeReloadMessage = '';
+    runtimeReloadBlockers = [];
     return tabs.filter(tab => Number.isInteger(tab.id) && !tab.discarded && tab.status !== 'unloaded');
   }
 
@@ -1005,7 +946,7 @@
     const runtime = await readRuntimeStatus(true);
     if (runtime.state === 'aligned') { await finishManualRuntimeReload(); return getView(); }
     if (runtime.state !== 'reload_required') throw codedError('update_reload_unavailable', 'No verified installed update is awaiting reload.');
-    const tabs = await requireReloadSafePoint(runtime.installedVersion);
+    const tabs = await requireReloadSafePoint();
     await chrome.storage.local.set({ [MANUAL_RELOAD_TABS_KEY]: {
       targetVersion: runtime.installedVersion, tabIds: tabs.map(tab => tab.id)
     } });
@@ -1033,12 +974,11 @@
       }
       // Page refresh happens after restoration, so it waits for the same saved
       // and idle point as a reload of an installed update.
-      const tabs = await requireReloadSafePoint(transaction.targetVersion);
+      const tabs = await requireReloadSafePoint();
       assertOperation(operation);
       const generation = operation.generation;
       clearIdleRetryTimer();
       await setUpdateState({ state: 'rolling_back', transactionId: transaction.id,
-        ...projection.transactionDetails('rolling_back', transaction),
         currentVersion: transaction.targetVersion, latestVersion: transaction.targetVersion,
         recoveryPending: false, cancelRequested: false, operationId: '', code: '', message: ''
       }, { observed: true, generation });
@@ -1070,7 +1010,6 @@
         throw error;
       }
       await setUpdateAndConsentState({ state: 'rolled_back', transactionId: transaction.id,
-        ...projection.transactionDetails('rolled_back', transaction),
         currentVersion: transaction.sourceVersion, latestVersion: transaction.targetVersion,
         recoveryPending: false, cancelRequested: false, blocker: '', blockers: [],
         postponeUntil: LEGACY_GUARD, etag: '', cooldownUntil: 0,
@@ -1080,7 +1019,7 @@
       runtimeStatus = null;
       // The disk restore is complete even if new work now prevents a reload.
       // Keep the existing Reload action available without attempting rollback again.
-      try { await requireReloadSafePoint(transaction.sourceVersion); } catch (_error) { return getView(); }
+      try { await requireReloadSafePoint(); } catch (_error) { return getView(); }
       assertOperation(operation);
       setTimeout(() => chrome.runtime.reload(), 0);
       return getView();
@@ -1094,7 +1033,7 @@
     const runtime = await readRuntimeStatus(true);
     if (runtime.state !== 'aligned' || runtime.installedVersion !== pending.targetVersion) return;
     let tabs;
-    try { tabs = await requireReloadSafePoint(runtime.installedVersion); } catch (_error) { return; }
+    try { tabs = await requireReloadSafePoint(); } catch (_error) { return; }
     const remaining = [];
     for (const tab of tabs.filter(tab => pending.tabIds.includes(tab.id))) {
       try { await chrome.tabs.reload(tab.id); } catch (_error) { remaining.push(tab.id); }
@@ -1130,22 +1069,18 @@
 
   async function getUpdateState() {
     const stored = await chrome.storage.local.get(UPDATE_STATE_KEY);
-    return normalizeStoredUpdate(stored?.[UPDATE_STATE_KEY]);
-  }
-
-  function normalizeStoredUpdate(value) {
-    return { ...policy.normalizeUpdateState(value, currentVersion()), ...projection?.transactionDetails(value) };
+    return policy.normalizeUpdateState(stored?.[UPDATE_STATE_KEY], currentVersion());
   }
 
   function setUpdateState(value, options = {}) {
     return enqueueStateWrite(async () => {
       assertWriteOwner(options);
-      const stored = await chrome.storage.local.get([UPDATE_STATE_KEY, CONSENT_STATE_KEY]);
+      const stored = await chrome.storage.local.get(options.recoveryOwner
+        ? [UPDATE_STATE_KEY, CONSENT_STATE_KEY] : UPDATE_STATE_KEY);
       assertWriteOwner(options);
-      const previous = normalizeStoredUpdate(stored?.[UPDATE_STATE_KEY]);
-      const consent = policy.normalizeConsentState(stored?.[CONSENT_STATE_KEY]);
-      assertRecoverySnapshot(options.recoveryOwner, previous, consent);
-      const next = { ...projectUpdateState(previous, value, options), ...reminderFields(consent) };
+      const previous = policy.normalizeUpdateState(stored?.[UPDATE_STATE_KEY], currentVersion());
+      assertRecoverySnapshot(options.recoveryOwner, previous, policy.normalizeConsentState(stored?.[CONSENT_STATE_KEY]));
+      const next = projectUpdateState(previous, value, options);
       await chrome.storage.local.set({ [UPDATE_STATE_KEY]: next });
       return next;
     });
@@ -1159,6 +1094,7 @@
       ...value,
       initiatedBy: value.initiatedBy || previous.initiatedBy
     };
+    const projection = root.CodexOverleafManagedUpdateProjection;
     let next;
     if (projection) {
       const transition = options.observed === true
@@ -1184,14 +1120,7 @@
     return enqueueStateWrite(async () => {
       assertWriteOwner(options);
       const next = policy.normalizeConsentState(value);
-      const stored = await chrome.storage.local.get(UPDATE_STATE_KEY);
-      assertWriteOwner(options);
-      const state = stored[UPDATE_STATE_KEY];
-      const changes = { [CONSENT_STATE_KEY]: next };
-      if (state && (state.snoozedVersion !== next.snoozedVersion || state.snoozedUntil !== next.snoozedUntil)) {
-        changes[UPDATE_STATE_KEY] = { ...state, ...reminderFields(next) };
-      }
-      await chrome.storage.local.set(changes);
+      await chrome.storage.local.set({ [CONSENT_STATE_KEY]: next });
       return next;
     });
   }
@@ -1202,10 +1131,10 @@
       assertWriteOwner(options);
       const stored = await chrome.storage.local.get([UPDATE_STATE_KEY, CONSENT_STATE_KEY]);
       assertWriteOwner(options);
-      const previous = normalizeStoredUpdate(stored?.[UPDATE_STATE_KEY]);
+      const previous = policy.normalizeUpdateState(stored?.[UPDATE_STATE_KEY], currentVersion());
       assertRecoverySnapshot(options.recoveryOwner, previous, policy.normalizeConsentState(stored?.[CONSENT_STATE_KEY]));
+      const updateState = projectUpdateState(previous, updateValue, options);
       const consentState = policy.normalizeConsentState(consentValue);
-      const updateState = { ...projectUpdateState(previous, updateValue, options), ...reminderFields(consentState) };
       await chrome.storage.local.set({ [UPDATE_STATE_KEY]: updateState, [CONSENT_STATE_KEY]: consentState });
       return { updateState, consentState };
     });
@@ -1224,6 +1153,8 @@
         response?.error?.message || 'Native Host update request failed.'
       );
     }
+    // Reuse existing status replies for display only. No view fields enter storage.
+    if (method === 'update.status') viewTransaction = response.result?.transaction || null;
     return response.result || {};
   }
 
@@ -1325,8 +1256,10 @@
   }
 
   function safeError(error) {
-    return { code: safeCode(error), message: safeMessage(error),
-      ...(error?.code === 'update_reload_busy' && error.blockers ? { blockers: error.blockers } : {}) };
+    if (error?.code === 'update_reload_busy' && error.blockers) {
+      return { code: error.code, message: safeMessage(error), blockers: error.blockers };
+    }
+    return { code: safeCode(error), message: safeMessage(error) };
   }
 
   function safeCode(error) {

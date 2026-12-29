@@ -8,7 +8,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const vm = require('node:vm');
-const { event } = require('./_helpers/sharedSessionServiceHarness');
+const { deferred, event } = require('./_helpers/sharedSessionServiceHarness');
 const { loadWithDependencies } = require('./helpers/managedUpdateFixture');
 const trust = require('../native-host/src/updateTrust');
 
@@ -42,11 +42,7 @@ function worker(data, requestNative) {
         Object.assign(data, structuredClone(values));
         if (Object.keys(changes).length) chrome.storage.onChanged.emit(changes, 'local');
       },
-      async remove(key) {
-        const oldValue = data[key];
-        delete data[key];
-        if (oldValue !== undefined) chrome.storage.onChanged.emit({ [key]: { oldValue } }, 'local');
-      }
+      async remove(key) { delete data[key]; }
     }, onChanged: event(), session: { async get(key) { return { [key]: true }; }, async set() {} } },
     alarms: { onAlarm: event(), create() {}, async clear() {} },
     tabs: { async query() { return []; } },
@@ -299,184 +295,260 @@ test('startup terminal cleanup preserves an independently live grant', async sce
   assert.equal(calls.find(call => call.method === 'update.revoke').params.authorizationId, originalId);
 });
 
-test('startup retains the matching commit across a restart and releases its refresh list', async scenario => {
+test('startup projects a matching commit and a replacement worker can read its Native evidence again', async scenario => {
   const transactionId = crypto.randomUUID();
   const committedAt = Date.now() - 1000;
-  const { data } = await coordinator(scenario, { interruptedHours: 1, settled: true,
-    journal: { id: transactionId, createdAt: new Date(committedAt - 1000).toISOString(),
-      confirmedAt: new Date(committedAt).toISOString() },
+  const journal = { id: transactionId, createdAt: new Date(committedAt - 1000).toISOString(),
+    confirmedAt: new Date(committedAt).toISOString() };
+  const { data, send } = await coordinator(scenario, { interruptedHours: 1, settled: true, journal,
     state: { state: 'awaiting_health', transactionId, latestVersion: currentVersion, deadlineAt: Date.now() + 60000 } });
   assert.equal(data[updateKey].state, 'committed');
-  assert.equal(data[updateKey].fromVersion, '2.7.6');
-  assert.equal(data[updateKey].committedAt, committedAt);
   assert.equal(data[consentKey].authorizationId, '');
   assert.equal(data[tabsKey], undefined);
-
-  // The replacement worker cannot consult Native. Only the storage receipt remains.
-  const { send } = worker(structuredClone(data), async () => ({ ok: false }));
+  const restarted = worker(structuredClone(data), async () => ({ ok: true, result: {
+    transaction: { ...journal, state: 'committed', sourceVersion: '2.7.6', targetVersion: currentVersion } } }));
   await nextTurn();
-  const view = (await send('get-state', 'chrome-extension://extension/bootstrap/popup.html')).result;
-  assert.equal(view.state.fromVersion, '2.7.6');
-  assert.equal(view.state.committedAt, committedAt);
+  for (const request of [send, restarted.send]) {
+    const view = (await request('get-state', 'chrome-extension://extension/bootstrap/popup.html')).result;
+    assert.equal(view.state.fromVersion, '2.7.6');
+    assert.equal(view.state.committedAt, committedAt);
+  }
+  assert.equal(data[updateKey].fromVersion, undefined);
+  assert.equal(data[updateKey].committedAt, undefined);
   const dismissed = (await send('dismiss')).result.state;
   assert.equal(dismissed.state, 'idle');
   assert.equal(dismissed.committedAt, undefined);
   assert.equal(dismissed.fromVersion, undefined);
 });
 
-test('a legacy committed record stays usable without fabricated evidence or an alarm', async () => {
-  const { send } = worker({ [updateKey]: { state: 'committed', currentVersion, latestVersion: currentVersion,
-    lastCheckedAt: Date.now() } }, async () => ({ ok: false }));
+test('an ID-less or unrelated committed receipt never borrows Native evidence by version', async scenario => {
+  for (const transactionId of ['', crypto.randomUUID()]) {
+    const { data, send } = await coordinator(scenario, { journal: { confirmedAt: new Date(Date.now() - 1000).toISOString() },
+      state: { state: 'committed', latestVersion: currentVersion, transactionId, operationId: '' } });
+    const view = (await send('get-state')).result;
+    assert.equal(view.state.state, 'committed');
+    assert.equal(view.actions.check, true);
+    assert.equal(view.state.fromVersion, undefined);
+    assert.equal(view.state.committedAt, undefined);
+    assert.equal(view.state.nextCheckAt, 0);
+    assert.deepEqual(data[tabsKey], [4]);
+  }
+});
+
+test('a new commit cannot inherit another transaction’s time or turn malformed confirmations into dates', async scenario => {
+  const firstTime = Date.now() - 60000;
+  const times = [];
+  for (const confirmedAt of [undefined, 0, '0', '2026-02-30T00:00:00.000Z']) {
+    const id = crypto.randomUUID();
+    const { send, data } = await coordinator(scenario, {
+      state: { state: 'committed', latestVersion: currentVersion, lastCheckedAt: firstTime, transactionId: crypto.randomUUID(),
+        fromVersion: '2.7.4', committedAt: firstTime },
+      journal: { id, createdAt: new Date(firstTime + 1000).toISOString(), confirmedAt }
+    });
+    const view = (await send('get-state')).result;
+    assert.equal(view.state.transactionId, id);
+    assert.notEqual(view.state.fromVersion, '2.7.4');
+    times.push(view.state.committedAt, data[updateKey].committedAt);
+  }
+  assert.deepEqual(times.filter(value => value !== undefined), []);
+});
+
+test('an automatic check keeps its operation while discovery is pending, even if status would answer late', async () => {
+  const status = deferred(), discovery = deferred(), calls = [];
+  let started = false;
+  const { chrome, data } = worker({ [updateKey]: { state: 'failed', currentVersion, latestVersion: currentVersion,
+    operationId: 'previous', postponeUntil: Number.MAX_SAFE_INTEGER } }, async ({ method, params }) => {
+    if (!started) return { ok: false };
+    calls.push({ method, params });
+    if (method === 'update.status') return status.promise;
+    if (method === 'update.check') return discovery.promise;
+    return { ok: true, result: {} };
+  });
   await nextTurn();
-  const view = (await send('get-state')).result;
-  assert.equal(view.state.state, 'committed');
-  assert.equal(view.actions.check, true);
-  assert.equal(view.state.fromVersion, undefined);
-  assert.equal(view.state.committedAt, undefined);
-  assert.equal(view.state.nextCheckAt, 0);
-  assert.equal((await send('dismiss')).result.state.state, 'idle');
+  started = true;
+  chrome.alarms.onAlarm.emit({ name: checkAlarm });
+  await nextTurn();
+  const check = calls.find(call => call.method === 'update.check');
+  assert.ok(check);
+  assert.equal(data[updateKey].state, 'checking');
+  status.resolve({ ok: true, result: { managed: true, activeVersion: currentVersion, runtimeVersion: currentVersion,
+    installedAligned: true, transaction: null } });
+  await nextTurn();
+  const pending = data[updateKey];
+  discovery.resolve({ ok: true, result: { available: true, currentVersion, latestVersion: targetVersion } });
+  await nextTurn();
+  assert.equal(pending.state, 'checking');
+  assert.equal(pending.operationId, check.params.operationId);
+  assert.equal(data[updateKey].state, 'update_available');
+  assert.equal(data[updateKey].operationId, check.params.operationId);
+  assert.equal(calls.some(call => call.method === 'update.cancel'), false);
 });
 
-test('a fixed Bootstrap receipt gains Native confirmation details without settling or refreshing again', async scenario => {
-  const committedAt = Date.now() - 1000;
-  const { data, send } = await coordinator(scenario, { journal: { confirmedAt: new Date(committedAt).toISOString() },
-    state: { state: 'committed', latestVersion: currentVersion, transactionId: '', operationId: '' } });
-  const view = (await send('get-state')).result;
-  assert.equal(view.state.fromVersion, '2.7.6');
-  assert.equal(view.state.committedAt, committedAt);
-  assert.equal(data[updateKey].committedAt, committedAt);
-  assert.equal(data[updateKey].transactionId, '');
-  assert.deepEqual(data[tabsKey], [4]);
+test('startup reconciliation to staged survives a delayed write of an earlier health snapshot', async () => {
+  const transactionId = crypto.randomUUID(), held = deferred();
+  const { chrome, data, writes } = worker({ [updateKey]: { state: 'awaiting_health', currentVersion, latestVersion: targetVersion,
+    transactionId, deadlineAt: Date.now() + 60000, postponeUntil: Number.MAX_SAFE_INTEGER } }, async () => ({
+    ok: true, result: { transaction: { id: transactionId, state: 'staged', sourceVersion: currentVersion, targetVersion } }
+  }));
+  const write = chrome.storage.local.set;
+  chrome.storage.local.set = async values => {
+    if (values[updateKey]?.state === 'awaiting_health') await held.promise;
+    return write(values);
+  };
+  await until(() => data[updateKey].state === 'staged');
+  held.resolve();
+  await nextTurn();
+  assert.equal(data[updateKey].state, 'staged');
+  assert.equal(data[updateKey].transactionId, transactionId);
+  assert.deepEqual(writes.filter(value => value[updateKey]).map(value => value[updateKey].state), ['staged']);
 });
 
-test('Restore previous publishes both ends of the same transaction before and after readback', async scenario => {
+async function restorePrevious({ fireAlarm }) {
   const sourceVersion = '2.7.6';
-  const transaction = { id: crypto.randomUUID(), state: 'committed', sourceVersion, targetVersion: currentVersion,
-    confirmedAt: new Date().toISOString() };
+  const transaction = { id: crypto.randomUUID(), state: 'committed', sourceVersion, targetVersion: currentVersion };
   const restoredPair = { extensionVersion: sourceVersion, nativeVersion: sourceVersion,
     extensionSha256: 'a'.repeat(64), nativeSha256: 'b'.repeat(64) };
-  const { send, chrome, writes, data } = await coordinator(scenario, {
-    state: { state: 'committed', latestVersion: currentVersion, transactionId: transaction.id },
-    simulate({ method, params }) {
-      if (method === 'update.status') {
-        const restored = transaction.state === 'rolled_back';
-        return { ok: true, result: { managed: true, installedAligned: true, runtimeVersion: currentVersion,
-          activeVersion: restored ? sourceVersion : currentVersion, transaction: { ...transaction }, authorization: null,
-          ...(restored ? { restoredPair } : { rollbackAvailable: { transactionId: transaction.id, sourceVersion } }) } };
-      }
-      if (method === 'update.canApply') return { ok: true, result: { idle: true } };
-      if (method === 'update.rollback') {
-        Object.assign(transaction, { state: 'rolled_back', reasonCode: params.reasonCode });
-        return { ok: true, result: { transactionId: params.transactionId, state: transaction.state, version: sourceVersion, restoredPair } };
-      }
+  const initial = deferred(), extra = deferred(), rollback = deferred();
+  let restoring = false, readsBeforeRollback = 0, rolling = false;
+  const { chrome, send, data } = worker({ [updateKey]: { state: 'committed', transactionId: transaction.id,
+    currentVersion, latestVersion: currentVersion, postponeUntil: Number.MAX_SAFE_INTEGER } }, async ({ method }) => {
+    if (!restoring) return { ok: false };
+    if (method === 'update.status') {
+      if (transaction.state === 'committed') return ++readsBeforeRollback === 1 ? initial.promise : extra.promise;
+      return { ok: true, result: { managed: true, installedAligned: true, runtimeVersion: currentVersion,
+        activeVersion: sourceVersion, transaction: { ...transaction }, restoredPair } };
     }
+    if (method === 'update.canApply') return { ok: true, result: { idle: true } };
+    if (method === 'update.rollback') {
+      rolling = true;
+      await rollback.promise;
+      transaction.state = 'rolled_back';
+      return { ok: true, result: { transactionId: transaction.id, state: transaction.state, version: sourceVersion, restoredPair } };
+    }
+    return { ok: true, result: { currentVersion } };
   });
+  await nextTurn();
   openIdleTabs(chrome, [editorTab]);
-  const result = await send('rollback');
-  assert.equal(result.ok, true, result.error?.message);
-  for (const phase of ['rolling_back', 'rolled_back']) {
-    const state = writes.find(values => values[updateKey]?.state === phase)?.[updateKey];
-    assert.equal(state?.fromVersion, currentVersion);
-    assert.equal(state.restoreVersion, sourceVersion);
-    assert.equal(state.committedAt, undefined);
-    assert.equal(state.currentVersion, phase === 'rolling_back' ? currentVersion : sourceVersion);
-    assert.equal(state.latestVersion, currentVersion);
-  }
-  assert.equal(data[updateKey].snoozedVersion, currentVersion);
-  assert.equal(data[updateKey].snoozedUntil, data[consentKey].snoozedUntil);
-  assert.equal(result.result.state.restoreVersion, sourceVersion);
+  restoring = true;
+  const result = send('rollback');
+  await until(() => readsBeforeRollback === 1);
+  if (fireAlarm) chrome.alarms.onAlarm.emit({ name: checkAlarm });
+  await nextTurn();
+  initial.resolve({ ok: true, result: { transaction: { ...transaction },
+    rollbackAvailable: { transactionId: transaction.id, sourceVersion } } });
+  await nextTurn();
+  const pending = rolling && (await send('get-state')).result.state;
+  rollback.resolve();
+  extra.resolve({ ok: false });
+  const restored = await result;
+  assert.equal(restored.ok, true, restored.error?.code);
+  return { pending, restored: restored.result.state, data, sourceVersion, readsBeforeRollback };
+}
+
+test('a check alarm during Restore previous adds no status request to the execution gate', async () => {
+  const { pending, readsBeforeRollback } = await restorePrevious({ fireAlarm: true });
+  assert.equal(readsBeforeRollback, 1);
+  assert.equal(pending.state, 'rolling_back');
+  assert.equal(pending.currentVersion, currentVersion);
 });
 
-test('the scheduled check and consent pause reach storage, panel and popup, including a skipped alarm', async () => {
+test('both rollback views identify the version being left and the version being restored', async () => {
+  const { pending, restored, data, sourceVersion } = await restorePrevious({ fireAlarm: false });
+  assert.equal(data[updateKey].state, 'rolled_back');
+  assert.equal(data[updateKey].restoreVersion, undefined);
+  for (const state of [pending, restored]) {
+    assert.equal(state.fromVersion, currentVersion);
+    assert.equal(state.restoreVersion, sourceVersion);
+    assert.equal(state.committedAt, undefined);
+  }
+});
+
+for (const state of ['committed', 'awaiting_health']) {
+  test(`view reads leave legacy ${state} consent and deadlines unchanged`, async () => {
+    const data = { [updateKey]: { state, currentVersion, latestVersion: currentVersion, postponeUntil: Number.MAX_SAFE_INTEGER },
+      [consentKey]: state === 'committed' ? { authorizedVersion: currentVersion, authorizationId: crypto.randomUUID() } : {} };
+    const original = structuredClone(data);
+    let changed = false;
+    const { chrome, send, writes } = worker(data, async () => changed && state === 'committed'
+      ? { ok: true, result: { authorization: null } } : { ok: false });
+    chrome.storage.onChanged.addListener(() => { changed = true; });
+    await nextTurn();
+    const view = (await send('get-state')).result;
+    await nextTurn();
+    assert.equal(view.state.state, state);
+    assert.deepEqual(data, original);
+    assert.deepEqual(writes, []);
+  });
+}
+
+test('explicit state reads sample the check alarm and the existing reminder pause without writing either key', async () => {
   let scheduledTime = Date.now() + 43000;
-  const { chrome, send, data } = worker({ [updateKey]: { state: 'manual_install_required',
+  const { chrome, send, data, writes } = worker({ [updateKey]: { state: 'manual_install_required',
     currentVersion, latestVersion: targetVersion, postponeUntil: Number.MAX_SAFE_INTEGER } }, async () => ({ ok: false }));
-  chrome.alarms.get = async name => name === checkAlarm ? { name, scheduledTime } : undefined;
-  const notices = [];
-  chrome.tabs.query = async () => [editorTab];
-  chrome.tabs.sendMessage = async (_id, message) => { if (message.view) notices.push(message.view.state); };
+  const reads = [];
+  chrome.alarms.get = async name => { reads.push(name); return { name, scheduledTime }; };
   await nextTurn();
   const later = (await send('later')).result;
   assert.equal(later.snoozed, true);
   assert.ok(later.state.snoozedUntil > Date.now());
-  const popup = (await send('get-state', chrome.runtime.getURL('bootstrap/popup.html'))).result;
-  await until(() => notices.some(state => state.snoozedUntil === later.state.snoozedUntil));
-  for (const state of [data[updateKey], later.state, popup.state, notices.at(-1)]) {
-    assert.equal(state.snoozedVersion, targetVersion);
-    assert.equal(state.snoozedUntil, data[consentKey].snoozedUntil);
-    assert.equal(state.nextCheckAt, scheduledTime);
+  assert.deepEqual(reads, []);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(Object.keys(writes[0]), [consentKey]);
+  for (const url of [undefined, chrome.runtime.getURL('bootstrap/popup.html')]) {
+    const view = (await send('get-state', url)).result;
+    assert.equal(view.state.snoozedVersion, targetVersion);
+    assert.equal(view.state.snoozedUntil, data[consentKey].snoozedUntil);
+    assert.equal(view.state.nextCheckAt, scheduledTime);
+    scheduledTime += 86000000;
   }
-  await chrome.storage.local.set({ [updateKey]: { ...data[updateKey], state: 'waiting_for_idle' } });
-  scheduledTime += 86000000;
-  chrome.alarms.onAlarm.emit({ name: checkAlarm });
-  await until(() => data[updateKey].nextCheckAt === scheduledTime && notices.at(-1)?.nextCheckAt === scheduledTime);
-  assert.equal(data[updateKey].state, 'waiting_for_idle');
-  assert.equal((await send('get-state')).result.state.nextCheckAt, scheduledTime);
+  assert.deepEqual(reads, [checkAlarm, checkAlarm]);
+  chrome.alarms.get = async () => { throw new Error('Unavailable'); };
+  assert.equal((await send('get-state')).result.state.nextCheckAt, 0);
+  assert.equal(writes.length, 1);
 });
 
-test('reload blockers reach the error, the panel and storage observers and clear on successful retry', async () => {
+test('reload blockers appear on the error and the next view and clear on successful retry', async () => {
   let busy = true;
-  const { chrome, send, data } = worker({ [updateKey]: { state: 'idle', currentVersion } }, async ({ method }) => {
+  const { chrome, send, data, writes } = worker({ [updateKey]: { state: 'idle', currentVersion,
+    postponeUntil: Number.MAX_SAFE_INTEGER } }, async ({ method }) => {
     if (method === 'update.status') return { ok: true, result: { managed: true, installedAligned: true,
       activeVersion: targetVersion, runtimeVersion: targetVersion, transaction: null } };
     return { ok: true, result: { idle: !busy, blockers: busy ? ['native_run_active'] : [] } };
   });
-  const notices = [], changes = [];
   chrome.tabs.query = async () => [editorTab];
-  chrome.tabs.sendMessage = async (_id, message) => {
-    if (message.view) notices.push(message.view.state);
-    return { idle: !busy, blockers: busy ? ['save_state_not_stable'] : [] };
-  };
-  chrome.storage.onChanged.addListener(change => {
-    if (change[updateKey]) changes.push(change[updateKey].newValue);
-  });
+  chrome.tabs.sendMessage = async () => ({ idle: !busy, blockers: busy ? ['save_state_not_stable'] : [] });
   await nextTurn();
+  const before = structuredClone(writes);
   const blocked = await send('reload');
   const blockers = ['save_state_not_stable', 'native_run_active'];
   assert.equal(blocked.error?.code, 'update_reload_busy');
   assert.deepEqual([...blocked.error.blockers], blockers);
-  await until(() => changes.some(state => state.runtimeReload?.blockers.length) && notices.at(-1)?.blockers.length);
-  const popup = (await send('get-state', chrome.runtime.getURL('bootstrap/popup.html'))).result;
-  for (const state of [popup.state, notices.at(-1)]) {
-    assert.equal(state.state, 'reload_required');
-    assert.equal(state.code, 'update_reload_required');
-    assert.deepEqual([...state.blockers], blockers);
-    assert.equal(state.blocker, blockers[0]);
-    assert.equal(state.message, blocked.error.message);
-  }
-  assert.equal(data[updateKey].state, 'idle');
-  assert.deepEqual(data[updateKey].runtimeReload.blockers, blockers);
+  const state = (await send('get-state', chrome.runtime.getURL('bootstrap/popup.html'))).result.state;
+  assert.equal(state.state, 'reload_required');
+  assert.equal(state.code, 'update_reload_required');
+  assert.deepEqual([...state.blockers], blockers);
+  assert.equal(state.blocker, blockers[0]);
+  assert.equal(state.message, blocked.error.message);
+  assert.deepEqual(writes, before);
   busy = false;
   const retried = (await send('reload')).result;
   assert.equal(retried.state.blockers.length, 0);
   assert.equal(retried.state.message, '');
-  assert.equal(data[updateKey].runtimeReload.blockers.length, 0);
   assert.deepEqual(data[manualTabsKey].tabIds, [editorTab.id]);
 });
 
-test('finishing a pending tab refresh clears the popup and panel without a transaction change', async () => {
-  let idle = false;
-  const { chrome, send, data } = worker({ [updateKey]: { state: 'idle', currentVersion },
+test('a pending tab refresh exposes its blockers without changing the installation state', async () => {
+  const { send, data } = worker({ [updateKey]: { state: 'idle', currentVersion },
     [manualTabsKey]: { targetVersion: currentVersion, tabIds: [editorTab.id] } }, async ({ method }) => ({
     ok: true, result: method === 'update.status' ? { managed: true, installedAligned: true,
-      activeVersion: currentVersion, runtimeVersion: currentVersion } : { idle }
+      activeVersion: currentVersion, runtimeVersion: currentVersion } : { idle: false, blockers: ['native_project_locked'] }
   }));
-  const notices = [], refreshed = [];
-  chrome.tabs.query = async () => [editorTab];
-  chrome.tabs.sendMessage = async (_id, message) => {
-    if (message.view) notices.push(message.view.state.state);
-    return { idle };
-  };
-  chrome.tabs.reload = async id => { refreshed.push(id); };
-  await until(() => data[updateKey].runtimeReload?.state === 'reload_tabs_required'
-    && notices.includes('reload_tabs_required'));
-  idle = true;
-  assert.equal((await send('reload')).result.state.state, 'idle');
-  await until(() => notices.at(-1) === 'idle');
-  assert.deepEqual(refreshed, [editorTab.id]);
-  assert.equal(data[manualTabsKey], undefined);
-  assert.equal(data[updateKey].runtimeReload, undefined);
+  await nextTurn();
+  const view = (await send('get-state')).result;
+  assert.equal(view.state.state, 'reload_tabs_required');
+  assert.deepEqual([...view.state.blockers], ['native_project_locked']);
   assert.equal(data[updateKey].state, 'idle');
+  assert.equal(data[updateKey].runtimeReload, undefined);
 });
 
 for (const settled of [false, true]) {
