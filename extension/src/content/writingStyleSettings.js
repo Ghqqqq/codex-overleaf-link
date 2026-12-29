@@ -4,6 +4,17 @@
 })(typeof globalThis !== 'undefined' ? globalThis : window, function (Shared) {
   'use strict';
   const CHANGE_KEY = 'codex-overleaf-writing-style-changed-v1';
+  const BLOCKED_TOAST_KEY = 'writing-style-blocked';
+  // Older Native hosts name a "General" settings page; match their text as well.
+  const CHANGED_MESSAGES = new Set([
+    'The saved writing skill changed. Rebuild it in General settings.',
+    'The saved writing skill changed. Rebuild it in Settings → Writing.',
+    'Writing-style asset integrity changed.'
+  ]);
+  const SNAPSHOT_INVALID_MESSAGES = new Set([
+    'The selected writing skill is unavailable. Reopen General settings.',
+    'The selected writing skill is unavailable. Reopen Settings → Writing.'
+  ]);
   const LIMITS = Shared.REFERENCE_LIMITS;
   const MAX_SOURCES = LIMITS.maxSources;
 
@@ -14,7 +25,7 @@
     let message = '', messageTone = '', toggleBusy = false, pollTimer = null;
     let projects = [], projectLoaded = false, projectLoading = false, projectError = '';
     let pickerOpen = false, query = '', filter = 'all';
-    let activeGeneration = null, cancelling = false;
+    let activeGeneration = null, cancelling = false, blockedNotice = '';
     let preview = null, previewBusy = false, previewFile = 'references/writing-style.md';
     const ownMessagePairs = new Map();
     const tx = (en, zh) => {
@@ -76,7 +87,8 @@
     function errorMessage(message, code) {
       // codex.run currently wraps style-build error codes as codex_run_failed.
       if (code === 'writing_style_busy' || message === 'Writing-style settings are being updated by another Native Host. Retry shortly.') return tx('Writing-style settings are being updated by another Native Host. Retry shortly.', '写作风格设置正在由另一个本地进程更新，请稍后重试。');
-      if (code === 'writing_style_changed' || message === 'The saved writing skill changed. Rebuild it in General settings.' || message === 'Writing-style asset integrity changed.') return tx(message || 'The saved writing skill changed. Rebuild it in General settings.', '写作风格资产不可用，请在常规设置中重新生成。');
+      if (code === 'writing_style_changed' || CHANGED_MESSAGES.has(message)) return tx('The saved writing style changed. Rebuild it in Settings → Writing.', '已保存的写作风格已变化，请在「设置 → 写作」中重新生成。');
+      if (code === 'writing_style_snapshot_invalid' || SNAPSHOT_INVALID_MESSAGES.has(message)) return tx('The selected writing style is unavailable. Reopen Settings → Writing.', '所选写作风格不可用，请重新打开「设置 → 写作」。');
       return message;
     }
     function alignScope() {
@@ -137,8 +149,37 @@
       if (!alignScope()) return null;
       if (!meta) throw new Error(tx('Writing-style settings are loading. Try again shortly.', '写作风格设置正在加载，请稍后再试。'));
       if (!desiredEnabled) return null;
-      if (!meta.ready) throw new Error(tx('Finish setting up the writing style in General, or turn it off.', '请在常规设置中完成写作风格设置，或关闭此功能。'));
-      return Shared.normalizeSnapshot(meta.snapshot);
+      if (!meta.ready) throw blockedSend(working() ? 'preparing' : 'incomplete');
+      try { return Shared.normalizeSnapshot(meta.snapshot); }
+      catch (error) { throw Object.assign(new Error(errorMessage(error.message, error.code)), { code: error.code }); }
+    }
+    // Sending stays blocked until the style is ready or turned off. A sticky toast
+    // keyed writing-style-blocked says why and opens Settings → Writing; the error
+    // (code writing_style_not_ready, notified) tells callers it was already shown.
+    function blockedSend(reason) {
+      const preparing = reason === 'preparing';
+      const text = preparing
+        ? tx('The writing style is still being prepared. Send again when it is ready, or turn it off in Settings → Writing.',
+          '写作风格仍在生成中。生成完成后再发送，或在「设置 → 写作」中将其关闭。')
+        : tx('The writing style is not set up yet. Finish it in Settings → Writing, or turn it off there.',
+          '写作风格尚未设置完成。请在「设置 → 写作」中完成设置，或在那里将其关闭。');
+      const notified = typeof deps.toast === 'function';
+      if (notified) {
+        blockedNotice = reason;
+        deps.toast(text, {
+          key: BLOCKED_TOAST_KEY, status: preparing ? 'warning' : 'failed', sticky: true,
+          title: tx('Message not sent', '消息未发送'),
+          action: typeof deps.openWritingSettings === 'function'
+            ? { label: tx('Open Settings → Writing', '打开「设置 → 写作」'), onClick: () => deps.openWritingSettings() }
+            : null
+        });
+      }
+      return Object.assign(new Error(text), { code: 'writing_style_not_ready', reason, notified });
+    }
+    function syncBlockedNotice() {
+      if (!blockedNotice || (desiredEnabled && meta && !meta.ready)) return;
+      blockedNotice = '';
+      deps.toast?.('', { key: BLOCKED_TOAST_KEY, dismiss: true });
     }
     function changed() { dirty = true; preview = null; message = ''; messageTone = ''; render(); }
     async function notify(target) {
@@ -532,6 +573,7 @@
       return document.activeElement === input;
     }
     function render() {
+      syncBlockedNotice();
       if (!host?.isConnected) return;
       alignScope();
       const focus = preserveFocus();

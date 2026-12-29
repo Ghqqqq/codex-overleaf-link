@@ -58,7 +58,7 @@ function readBundle(scope, version, bundleHash) {
 
 function readBundleAtRoot(scope, version, root, bundleHash) {
   const raw = fs.readFileSync(path.join(root, 'manifest.json'), 'utf8');
-  if (raw.length > 100000 || (bundleHash && sha(raw) !== bundleHash)) throw fail('writing_style_changed', 'The saved writing skill changed. Rebuild it in General settings.');
+  if (raw.length > 100000 || (bundleHash && sha(raw) !== bundleHash)) throw fail('writing_style_changed', 'The saved writing skill changed. Rebuild it in Settings → Writing.');
   const manifest = JSON.parse(raw);
   if (manifest.projectId !== scope.projectId || manifest.accountHash !== sha(scope.accountScopeId) || manifest.version !== version) {
     throw fail('writing_style_scope_invalid', 'The writing skill does not belong to this project and account.');
@@ -92,7 +92,7 @@ function get(params, env, isRequestActive) {
     try { bundle = readBundle(scope, state.version); }
     catch (error) {
       if (state.enabled === true || params.includePreview) throw error;
-      unavailable = 'The saved writing skill changed. Rebuild it in General settings.';
+      unavailable = 'The saved writing skill changed. Rebuild it in Settings → Writing.';
     }
   }
   const result = { enabled: state.enabled === true, ready: Boolean(bundle),

@@ -27,7 +27,7 @@
       }
       event.preventDefault();
       addFiles(files).catch(error => {
-        appendPlainLog(tx(`Attachment was not added: ${error.message}`, `附件没有添加：${error.message}`));
+        appendPlainLog(tx(`Attachment was not added: ${error.message}`, `附件没有添加：${error.message}`), attachmentErrorStatus(error));
       });
     }
 
@@ -58,7 +58,7 @@
       }
       event.preventDefault();
       addFiles(files).catch(error => {
-        appendPlainLog(tx(`Attachment was not added: ${error.message}`, `附件没有添加：${error.message}`));
+        appendPlainLog(tx(`Attachment was not added: ${error.message}`, `附件没有添加：${error.message}`), attachmentErrorStatus(error));
       });
     }
 
@@ -75,7 +75,7 @@
             appendPlainLog(tx(
               `Attachment limit reached (${maxAttachments}).`,
               `附件数量已达上限（${maxAttachments} 个）。`
-            ));
+            ), 'warning');
             break;
           }
           validateAttachmentFile(file);
@@ -84,7 +84,7 @@
             appendPlainLog(tx(
               `Attachment total limit reached (${formatFileSize(maxAttachmentTotalBytes)}). Remove attachments or use smaller files.`,
               `附件总大小已达上限（${formatFileSize(maxAttachmentTotalBytes)}）。请移除部分附件或使用更小的文件。`
-            ));
+            ), 'warning');
             continue;
           }
           attachmentRevision += 1;
@@ -207,16 +207,31 @@
       return attachments.reduce((total, attachment) => total + (Number(attachment.size) || 0), 0);
     }
 
+    // Validation errors carry an `attachment_` code: the user can fix them, so
+    // they show as warnings; anything else (for example a read error) failed.
     function validateAttachmentFile(file) {
-      if (!file || !normalizeAttachmentName(file.name)) {
-        throw new Error(tx('The selected attachment has no readable file name.', '选择的附件没有可读取的文件名。'));
+      const name = normalizeAttachmentName(file?.name);
+      if (!file || !name) {
+        throw attachmentError('attachment_name_missing', tx('The selected attachment has no readable file name.', '选择的附件没有可读取的文件名。'));
       }
       if (Number(file.size) <= 0) {
-        throw new Error(tx('Empty attachments are not supported.', '不支持空附件。'));
+        throw attachmentError('attachment_empty', tx(`"${name}" is empty. Empty attachments are not supported.`, `“${name}”是空文件，不支持空附件。`));
       }
       if (Number(file.size) > maxAttachmentBytes) {
-        throw new Error(tx('Selected attachment is too large.', '选择的附件太大。'));
+        const size = formatFileSize(file.size), limit = formatFileSize(maxAttachmentBytes);
+        throw attachmentError('attachment_too_large', tx(
+          `"${name}" is ${size}, over the ${limit} limit for one attachment.`,
+          `“${name}”大小为 ${size}，超过单个附件 ${limit} 的上限。`
+        ));
       }
+    }
+
+    function attachmentError(code, message) {
+      return Object.assign(new Error(message), { code });
+    }
+
+    function attachmentErrorStatus(error) {
+      return String(error?.code || '').startsWith('attachment_') ? 'warning' : 'failed';
     }
 
     function buildAttachmentPreviewData(file, dataUrl) {

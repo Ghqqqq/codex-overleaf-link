@@ -21,7 +21,7 @@
       || !/^[a-zA-Z0-9_-]{1,80}$/.test(value.projectId || '')
       || !/^[a-f0-9-]{36}$/i.test(value.version || '')
       || !/^[a-f0-9]{64}$/i.test(value.bundleHash || '')) {
-      const error = new Error('The selected writing skill is unavailable. Reopen General settings.');
+      const error = new Error('The selected writing skill is unavailable. Reopen Settings → Writing.');
       error.code = 'writing_style_snapshot_invalid';
       throw error;
     }
