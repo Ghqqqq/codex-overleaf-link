@@ -15,17 +15,24 @@ function configuredRecord(value) {
 function providerDiagnosticSecrets(launch, headers) {
   const custom = configuredRecord(launch.customHeaders);
   const configured = [];
+  const labeledHeaders = [];
   const shortQuery = [];
   const auth = String(launch.apiKeyHeaderName || '').trim().toLowerCase();
   const isAuth = name => (auth && name.trim().toLowerCase() === auth)
-    || /auth|api[-_]?key|token|secret|signature|password|cookie|session|credential/i.test(name);
+    || /auth|key|token|secret|signature|passphrase|password|cookie|session|credential|(?:pass|sig)(?:$|[-_.])/i.test(name);
   const credentials = [launch.apiKey];
   for (const [name, value] of Object.entries(custom)) {
-    if (isAuth(name)) credentials.push(value);
-    else if (typeof value === 'string') {
-      const trimmed = value.trim();
-      // Ordinary multi-word header labels can also occur in the explanation.
-      if (trimmed.length >= MIN_SETTING_LENGTH && !/^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed)) configured.push(value);
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const trimmed = value.trim();
+    const header = name.trim();
+    if (isAuth(header)) {
+      credentials.push(value);
+      if (header && trimmed.length < 4) labeledHeaders.push({ header, value });
+    } else if (header && /^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed)) {
+      // Keep ordinary phrases available for labeled and encoded matches.
+      labeledHeaders.push({ header, value, prose: true });
+    } else if (trimmed.length >= MIN_SETTING_LENGTH) {
+      configured.push(value);
     }
   }
   for (const [name, value] of headers || []) {
@@ -42,7 +49,7 @@ function providerDiagnosticSecrets(launch, headers) {
     if (trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
     else shortQuery.push([name.trim(), value]);
   }
-  return { credentials, configured, shortQuery };
+  return { credentials, configured, labeledHeaders, shortQuery };
 }
 
 function credentialVariants(credentials, stripScheme = true) {
@@ -103,12 +110,27 @@ function secretMatcher(text, folded, mark, compact = false) {
     }
     return offsets[index];
   }
-  return (value, whole = false, label = '') => {
-    const needle = label + foldCase(value);
-    for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + needle.length)) {
-      const end = at + needle.length;
+  return (value, { whole = false, header = '', query = '', exact = false } = {}) => {
+    const needle = foldCase(value);
+    const prefix = query ? foldCase(query) + '=' : '';
+    const anchor = header ? foldCase(header) : prefix + needle;
+    // A folded match may start before and overlap a real copy of the secret.
+    // Visit every start and let the original-text bitmap merge their spans.
+    for (let at = source.indexOf(anchor); at !== -1; at = source.indexOf(anchor, at + 1)) {
+      let start = at + prefix.length;
+      if (header) {
+        const after = at + anchor.length;
+        const separator = source.slice(after).match(/^["']?\s*[:=]\s*/);
+        if (!separator) continue;
+        start = after + separator[0].length;
+        if (!source.startsWith(needle, start) && /["']/.test(source.charAt(start))) start++;
+        if (!source.startsWith(needle, start)) continue;
+      }
+      const end = start + needle.length;
       if (whole && /[A-Za-z0-9_-]/.test(source.charAt(at - 1) + source.charAt(end))) continue;
-      mark(original(at + label.length), original(end - 1) + 1);
+      const from = original(start);
+      const to = original(end - 1) + 1;
+      if (!exact || text.slice(from, to) === value) mark(from, to);
     }
   };
 }
@@ -128,26 +150,36 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   }
   const folded = foldCase(text);
   const match = secretMatcher(text, folded, mark);
-  for (const token of credentialVariants(secrets?.configured || [], false)) match(token, true);
-  for (const [name, value] of secrets?.shortQuery || []) {
-    const label = foldCase(name) + '=';
+  for (const token of credentialVariants(secrets?.configured || [], false)) match(token, { whole: true });
+  for (const { header, value, prose } of secrets?.labeledHeaders || []) {
+    const trimmed = value.trim();
+    match(trimmed, { header, whole: true });
+    if (!prose) continue;
     for (const token of credentialVariants([value], false)) {
-      match(token, true, label);
+      // A JSON string can be identical to ordinary prose once unquoted.
+      match(token === value || token === trimmed ? JSON.stringify(token) : token);
     }
   }
+  for (const [query, value] of secrets?.shortQuery || []) {
+    for (const token of credentialVariants([value], false)) match(token, { whole: true, query });
+  }
 
-  // Only credentials can span whitespace inserted by a diagnostic.
+  // Only credentials can span inserted whitespace. Measure the folded form
+  // so expanding characters participate in overlap detection. Short codes
+  // like ID must not match inside words or in a different case in prose.
   let compact;
   for (const key of credentialVariants(credentials)) {
     const token = key.replace(/\s/g, '');
-    if (token.length >= 4) {
+    if (foldCase(token).length >= 4) {
       compact ??= secretMatcher(text, folded, mark, true);
       compact(token);
-    } else match(key);
+    } else match(key, { whole: true, exact: true });
   }
   if (!hidden) return text.slice(0, maxLength);
-  let safe = '';
-  let from = 0;
+  // The bridges sanitize the HTTP reason again after classification. Preserve
+  // the fixed failure marker, never an arbitrary provider-supplied code.
+  let safe = text.match(/^\[provider_(?:quota_exceeded|rate_limited)\](?=\s|$)/)?.[0] || '';
+  let from = safe.length;
   while (from >= 0 && safe.length < maxLength) {
     const start = hidden.indexOf(1, from);
     if (start === -1) return safe + text.slice(from, from + maxLength - safe.length);
