@@ -18,7 +18,8 @@ const ENVELOPE_START = /\{|\[(?!\s*\d+(?:\s*\]|-))(?=\s*(?:["[{\d\]-]|true|false
 const FAILURE_MARKERS = /\[(?:provider_[a-z0-9_]+|codex_context_limit)\]/gi;
 // A credential such as "limited" can also occur inside the echoed marker.
 const MASKED_MARKERS = /\[[a-z0-9_]*\[redacted\](?:[a-z0-9_]|\[redacted\])*\]/gi;
-const INLINE_METADATA = /\b(?:request|metadata)\s*[:=]\s*(?=[{\[])/i;
+const INLINE_METADATA = /\b(?:request|metadata)\s*[:=]\s*/;
+const INLINE_JSON_START = new RegExp(`(?:${INLINE_METADATA.source})?(?:${ENVELOPE_START.source})`, 'gi');
 const QUOTA_MARKERS = /\b(?:quota|credits?|balance|billing|payment required|top up)\b|余额|额度|配额/i;
 const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has been|is) )?(?:reached|exceeded)\b/i;
 // RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
@@ -64,42 +65,68 @@ function completeFields(prefix) {
   return prefix.slice(0, end) + closing.reverse().join('');
 }
 
-// Locate one balanced suffix from the end, ignoring brackets in strings.
-// Parsing at every potential opener would rescan long, bracket-heavy prose.
-function trailingJsonStart(text) {
-  const end = text.trimEnd().length;
-  if (text[end - 1] !== '}' && text[end - 1] !== ']') return -1;
-  let depth = 0;
+// Zero means ordinary brace-delimited prose, -1 an unfinished candidate.
+// JSON.parse validates the container types and contents after balancing.
+function candidateEnd(text, start) {
+  let end = start + 1;
+  if (text[start] === '{') {
+    while (end < text.length && /\s/.test(text[end])) end++;
+    if (text[end] !== '"' && text[end] !== '}') return 0;
+  }
+  let depth = 1;
   let quoted = false;
-  for (let i = end - 1; i >= 0; i--) {
-    const ch = text[i];
-    if (ch === '"') {
-      const quote = i;
-      while (i > 0 && text[i - 1] === '\\') i--;
-      if ((quote - i) % 2 === 0) quoted = !quoted;
-    } else if (!quoted) {
-      if (ch === '}' || ch === ']') depth++;
-      else if ((ch === '{' || ch === '[') && --depth === 0) {
-        const suffix = text.slice(i, end);
-        if (suffix.length > MAX_DIAGNOSTIC_CHARS || suffix.search(ENVELOPE_START) !== 0) return -1;
-        try { JSON.parse(suffix); return i; }
-        catch (_) { return -1; }
-      }
+  while (end < text.length && depth) {
+    const ch = text[end++];
+    if (quoted && ch === '\\') end++;
+    else if (ch === '"') quoted = !quoted;
+    else if (!quoted) {
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') depth--;
     }
   }
-  return -1;
+  return depth ? -1 : end;
 }
 
-// A decoded message or plain diagnostic can include request metadata.
-// An unlabeled brace or bracket in prose is not enough to discard evidence.
-function diagnosticLead(text, secrets) {
-  if (!text.includes('{') && !text.includes('[')) return text;
-  const label = text.search(INLINE_METADATA);
-  const suffix = trailingJsonStart(text);
-  const start = label >= 0 && (suffix < 0 || label < suffix) ? label : suffix;
-  if (start < 0) return text;
-  const lead = text.slice(0, start).trimEnd();
-  return secrets ? sanitizeProviderEvidence(text, secrets, lead.length) : lead;
+// Each candidate consumes a disjoint range, even on parse failure. The
+// total input to JSON.parse is therefore bounded by the diagnostic length.
+function scanDiagnosticText(text, structured, first) {
+  if (!text.includes('{') && !text.includes('[')) return { text, lead: text };
+  const pattern = new RegExp(INLINE_JSON_START);
+  let hidden;
+  let lead = text;
+  let lastEnd = 0;
+  let previous;
+  let valid;
+  for (let match; (match = pattern.exec(text));) {
+    const start = pattern.lastIndex - 1;
+    const end = first?.start === start ? first.end : candidateEnd(text, start);
+    if (!end) continue;
+    if (end < 0) break;
+    pattern.lastIndex = end;
+    if (end - start > MAX_DIAGNOSTIC_CHARS) continue;
+    // Repeated malformed fragments need only one parser exception.
+    const candidate = text.slice(start, end);
+    if (candidate !== previous) {
+      previous = candidate;
+      try { JSON.parse(candidate); valid = true; }
+      catch (_) { valid = false; }
+    }
+    if (!valid) {
+      if (first?.start === start) return { text, lead: '', hidden: new Uint8Array(text.length).fill(1) };
+      continue;
+    }
+    if (!hidden) {
+      hidden = new Uint8Array(text.length);
+      // Keep a decoded message consisting solely of a quoted JSON value
+      // on its existing display redaction path (e.g. wrapped header echoes).
+      if (!structured || start || end !== text.length) lead = text.slice(0, match.index).trimEnd();
+    }
+    // A run of adjacent fragments needs only one exclusion in the evidence.
+    const from = lastEnd && !text.slice(lastEnd, match.index).trim() ? lastEnd : match.index;
+    hidden.fill(1, from, end);
+    lastEnd = end;
+  }
+  return { text, lead, hidden };
 }
 
 // A CLI may prefix a real error envelope with a status line. A diagnostic
@@ -110,6 +137,13 @@ function diagnosticParts(source, truncated) {
   if (start < 0) return { plain: text };
   const prefix = text.slice(0, start).trimEnd();
   if (prefix && !/(?:\b\d{3}|\[\d{3}\])(?:[ \t][a-z \t]*)?:?$/i.test(prefix)) return { plain: text };
+  if (!truncated && text[start] !== '"') {
+    // A status followed by a fragment and more prose is not an envelope.
+    // Reuse the candidate boundary in the plain-text scan.
+    const end = candidateEnd(text, start);
+    if (end <= 0) return {};
+    if (end < text.length) return { plain: text, first: { start, end } };
+  }
   try {
     const json = text.slice(start);
     const body = JSON.parse(truncated ? completeFields(json) : json);
@@ -124,16 +158,22 @@ function diagnosticParts(source, truncated) {
 // Traverse only documented diagnostic fields. Reason and description are
 // evidence at any level, never substitutes for the display message.
 // Arbitrary metadata keys, request echoes and boolean flags are never evidence.
-function diagnosticEvidence(value, secrets, depth = 0) {
-  if (!value || depth > 5) return '';
-  if (typeof value === 'string') return diagnosticLead(value, secrets);
-  if (Array.isArray(value)) return value.map(item => diagnosticEvidence(item, secrets, depth + 1)).join('\n');
-  const fields = [value.code, value.error_code, value.type, value.status, value.message,
-    value.reason, value.description].filter(item => typeof item === 'string').map(item => diagnosticLead(item, secrets));
-  for (const name of ['error', 'errors', 'detail', 'details']) {
-    if (value[name]) fields.push(diagnosticEvidence(value[name], secrets, depth + 1));
+function collectDiagnosticFields(value, fields, depth = 0) {
+  if (!value || depth > 5) return;
+  if (typeof value === 'string') {
+    fields.push(value);
+    return;
   }
-  return fields.join('\n');
+  if (Array.isArray(value)) {
+    for (const item of value) collectDiagnosticFields(item, fields, depth + 1);
+    return;
+  }
+  for (const item of [value.code, value.error_code, value.type, value.status, value.message, value.reason, value.description]) {
+    if (typeof item === 'string') fields.push(item);
+  }
+  for (const name of ['error', 'errors', 'detail', 'details']) {
+    if (value[name]) collectDiagnosticFields(value[name], fields, depth + 1);
+  }
 }
 
 function diagnosticMessage(body) {
@@ -145,9 +185,29 @@ function diagnosticMessage(body) {
 // Both HTTP failures and HTTP 200 protocol errors start with decoded fields.
 // Match markers only after redaction. Heuristics retain the unabridged
 // diagnostic, excluding configured credentials in all their encodings.
-function classifyProviderDiagnostic(status, diagnostic, secrets, classify) {
-  const raw = diagnosticEvidence(diagnostic, secrets);
-  let evidence = sanitizeProviderEvidence(raw, secrets);
+function classifyProviderDiagnostic(status, diagnostic, secrets, classify, selected) {
+  const fields = [];
+  collectDiagnosticFields(diagnostic, fields);
+  const raw = fields.join('\n');
+  // Balance JSON within each field, then apply the fragment and credential
+  // masks together. Reuse the display field's scan for classification.
+  let hidden;
+  let offset = 0;
+  for (const text of fields) {
+    const field = text === selected?.text ? selected : scanDiagnosticText(text);
+    if (field.hidden) {
+      if (fields.length === 1) hidden = field.hidden;
+      else {
+        hidden ||= new Uint8Array(raw.length);
+        hidden.set(field.hidden, offset);
+      }
+    }
+    offset += text.length + 1;
+  }
+  // The token-count fallback may use masked words but never counts from JSON.
+  const hasCounts = hasContextTokenCounts(raw)
+    && (!hidden || hasContextTokenCounts(sanitizeProviderEvidence(raw, [], raw.length, hidden)));
+  let evidence = sanitizeProviderEvidence(raw, secrets, raw.length, hidden);
   const marker = evidence.includes('[') && providerDiagnosticMarker(evidence);
   if (marker) return { code: marker, explicit: true, fallback: 'Provider operation failed.' };
   if (evidence.includes('[')) evidence = evidence.replace(FAILURE_MARKERS, '');
@@ -157,7 +217,7 @@ function classifyProviderDiagnostic(status, diagnostic, secrets, classify) {
   if (isContextLimitError(evidence)
     // A word such as "requested" may also be a key. A visible maximum
     // and the two token counts still establish a real context failure.
-    || (raw !== evidence && /maximum context length is\s+\d+\s+tokens/i.test(evidence) && hasContextTokenCounts(raw))
+    || (raw !== evidence && hasCounts && /maximum context length is\s+\d+\s+tokens/i.test(evidence))
     || /\b(?:codex[_-]?context[_-]?limit|(?:model[_-]?)?context[_-]?(?:length|window)[_-]?exceeded)\b/i.test(evidence)) {
     return { code: 'codex_context_limit', fallback: 'The model context limit was exceeded.' };
   }
@@ -167,9 +227,7 @@ function classifyProviderDiagnostic(status, diagnostic, secrets, classify) {
   return classify?.(status, evidence);
 }
 
-function displayReason(text, structured, marker, secrets) {
-  if (!text) return '';
-  let reason = structured ? text.split(INLINE_METADATA, 1)[0] : diagnosticLead(text);
+function displayReason(text, reason, structured, marker, secrets) {
   if (!reason) return '';
   // A metadata boundary, a bracketed marker or a CLI line break can occur
   // inside a credential. Protect the complete string before removing any of
@@ -191,12 +249,13 @@ function displayReason(text, structured, marker, secrets) {
 function describeProviderFailure(status, value, secrets = [], classify) {
   const text = String(value || '');
   const truncated = text.length > MAX_DIAGNOSTIC_CHARS;
-  const { body, plain = '' } = diagnosticParts(text.slice(0, MAX_DIAGNOSTIC_CHARS), truncated);
+  const { body, plain = '', first } = diagnosticParts(text.slice(0, MAX_DIAGNOSTIC_CHARS), truncated);
   const diagnosticStatus = body?.error?.status ?? body?.status;
   if (!status && (typeof diagnosticStatus === 'number' || typeof diagnosticStatus === 'string')
     && /^[45]\d\d$/.test(diagnosticStatus)) status = Number(diagnosticStatus);
-  const classification = classifyProviderDiagnostic(status, body || plain, secrets, classify);
   const reason = body ? diagnosticMessage(body) : plain;
+  const selected = scanDiagnosticText(reason || '', !!body, first);
+  const classification = classifyProviderDiagnostic(status, body || plain, secrets, classify, selected);
   // Keep a small, completely decoded context reason for typed recovery even
   // if unrelated padding made the envelope too large for normal display.
   const smallContext = classification?.code === 'codex_context_limit' && reason && Buffer.byteLength(reason) <= MAX_ERROR_BYTES;
@@ -205,7 +264,8 @@ function describeProviderFailure(status, value, secrets = [], classify) {
     status,
     quota: classification?.code === 'provider_quota_exceeded',
     classification,
-    reason: oversized ? sanitizeProviderReason(OVERSIZED_ERROR, secrets) : displayReason(reason, !!body, classification?.explicit, secrets)
+    reason: oversized ? sanitizeProviderReason(OVERSIZED_ERROR, secrets)
+      : displayReason(reason, selected.lead, !!body, classification?.explicit, secrets)
   };
 }
 

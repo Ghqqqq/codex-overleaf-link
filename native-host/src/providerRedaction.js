@@ -243,7 +243,11 @@ function collectMasks(text, secrets, mark, mode) {
     const token = key.replace(/\s/g, '');
     if (foldCase(token).length >= 4) {
       compact ??= secretMatcher(text, folded, mark, true);
-      compact(key, { tokenEdges: configuredOnly });
+      // Common words can be part of a longer diagnostic word. A long
+      // mixed key remains a reflection even when pasted into another word.
+      const trimmed = key.trim();
+      const tokenEdges = configuredOnly && (trimmed.length < MIN_SETTING_LENGTH || /^\p{L}+$/u.test(trimmed));
+      compact(key, { tokenEdges });
     } else match(key, { whole: true, exact: true });
   }
 }
@@ -283,18 +287,19 @@ function providerCodeIsCredential(code, secrets) {
 }
 
 // Keep raw diagnostic evidence such as ?error=insufficient_quota, excluding
-// configured reflections at token boundaries. Display masks remain stricter.
-function sanitizeProviderEvidence(text, secrets = [], end = text.length) {
-  if (!end || (Array.isArray(secrets) && !secrets.length)) return text.slice(0, end);
-  return maskProviderText(text, secrets, Infinity, 'evidence', end);
+// configured reflections and embedded JSON. Combine both masks on the
+// original text so a credential spanning a fragment is never split.
+function sanitizeProviderEvidence(text, secrets = [], end = text.length, hidden) {
+  if (!end) return '';
+  if (Array.isArray(secrets) && !secrets.length) return maskedText(text.slice(0, end), hidden?.subarray(0, end), Infinity);
+  return maskProviderText(text, secrets, Infinity, 'evidence', { sourceEnd: end, hidden });
 }
 
 function providerDiagnosticMarker(evidence) {
   return explicitProviderCode(maskProviderText(evidence, [], Infinity, 'markers'));
 }
 
-function maskProviderText(text, secrets, maxLength, mode = 'display', sourceEnd = text.length) {
-  let hidden;
+function maskProviderText(text, secrets, maxLength, mode = 'display', { sourceEnd = text.length, hidden } = {}) {
   function mark(start, end) {
     hidden ||= new Uint8Array(text.length);
     hidden.fill(1, start, end);
@@ -318,6 +323,10 @@ function maskProviderText(text, secrets, maxLength, mode = 'display', sourceEnd 
     text = text.slice(0, sourceEnd);
     hidden = hidden?.subarray(0, sourceEnd);
   }
+  return maskedText(text, hidden, maxLength);
+}
+
+function maskedText(text, hidden, maxLength) {
   if (!hidden) return text.slice(0, maxLength);
   let safe = '';
   let from = 0;

@@ -283,6 +283,63 @@ test('D4 a known marker after an API key label only has authority when independe
   }
 });
 
+const requestPrefixes = ['Bad Request: [400] ', 'Request: [400] '];
+
+test('E1 a request label followed by a status is part of the Chat diagnostic', async t => {
+  const request = bridgeHarness(t);
+  const message = requestPrefixes[0] + overflow;
+  for (const status of [200, 400, 413, 422]) {
+    for (const stream of [false, true]) {
+      const result = await request('chat', stream, status, status === 200 ? { message } : { error: { message } });
+      checkTyped(result, stream);
+      assert.equal(result.error.message, message);
+    }
+  }
+  for (const prefix of ['Request: [0] ', 'metadata=[2026-12-29 10:00:00] ', 'request={invalid} ']) {
+    const result = describeProviderFailure(429, prefix + overflow);
+    assert.equal(result.classification.code, context);
+    assert.equal(result.reason, prefix + overflow);
+  }
+});
+
+test('E2 embedded JSON is never evidence and later diagnostic prose still counts', async t => {
+  const request = bridgeHarness(t);
+  const lead = 'Too many requests.';
+  const array = JSON.stringify([{ message: 'escaped " } ]', nested: { code: markerKey } }]);
+  for (const [tail, expected] of [
+    ['{"billing":false} (request id: abc)', rate],
+    ['{"billing":false} {"trace_id":"abc"}', rate],
+    ['{"context_length_exceeded":false} (request id: abc)', rate],
+    ['metadata=' + array + ' ' + overflow + ' {"billing":false}', context],
+    ['request={"id":"abc"} ' + array + ' Insufficient quota.', quota]
+  ]) {
+    for (const wireApi of apis) {
+      const result = await request(wireApi, false, 429, lead + ' ' + tail);
+      assert.equal(result.probe.classification.code, expected);
+      assert.equal(result.error.message, '[' + expected + '] ' + lead);
+    }
+  }
+  for (const prefix of ['HTTP 429', ...requestPrefixes.map(value => value.trim())]) {
+    const result = describeProviderFailure(429, prefix + ' {"billing":false} ' + overflow + ' {"trace_id":"abc"}');
+    assert.equal(result.classification.code, context);
+    assert.equal(result.reason, prefix);
+  }
+  const maximum = 'Maximum context length is 8192 tokens.';
+  const requested = 'You requested 9101 tokens.';
+  assert.equal(describeProviderFailure(429, maximum + ' {"id":1} ' + requested, ['requested']).classification.code, context);
+  assert.equal(describeProviderFailure(429, maximum + ' ' + JSON.stringify({ echo: requested })).classification.code, rate);
+});
+
+test('E3 long mixed credentials adjoining prose cannot supply diagnostic words', () => {
+  for (const apiKey of ['Synthetic-billing-secret', 'Synthetic billing secret', 'Synthetic-context_length_exceeded-secret']) {
+    for (const echo of ['a' + apiKey, apiKey + 'z', 'a' + apiKey + 'z']) {
+      const result = describeProviderFailure(429, 'Retry later. ' + echo, [apiKey]);
+      assert.equal(result.classification.code, rate);
+      assert.ok(!result.reason.includes(apiKey));
+    }
+  }
+});
+
 function generator(seed) {
   return limit => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -320,7 +377,7 @@ function echoForms(key) {
     JSON.stringify({ 'X-Vendor': [' ' + key.toLowerCase() + ' '] }), split('\n')];
 }
 
-test('seeded provider error matrix covers 516 real bridge exchanges', async t => {
+test('seeded provider error matrix covers 552 real bridge exchanges', async t => {
   const request = bridgeHarness(t);
   const random = generator(0x285f12);
   const token = length => Array.from({ length }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[random(36)]).join('');
@@ -378,5 +435,23 @@ test('seeded provider error matrix covers 516 real bridge exchanges', async t =>
       }
     }
   }
-  assert.equal(count, 516);
+  for (const prefix of requestPrefixes) {
+    for (const [prose, expected] of [['Retry later.', rate], [overflow, context], ['Insufficient quota.', quota]]) {
+      const apiKey = token(8) + '-billing-' + token(8);
+      const lead = prefix + 'Received x' + apiKey + 'y.';
+      const message = lead + ' {"context_length_exceeded":false} ' + prose
+        + ' {"billing":false} {"trace_id":"' + token(6) + '"}';
+      for (const wireApi of apis) {
+        for (const stream of [false, true]) {
+          const result = await request(wireApi, stream, 429, message, { apiKey });
+          assert.equal(result.probe.classification.code, expected);
+          assert.equal(translateRawError(result.error.message).failureCode, expected);
+          assert.equal(result.probe.reason, lead.replace(apiKey, '[redacted]'));
+          assert.ok(!result.text.includes(apiKey));
+          count++;
+        }
+      }
+    }
+  }
+  assert.equal(count, 552);
 });
