@@ -756,7 +756,7 @@
   }
 
   function compactRunEventsForStorage(events) {
-    return (Array.isArray(events) ? events : [])
+    const projected = (Array.isArray(events) ? events : [])
       .filter(function (event) { return event && typeof event.title === 'string'; })
       .slice(-SESSION_STORAGE_LIMITS.maxEventsPerRun)
       .map(function (event) {
@@ -800,8 +800,7 @@
           // A report may be the only copy of a recovered assistant stream.
           // Give its conclusion the same budget as the original stream.
           if (event.kind === 'report' && typeof compact.detailStructured?.conclusion === 'string') {
-            compact.detailStructured.conclusion = normalizeDisplayTextForStorage(
-              event.detailStructured.conclusion, SESSION_STORAGE_LIMITS.eventTitleChars);
+            compact.detailStructured.conclusion = projectAnswerForStorage(event.detailStructured.conclusion);
           }
         }
         if (event.failure) {
@@ -822,6 +821,12 @@
         }
         return compact;
       });
+    // Overflow can leave both the completed stream and its report carrying
+    // the same clipped answer. Retain the structured copy only in that case.
+    const clipped = projected.findLast(event => event.kind === 'report'
+      && event.detailStructured?.conclusion?.length === SESSION_STORAGE_LIMITS.eventTitleChars
+      && event.detailStructured.conclusion.endsWith('…'))?.detailStructured.conclusion;
+    return clipped ? projected.filter(event => event.streamRole !== 'assistant' || event.title !== clipped) : projected;
   }
 
   // Deep-copies a known-safe structured event value (the completion-report
@@ -866,6 +871,10 @@
       return detail;
     }
     return summarizeStructuredValueForStorage(detail, maxChars);
+  }
+
+  function projectAnswerForStorage(value) {
+    return normalizeDisplayTextForStorage(value, SESSION_STORAGE_LIMITS.eventTitleChars);
   }
 
   function normalizeDisplayTextForStorage(value, maxChars) {
@@ -1103,7 +1112,7 @@
   }
 
   function mightContainLocalReferenceText(value) {
-    return /(?:file:\/\/\/?|[A-Za-z]:[\\/]|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/|[\\/]\.codex-overleaf[\\/]projects[\\/]|\.codex-overleaf[\\/]projects[\\/])/i.test(String(value || ''));
+    return /(?:file:\/\/\/?|\b[A-Za-z]:[\\/]|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/|[\\/]\.codex-overleaf[\\/]projects[\\/]|\.codex-overleaf[\\/]projects[\\/])/i.test(String(value || ''));
   }
 
   function sanitizeLocalReferencesForStorage(value) {
@@ -1119,13 +1128,13 @@
         }
         return '[' + safeLabel + '](' + sanitizeBareLocalPaths(trimmedTarget, false) + ')';
       })
-      .replace(/(?:file:\/\/\/?[^\s)\]]+|[A-Za-z]:[\\/][^\s)\]]+|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/[^\s)\]]+|[^\s)\]]*[\\/]\.codex-overleaf[\\/]projects[\\/][^\s)\]]+)/gi, function (rawPath) {
+      .replace(/(?:file:\/\/\/?[^\s)\]]+|\b[A-Za-z]:[\\/][^\s)\]]+|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/[^\s)\]]+|[^\s)\]]*[\\/]\.codex-overleaf[\\/]projects[\\/][^\s)\]]+)/gi, function (rawPath) {
         return formatLocalPathPlaceholder(rawPath, true);
       });
   }
 
   function sanitizeBareLocalPaths(value, includeBrackets) {
-    return String(value || '').replace(/(?:file:\/\/\/?[^\s)\]]+|[A-Za-z]:[\\/][^\s)\]]+|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/[^\s)\]]+|[^\s)\]]*[\\/]\.codex-overleaf[\\/]projects[\\/][^\s)\]]+)/gi, function (rawPath) {
+    return String(value || '').replace(/(?:file:\/\/\/?[^\s)\]]+|\b[A-Za-z]:[\\/][^\s)\]]+|\/(?:Users|home|root|private|var|tmp|Volumes|etc|opt|usr|srv|mnt|media)\/[^\s)\]]+|[^\s)\]]*[\\/]\.codex-overleaf[\\/]projects[\\/][^\s)\]]+)/gi, function (rawPath) {
       return formatLocalPathPlaceholder(rawPath, includeBrackets);
     });
   }
@@ -1384,6 +1393,7 @@
     readComposerAttachmentDraft: composerDraftStore.read,
     writeComposerAttachmentDraft: composerDraftStore.write,
     buildSessionRecord: buildSessionRecord,
+    projectAnswerForStorage: projectAnswerForStorage,
     compactSessionBatchActions: compactSessionBatchActions,
     projectRetentionWarnings: StorageRunActions.projectRetentionWarnings,
     projectRetentionUpdates: StorageRunActions.projectRetentionUpdates,

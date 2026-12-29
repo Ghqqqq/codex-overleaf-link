@@ -129,11 +129,11 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
   const runJournals = new Map();
   const journalWrites = new Map();
   const journalLoads = new Map();
-  const journalListOffsets = new Map();
   const ownerBindings = new Map();
   const ownerCancelTimers = new Map();
   const RUN_JOURNAL_PREFIX = 'codex-overleaf:run-journal:';
   const RUN_JOURNAL_LIMIT = 16;
+  const RUN_JOURNAL_TEXT_LIMIT = 128 * 1024;
   const RUN_JOURNAL_MAX_EVENTS = 300;
   const RUN_JOURNAL_MAX_BYTES = 512 * 1024;
   const managedBootstrapRuntime = isManagedBootstrapRuntime();
@@ -201,6 +201,18 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       void applyTabAgentBrand(sender.tab.id, brand);
       sendResponse({ ok: true, brand });
       return undefined;
+    }
+    if (message?.type === 'codex-overleaf/run-journal/prepare-retry') {
+      if (!isAllowedOverleafSender(sender) || !sender.documentId || !message.requestId) {
+        sendResponse({ ok: false });
+        return undefined;
+      }
+      // Rehydrate the exact predecessor before the page dispatches a retry.
+      // createRunJournal independently checks the sender and failure reason.
+      journalDeadline(restoreRunJournal({ ...message, tabId: sender.tab?.id, documentId: sender.documentId }))
+        .then(previous => sendResponse({ ok: Boolean(previous?.terminal && !previous.ownerLost) }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
     }
     if (message?.type === 'codex-overleaf/run-journal/list') {
       if (!isAllowedOverleafSender(sender)) {
@@ -307,7 +319,9 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         clearTimeout(ownerCancelTimers.get(requestId));
         ownerCancelTimers.delete(requestId);
         if (!current.browserOnly && message.pendingRecovery === true) {
-          interruptOwnerlessRun(current, { pendingRecovery: true }).catch(() => {});
+          journalDeadline(interruptOwnerlessRun(current, { pendingRecovery: true }))
+            .catch(() => null).then(receipt => portConnection.postMessage({ type: 'retained', requestId, ...receipt }))
+            .catch(() => {});
         }
         return;
       }
@@ -330,10 +344,6 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         }
         ownerBindings.set(portConnection, binding);
         if (binding.browserOnly) {
-          if (binding.accountScopeId && requestId.startsWith('startup:')) {
-            confirmJournalCapacity(portConnection, binding);
-            return;
-          }
           try { portConnection.postMessage?.({ type: 'bound', ...binding }); } catch (_error) { /* port disconnected */ }
           return;
         }
@@ -1003,7 +1013,8 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       pendingRequest.finalResponseReceived = true;
       clearTimeout(pendingRequest.deadlineTimer);
       pending.delete(id);
-      finalizeRunJournal(id, message).catch(() => {}).finally(() => {
+      journalDeadline(finalizeRunJournal(id, message)).catch(() => false).then(() => {
+        if (runJournals.get(id)?.final?.answerTruncated) message.answerTruncated = true;
         pendingRequest.resolve(message);
       });
     });
@@ -1286,9 +1297,8 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       clientRunId: String(params.clientRunId || ''),
       sessionId: String(params.clientSessionId || ''),
       task: sanitizeJournalString(params.task).slice(0, 12000),
-      ...(params.operation === 'compact' ? {
-        operation: 'compact', threadId: String(params.threadId || '').slice(0, 160)
-      } : {}),
+      ...(params.operation === 'compact' ? { operation: 'compact' } : {}),
+      threadId: String(params.threadId || '').slice(0, 160),
       mode: String(params.mode || ''),
       model: String(params.model || ''),
       ownerTabId: pendingRequest.tabId,
@@ -1308,7 +1318,10 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       && Number.isInteger(journal.ownerTabId) && entry.ownerTabId === journal.ownerTabId
       && ['accountScopeId', 'projectKey', 'sessionId', 'clientRunId', 'ownerDocumentId']
         .every(key => journal[key] && entry[key] === journal[key]));
-    if (previous) journal.supersedes = [...(previous.supersedes || []), previous.requestId].slice(-2);
+    if (previous) {
+      journal.supersedes = [...(previous.supersedes || []), previous.requestId].slice(-2);
+      if (previous.final.code === 'thread_resume_failed') journal.failedThreadId = previous.threadId;
+    }
     invalidateJournalLoad(id);
     runJournals.set(id, journal);
     pruneInMemoryRunJournals();
@@ -1323,6 +1336,10 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       return { sequence: 0, write: Promise.resolve() };
     }
     const sequence = journal.nextSequence++;
+    const item = event?.detail?.params?.item;
+    if (item?.type === 'agentMessage' && item.phase === 'final_answer' && item.text?.length > RUN_JOURNAL_TEXT_LIMIT) {
+      journal.streamTruncated = true;
+    }
     journal.events.push({ sequence, event: sanitizeJournalValue(event) });
     journal.updatedAt = new Date().toISOString();
     trimRunJournal(journal);
@@ -1339,12 +1356,16 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     const answer = response?.ok && (response.result?.assistantMessage || journal.events.findLast(({ event }) =>
       event?.detail?.method === 'item/completed' && event.detail.params?.item?.type === 'agentMessage'
       && event.detail.params.item.phase === 'final_answer')?.event.detail.params.item.text);
+    const text = typeof answer === 'string' ? sanitizeJournalString(answer, Infinity) : '';
+    const truncated = text.length > RUN_JOURNAL_TEXT_LIMIT || (!response?.result?.assistantMessage && journal.streamTruncated);
     journal.final = {
       ok: response?.ok === true,
       code: String(response?.error?.code || ''),
       status: String(response?.result?.status || ''),
       // A terminal reply can be the only delivery of the final answer.
-      ...(typeof answer === 'string' && answer ? { assistantMessage: sanitizeJournalString(answer) } : {})
+      threadId: String(response?.result?.threadId || '').slice(0, 160),
+      ...(text ? { assistantMessage: truncated ? text.slice(0, RUN_JOURNAL_TEXT_LIMIT - 1) + '…' : text } : {}),
+      ...(truncated ? { answerTruncated: true } : {})
     };
     trimRunJournal(journal);
     return queueJournalWrite(id);
@@ -1381,12 +1402,12 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     return String(value);
   }
 
-  function sanitizeJournalString(value) {
+  function sanitizeJournalString(value, limit = RUN_JOURNAL_TEXT_LIMIT) {
     // Journal replay is conversation recovery. Credential configuration is not
     // copied by createRunJournal; quoted values in model events stay intact.
     return String(value || '')
       .replace(/(?:file:\/\/)?\/(?:Users|home|private|var|opt|Library)\/[^\s"'<>]+/g, '[local path]')
-      .slice(0, 131072);
+      .slice(0, limit);
   }
 
   function queueJournalWrite(id) {
@@ -1447,7 +1468,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       load.promise = (async () => {
         await (journalWrites.get(id) || Promise.resolve()).catch(() => {});
         if (load.cancelled) return null;
-        const values = await chrome.storage.session.get(RUN_JOURNAL_PREFIX + id);
+        const values = await journalDeadline(chrome.storage.session.get(RUN_JOURNAL_PREFIX + id));
         const stored = values?.[RUN_JOURNAL_PREFIX + id];
         if (load.cancelled || !journalMatchesBinding(stored, binding) || !Array.isArray(stored.events)) return null;
         const journal = runJournals.get(id) || stored;
@@ -1471,36 +1492,13 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       ? chrome.storage?.session?.remove?.(RUN_JOURNAL_PREFIX + id) : undefined);
   }
 
-  // Reserve a slot before authorizing startup, including other tabs whose
-  // startup has not yet dispatched. Never evict an unsaved answer for space.
-  async function confirmJournalCapacity(connection, binding) {
-    let timer, ok = false;
+  async function journalDeadline(operation) {
+    let timer;
     try {
-      const values = await Promise.race([
-        chrome.storage.session.get(null),
-        new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })
-      ]);
-      if (values) {
-        const turns = new Set();
-        const count = entry => {
-          if (entry.accountScopeId === binding.accountScopeId && entry.projectKey === binding.projectKey) {
-            turns.add(JSON.stringify([entry.sessionId, entry.clientRunId]));
-          }
-        };
-        for (const [key, entry] of Object.entries(values)) {
-          if (key.startsWith(RUN_JOURNAL_PREFIX) && entry?.ownerLost) count(entry);
-        }
-        for (const entry of runJournals.values()) if (entry.ownerLost || !entry.terminal
-          || ownerCancelTimers.has(entry.requestId)) count(entry);
-        for (const owner of ownerBindings.values()) count(owner);
-        ok = turns.size <= RUN_JOURNAL_LIMIT;
-      }
-    } catch (_error) { /* Unknown capacity cannot authorize dispatch. */ }
-    finally { clearTimeout(timer); }
-    if (ownerBindings.get(connection) !== binding) return;
-    if (!ok || managedUpdateExecutionLocked) ownerBindings.delete(connection);
-    try { connection.postMessage({ type: 'bound', ...binding, ok: ok && !managedUpdateExecutionLocked, journalUnavailable: !ok }); }
-    catch (_error) { /* port disconnected */ }
+      return await Promise.race([operation, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Journal operation timed out.')), 1500);
+      })]);
+    } finally { clearTimeout(timer); }
   }
 
   async function listRunJournals(projectKey, accountScopeId) {
@@ -1522,18 +1520,13 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         && !owners.some(owner => owner.sessionId === value.sessionId && owner.clientRunId === value.clientRunId))
       .sort((a, b) => Number(Boolean(b[1].ownerLost)) - Number(Boolean(a[1].ownerLost))
         || String(a[1]?.createdAt || '').localeCompare(String(b[1]?.createdAt || '')));
-    // A previous worker may already have left more than the admission
-    // limit. Keep the oldest visible and page through the rest on rechecks.
-    const scope = JSON.stringify([accountScopeId, projectKey]);
-    let page = entries;
-    if (entries.length > RUN_JOURNAL_LIMIT) {
-      const start = Math.min(journalListOffsets.get(scope) || 1, entries.length - 1);
-      const end = start + RUN_JOURNAL_LIMIT - 1;
-      page = [entries[0], ...entries.slice(start, end)];
-      if (end > entries.length) page.push(...entries.slice(1, 1 + end - entries.length));
-      journalListOffsets.set(scope, end < entries.length ? end : 1);
-    } else journalListOffsets.delete(scope);
-    return { owners, journals: page.map(([_key, value]) => value) };
+    // Bound only released journals. Never gate a submission on inventory
+    // or remove a live owner's evidence to make room for another turn.
+    const released = entries.filter(([, row]) => row.ownerLost);
+    const excess = released.slice(0, Math.max(0, released.length - RUN_JOURNAL_LIMIT));
+    for (const [key] of excess) removeRunJournal(key.slice(RUN_JOURNAL_PREFIX.length)).catch(() => {});
+    const retained = entries.slice(excess.length, excess.length + RUN_JOURNAL_LIMIT);
+    return { owners, journals: retained.map(([, value]) => value), evicted: excess.length };
   }
 
   // Browser-only retries outlive their original Native journal. Protect only
@@ -1546,11 +1539,19 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     const values = requestIds.length ? await storage.get(requestIds.map(id => RUN_JOURNAL_PREFIX + id)) : {};
     // A persisted startup snapshot may lag behind its owner's Native dispatch.
     // Keep that same project/session/run alive through the request-id transition.
-    const matches = (candidate, binding) => (candidate?.preDispatch === true
+    const matches = (candidate, binding) => (!candidate?.accountScopeId || candidate.accountScopeId === binding?.accountScopeId)
+      && (candidate?.preDispatch === true
       ? ['projectKey', 'clientRunId', 'sessionId'] : ['requestId', 'projectKey', 'clientRunId', 'sessionId'])
       .every(key => Boolean(candidate?.[key]) && candidate[key] === binding?.[key]);
-    const known = requestIds.filter(id => runJournals.has(id) || Boolean(values?.[RUN_JOURNAL_PREFIX + id])
-      || owners.some(candidate => candidate?.requestId === id && Array.from(ownerBindings.values()).some(binding => matches(candidate, binding))));
+    const known = requestIds.filter(id => owners.some(candidate => {
+      if (candidate?.requestId !== id) return false;
+      // A memory-only snapshot or an unmarked terminal result cannot be
+      // replayed from the shared inventory. Check for a live owner instead.
+      const journal = values?.[RUN_JOURNAL_PREFIX + id];
+      return (candidate.accountScopeId && journal?.accountScopeId === candidate.accountScopeId
+        && journal.ownerLost && matches(candidate, journal))
+        || Array.from(ownerBindings.values()).some(binding => matches(candidate, binding));
+    }));
     const missing = owners.filter(candidate => requestIds.includes(candidate?.requestId) && !known.includes(candidate.requestId));
     if (!missing.length) return { known, ownersChecked: true, preDispatchChecked: true };
     // A worker restart drops ports before hidden pages can process reconnect
@@ -1618,6 +1619,17 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       journal.ownerLostAt = binding.disconnectedAt || Date.now();
       if (pendingRecovery) journal.pendingRecovery = true;
       journal.updatedAt = new Date().toISOString();
+      if (pendingRecovery) {
+        if (!journal.terminal || !chrome.storage?.session) return false;
+        // One fallback snapshot also saves the pending marker. Confirm the
+        // actual reload projection before promising recovery to this owner.
+        await queueJournalWrite(binding.requestId);
+        const { journals, evicted } = await listRunJournals(journal.projectKey, journal.accountScopeId);
+        const saved = journals.find(row => journalMatchesBinding(row, binding));
+        return { evicted, ok: Boolean(saved?.terminal && saved.pendingRecovery && saved.ownerLost
+          && saved.final?.ok === journal.final?.ok && saved.final?.assistantMessage === journal.final?.assistantMessage
+          && JSON.stringify(saved.supersedes) === JSON.stringify(journal.supersedes)) };
+      }
       await queueJournalWrite(binding.requestId).catch(() => {});
     }
     // A failed history save relinquishes ownership for reload only. It does

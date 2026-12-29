@@ -120,10 +120,14 @@
         && session.accountScopeId === expectedSession?.accountScopeId);
       var expected = expectedSession?.runs?.find(run => run.id === target.runId);
       var stored = storedSession?.runs?.find(run => run.id === target.runId);
-      var retained = expected && stored
+      // An already committed terminal answer is authoritative even when
+      // another writer supplied different ancillary events or metadata.
+      if (target.answer && stored?.runProjectId === target.projectId && !stored.forkSnapshot
+        && stored.nativeRequestId === target.requestId && !['running', 'pending'].includes(stored.status)
+        && stored.events?.some(event => (event.kind === 'report' && event.detailStructured?.conclusion === target.answer)
+          || (event.streamRole === 'assistant' && event.title === target.answer))) continue;
+      var retained = !target.answer && expected && stored
         && expected.runProjectId === target.projectId && stored.runProjectId === target.projectId
-        && (!target.answer || (stored.nativeRequestId === target.requestId && stored.events?.some(event =>
-          event.kind === 'report' && event.detailStructured?.conclusion === target.answer)))
         && Number(stored.nativeEventSeq || 0) >= Number(expected.nativeEventSeq || 0)
         && stored.codexThreadId === expected.codexThreadId
         && stored.codexTurnId === expected.codexTurnId

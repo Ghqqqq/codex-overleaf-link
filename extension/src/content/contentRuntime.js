@@ -1088,10 +1088,7 @@
   let runInputCoordinator = null;
   const activeTurnControl = ActiveTurnControl.create({
     chrome, getAccountScopeId: () => currentRunView?.runAccountScopeId,
-    onJournalCapacity: available => showPluginToast(available ? '' : tx(
-      'Recovery space is unavailable for this project. Reload to recover pending answers before starting another task.',
-      '此项目的恢复空间暂不可用。请刷新页面恢复待保存的回答，然后再启动任务。'
-    ), { status: 'failed', sticky: true, key: 'bgsw-journal-capacity', dismiss: available })
+    onEvicted: showJournalEviction
   });
   let saveStateTimer = null;
   // Panel width and auto-recompile are global. A choice made while stored
@@ -3106,14 +3103,15 @@
       stopRunElapsedTick();
       const terminal = settlement.requestId && settledView.terminalStatus && Modules.StorageDb.sharedSessionsEnabled?.()
         && settledView.runProjectId === getCurrentProjectId() && settledView.runAccountScopeId === cachedAccountScopeId;
-      let saved = true;
+      let saved = true, saveError;
       try {
         await flushQueuedSaveState(terminal ? { requireDurable: true } : null);
       } catch (error) {
         saved = false;
         if (terminal && settledView.runProjectId === getCurrentProjectId()
           && settledView.runAccountScopeId === cachedAccountScopeId) {
-          retainFailedTerminalSave(settledView, settledRecord, error);
+          saveError = error;
+          retainFailedTerminalSave(settledView, settledRecord);
         }
       }
       // The card is already settled. Retain the owner while Native stops so
@@ -3121,16 +3119,30 @@
       if (settlement.continueQueue) {
         settlement.continueQueue = await waitForCancelledNativeRun(settledView);
       }
+      if (settledView?.reservedRun && !settlement.requestId) {
+        const session = findSessionById(settledView.sessionId);
+        if (session) preserveUndispatchedHistory(session, settledView);
+      }
       currentRunView = null;
       runCancellationRequested = false;
       runCancellationController = null;
       syncComposerSendAvailability();
-      activeTurnControl.release(settlement.requestId, undefined, !saved);
+      const truncated = settledView?.answerTruncated === true;
+      const receipt = activeTurnControl.release(settlement.requestId, undefined, !saved || truncated);
+      if (truncated) {
+        dismissRunSaveNotice(settledView.recordId);
+        showTruncatedAnswer(settledView.recordId);
+      } else if (saveError) Promise.resolve(receipt).then(retained => {
+        if (pendingTerminalSaves.has(settlement.requestId) && settledView.runProjectId === getCurrentProjectId()
+          && settledView.runAccountScopeId === cachedAccountScopeId) {
+          showRunSaveNotice(settledView, saveError, true, retained && !settledView.retryUnverified);
+        }
+      });
       if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
         try { await resumeOtWarmMirror('run-settled', getPendingMirrorRefresh?.()); }
         catch (_error) { updateOtStatusDisplay('unavailable'); }
       }
-      if (settlement.requestId && saved) {
+      if (settlement.requestId && saved && !truncated) {
         activeTurnControl.acknowledge(settlement.requestId).catch(() => {});
       }
       runQueueScheduler?.afterSettlement(settlement).catch(() => {});
@@ -3142,20 +3154,38 @@
     showPluginToast('', { key: 'bgsw-save-conflict:' + runId, dismiss: true });
   }
 
-  function showRunSaveNotice(owner, error, terminal = false) {
-    const text = terminal && error.code === 'shared_session_conflict' ? tr('terminalSaveConflict')
+  function showJournalEviction(account, project) {
+    if (account !== cachedAccountScopeId || project !== getCurrentProjectId()) return;
+    showPluginToast(tx('Recovery storage was full. The oldest unsaved answers can no longer be recovered. Copy any answers still visible.',
+      '恢复空间已满，最早未保存的回答已无法恢复。请复制仍然可见的回答。'),
+    { status: 'failed', sticky: true, key: 'bgsw-journal-evicted' });
+  }
+
+  function showTruncatedAnswer(runId, reloaded = false) {
+    showPluginToast(reloaded ? tx('Only part of this answer could be recovered because it exceeded the history limit.',
+      '这条回答超过历史记录长度限制，只能恢复部分内容。') : tx(
+      'This answer exceeds the history limit. Copy the full answer before closing this tab.',
+      '这条回答超过历史记录长度限制，请在关闭本标签页前复制完整回答。'),
+    { status: 'failed', sticky: true, key: 'bgsw-truncated:' + runId });
+  }
+
+  function showRunSaveNotice(owner, error, terminal = false, retained = false) {
+    const text = terminal && !retained ? tx(
+      'This answer could not be saved. Reload recovery is unavailable. Copy the answer before closing this tab.',
+      '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。')
+      : terminal && error.code === 'shared_session_conflict' ? tr('terminalSaveConflict')
       : tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`);
     showPluginToast(text, { status: terminal ? 'failed' : 'warning', sticky: true, key: 'bgsw-save-conflict:' + owner.recordId });
   }
 
-  function retainFailedTerminalSave(owner, record, error) {
+  function retainFailedTerminalSave(owner, record) {
+    if (owner.answerTruncated) return;
     const report = record?.events?.findLast(event => event.kind === 'report');
     pendingTerminalSaves.set(owner.nativeRequestId, {
       accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId,
       sessionId: owner.sessionId, runId: owner.recordId, status: owner.terminalStatus, finishedAt: record?.finishedAt,
-      reportAt: report?.timestamp, answer: report?.detailStructured?.conclusion
+      reportAt: report?.timestamp, answer: Modules.StorageDb.projectAnswerForStorage(report?.detailStructured?.conclusion)
     });
-    showRunSaveNotice(owner, error, true);
   }
 
   function clearSavedTerminalJournals(written) {
@@ -3166,7 +3196,7 @@
       if (!run || run.forkSnapshot || run.runProjectId !== pending.projectId || run.status !== pending.status
         || !run.finishedAt || run.finishedAt !== pending.finishedAt
         || (pending.reportAt && !run.events?.some(event => event.kind === 'report' && event.timestamp === pending.reportAt
-          && event.detailStructured?.conclusion === pending.answer))) continue;
+          && (event.detailStructured?.conclusion || '') === pending.answer))) continue;
       pendingTerminalSaves.delete(requestId);
       dismissRunSaveNotice(pending.runId);
       activeTurnControl.acknowledge(requestId).catch(() => {});
@@ -3980,6 +4010,10 @@
       return { ok: false, error: { code: 'codex_chat_quotes_unsupported',
         message: 'This Native host does not support quoted conversation excerpts. Update Codex Overleaf Link and try again.' } };
     }
+    if (owner?.nativeRequestId) {
+      owner.retryUnverified = !await activeTurnControl.prepareRetry().catch(() => false);
+      assertCurrent();
+    }
     const tracked = nativeChannel.sendNativeTracked(nativeCompatibilityController.attachEvidence({
       method: 'codex.run',
       params
@@ -4000,7 +4034,10 @@
       });
       saveStateSoon();
     }
-    return tracked.promise.finally(() => {
+    return tracked.promise.then(response => {
+      if (owner) owner.answerTruncated = response?.answerTruncated === true;
+      return response;
+    }).finally(() => {
       if (owner?.pendingNativeRun === tracked.promise) {
         owner.pendingNativeRun = null;
       }
@@ -4040,8 +4077,13 @@
         && currentRunView.sessionId === session.id && currentRunView.runProjectId === projectKey,
       getActiveSession: () => getActiveSession(state),
       createInterruptedRun: journal => ActiveTurnControl.createInterruptedRun(journal, projectKey, tr('restoredRunStoppedStatus')),
-      recoverAnswer: (session, record, answer, at) => {
-        const assistantMessage = sanitizeAssistantVisibleText(answer);
+      projectAnswer: answer => Modules.StorageDb.projectAnswerForStorage(sanitizeAssistantVisibleText(answer)),
+      onTruncated: runId => showTruncatedAnswer(runId, true),
+      onHistoryFull: runId => showPluginToast(tx(
+        'This session is full. An unsaved answer could not be restored without removing an earlier answer.',
+        '此会话的历史记录已满，恢复未保存的回答会移除较早的回答，因此未恢复。'
+      ), { status: 'failed', sticky: true, key: 'bgsw-history-full:' + runId }),
+      recoverAnswer: (session, record, assistantMessage, at) => {
         const result = buildSessionHistoryResult({ assistantMessage });
         return {
           report: { kind: 'report', status: 'completed', title: tx('Task report', '本轮完成报告'),
@@ -5032,6 +5074,9 @@
     getState: () => state, setState: next => { state = next; },
     isDashboard: () => panel?.dataset.view === 'recent-projects',
     refreshDashboard: refreshDashboardSoon,
+    refreshObservedRun: scope => activeTurnControl.refreshObservedRun(scope, getActiveSession(state),
+      id => Modules.StorageDb.getRecord('sessions', id, { adopt: false })),
+    renderObservedRun: () => { if (!currentRunView) renderRunHistory({ preserveScroll: true }); },
     // An in-flight Accept/Undo keeps its view until it settles; refresh applies afterwards.
     isBusy: () => Boolean(sessionManager.isTransitioning() || pendingDraftSave || readLiveRunViewForSaveStateGuard() || trackedChangeInFlight.size
       || runReviewController?.hasActiveReview?.() || document.querySelector('dialog[open]')),
@@ -6542,6 +6587,13 @@
     }
   }
 
+  function preserveUndispatchedHistory(session, owner) {
+    if (!session?.runs?.some(run => run.id === owner.recordId)
+      || session.runs.some(run => run.id === owner.reservedRun.id)) return;
+    session.runs.splice(session.runs.findIndex(run => run.id === owner.recordId), 1);
+    session.runs.unshift(owner.reservedRun);
+  }
+
   async function saveState(options) {
     const endSharedSave = typeof sharedSessionViewSync !== 'undefined'
       ? sharedSessionViewSync?.beginSave() : null;
@@ -6588,6 +6640,10 @@
       const stateSnapshot = typeof structuredClone === 'function'
         ? structuredClone(state)
         : JSON.parse(JSON.stringify(state));
+      if (liveRunView?.reservedRun && !liveRunView.nativeRequestId && liveRunView.runProjectId === projectId
+        && liveRunView.runAccountScopeId === cachedAccountScopeId) {
+        preserveUndispatchedHistory(stateSnapshot.sessions.find(session => session.id === liveRunView.sessionId), liveRunView);
+      }
       const projectPreferenceWrite = Migration.captureProjectPreferenceWrite({
         state: stateSnapshot, baseline: projectPreferenceBaseline,
         accountScopeId: options?.draftScope?.accountScopeId || cachedAccountScopeId, projectId,
@@ -7500,6 +7556,8 @@
       operation, sessionId, sessionContext, codexThreadId, recordId: record.id,
       runProjectId: record.runProjectId, runAccountScopeId: record.runAccountScopeId,
       executionSnapshot: record.executionSnapshot, startedAt: Date.now(), queueItemId,
+      // A preparation snapshot must not evict an answer before Native dispatch.
+      reservedRun: !replaceRunId && active?.runs?.length === 20 ? active.runs[0] : null,
       nativeRequestId: '', activeTurn: null
     };
     updateSessionById(sessionId, {
