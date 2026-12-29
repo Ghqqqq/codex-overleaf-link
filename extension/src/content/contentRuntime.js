@@ -1166,10 +1166,10 @@
     checkSaved: () => callPageBridge('waitForSaveState', { deadlineMs: 1500, pollIntervalMs: 100, requirePositiveSignal: true, allowQuietEditorFallback: true, quietFallbackMs: 1000 }),
     onApplyingChange: applying => { if (panel) panel.dataset.updating = applying ? 'true' : 'false'; },
     showToast: (...args) => showPluginToast(...args),
+    // No toast for committed: UpdateNotice shows "Updated to vX · What's new" once instead.
     getStateMessage: state => ({
-      staged: tx('A verified update is ready and will install when Overleaf is idle.', '更新已验证，将在 Overleaf 空闲时自动安装。'),
-      applying: tx('Updating Codex Overleaf Link now.', '正在更新 Codex Overleaf Link。'),
-      committed: tx('Codex Overleaf Link was updated successfully.', 'Codex Overleaf Link 已成功更新。'),
+      staged: tx('A verified update is ready. It installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs.', '更新已验证。会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。'),
+      applying: tx('Installing the update. Saved, idle Overleaf tabs refresh in a moment.', '正在安装更新，已保存且空闲的 Overleaf 标签页稍后会刷新。'),
       rolled_back: tx('The update failed its health check, so the previous version was restored.', '更新未通过健康检查，已自动恢复上一版本。')
     }[state] || '')
   });
@@ -1274,6 +1274,7 @@
         if (cached?.installIdentity && cached.installCommand) return cached.installIdentity;
         return (await nativeCompatibilityController.ensureForMethod('bridge.ping')).compatibility?.installIdentity;
       },
+      confirm: options => showPluginConfirm(options),
       getLocale: () => state?.locale || 'en'
     });
     // v1.8.1: on a non-editor route the panel must NEVER first paint the

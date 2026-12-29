@@ -314,9 +314,13 @@
     const button = document.createElement('button');
     button.type = 'button';
     button.dataset.panelHeaderBadge = badge.type || 'info';
+    button.dataset.tone = badge.tone || (badge.type === 'update' ? 'warn' : 'info');
     button.title = badge.tooltip || '';
     button.setAttribute('aria-label', badge.tooltip || badge.type || 'status');
-    button.textContent = badge.type === 'update' ? '!' : '?';
+    // Header buttons draw icons at font-size 0, so a text glyph would be invisible.
+    const alertIcon = window.CodexOverleafPanelIcons?.svg?.('alert');
+    if (alertIcon) button.innerHTML = alertIcon; // Static, repository-owned icon path.
+    else button.textContent = badge.type === 'update' ? '!' : '?';
     if (typeof badge.onClick === 'function') {
       button.addEventListener('click', badge.onClick);
     }

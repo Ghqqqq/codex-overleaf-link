@@ -420,11 +420,41 @@
     }
   }
 
+  // Where a managed update stands, in one quiet row. Installing, cancelling
+  // and restoring stay in the Overleaf panel (Settings > Software updates),
+  // so the popup never starts or stops an update itself.
+  const UPDATE_STATE_STORAGE_KEY = 'codex-overleaf-managed-update-state-v1';
+  const UPDATE_CONSENT_STORAGE_KEY = 'codex-overleaf-update-consent-v1';
+
   function scheduleConsentUpdateUi() {
     const start = () => {
       if (typeof document.querySelector !== 'function') return;
       document.querySelector('.updates')?.remove();
       document.body?.classList?.remove('consent-update-focus');
+      if (!isManagedInstall || typeof chrome.runtime?.sendMessage !== 'function') return;
+      let view = null;
+      let readSequence = 0;
+      const refresh = async () => {
+        const sequence = ++readSequence;
+        try {
+          const response = await chrome.runtime.sendMessage({ type: 'codex-overleaf/consent-update-get-state' });
+          if (sequence !== readSequence) return;
+          view = response?.ok ? response.result : null;
+        } catch (_error) {
+          if (sequence !== readSequence) return;
+          view = null;
+        }
+        renderUpdateStatus(view);
+      };
+      chrome.storage?.onChanged?.addListener((changes, area) => {
+        if (area === 'local' && (changes[UPDATE_STATE_STORAGE_KEY] || changes[UPDATE_CONSENT_STORAGE_KEY])) void refresh();
+      });
+      // The language preference is applied to <html lang>; redraw in it.
+      if (typeof MutationObserver === 'function') {
+        new MutationObserver(() => renderUpdateStatus(view))
+          .observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+      }
+      void refresh();
     };
 
     if (document.readyState === 'loading') {
@@ -434,274 +464,113 @@
     }
   }
 
-  function ensureUpdateSection() {
-    let section = document.querySelector('.updates');
-    if (!section) {
-      section = document.createElement('section');
-      section.className = 'updates';
-      section.setAttribute('aria-label', 'Stable updates');
-      (nativeInstall || status).insertAdjacentElement('afterend', section);
+  function renderUpdateStatus(view) {
+    let row = document.querySelector('[data-popup-update]');
+    const copy = getUpdateCopy(view);
+    if (!copy) {
+      row?.remove();
+      return;
     }
-    section.classList.add('consent-updates');
-    section.replaceChildren();
-    return section;
-  }
-
-function openUpdateCenter(action = '') {
-  const url = new URL(chrome.runtime.getURL('bootstrap/update.html'));
-  if (action) url.searchParams.set('action', action);
-  const opened = window.open(
-    url.href,
-    'codex-overleaf-update-center',
-    'popup,width=420,height=540,resizable=yes,scrollbars=yes'
-  );
-  if (opened) {
-    opened.focus();
-    return;
-  }
-  window.location.assign(url.href);
-}
-
-async function sendConsentAction(action) {
-  if (action === 'install' || action === 'retry' || action === 'center') {
-    openUpdateCenter(action === 'center' ? '' : action);
-    action = 'get';
-  }
-  const type = {
-      get: 'codex-overleaf/consent-update-get-state',
-      check: 'codex-overleaf/consent-update-check',
-      install: 'codex-overleaf/consent-update-install',
-      later: 'codex-overleaf/consent-update-later',
-      dismiss: 'codex-overleaf/consent-update-dismiss',
-      retry: 'codex-overleaf/consent-update-check'
-    }[action];
-    const response = await chrome.runtime.sendMessage({ type });
-    if (!response?.ok) {
-      const error = new Error(response?.error?.message || 'Update action failed.');
-      error.code = response?.error?.code || 'update_failed';
-      throw error;
+    if (!row) {
+      row = document.createElement('section');
+      row.className = 'popup-note';
+      row.dataset.popupUpdate = '';
+      row.setAttribute('role', 'status');
+      row.setAttribute('aria-live', 'polite');
+      (nativeInstall || status).insertAdjacentElement('afterend', row);
     }
-    return response.result;
-  }
-
-  function failedUpdateView(view, error) {
-    return {
-      ...(view || {}),
-      state: {
-        ...(view?.state || {}),
-        state: 'failed',
-        code: error?.code || 'update_failed',
-        message: error?.message || 'Update failed.'
-      },
-      progress: { value: 0, determinate: true, phase: 'failed' },
-      actions: { retry: true }
-    };
-  }
-
-  function renderUpdateSection(section, view = {}, options = {}) {
-    const focusedAction = document.activeElement?.dataset?.updateAction || '';
-    const state = view?.state || { state: 'idle' };
-    const progress = view?.progress || { value: 0, determinate: true, phase: 'idle' };
-    const copy = getUpdateCopy(state, view);
-    const stateName = state.state || 'idle';
-    const focusMode = Boolean(
-      options.busyAction === 'install' ||
-      view.execution ||
-      ['committed', 'rolled_back', 'failed'].includes(stateName)
-    );
-    section.classList.toggle('is-quiet', stateName === 'idle');
-    section.classList.toggle('is-offer', stateName === 'update_available');
-    section.classList.toggle('is-focus', focusMode);
-    section.classList.toggle('is-result', ['committed', 'rolled_back', 'failed'].includes(stateName));
-    document.body.classList.toggle('consent-update-focus', focusMode);
-    const card = document.createElement('div');
-    card.className = 'consent-update-card state-' + stateName;
-
-    const head = document.createElement('div');
-    head.className = 'consent-update-head';
+    row.setAttribute('aria-label', utx('Updates', '更新'));
+    row.dataset.state = view.state.state;
+    const heading = document.createElement('div');
     const title = document.createElement('strong');
+    title.style.color = 'var(--popup-text)';
     title.textContent = copy.title;
-    const version = document.createElement('span');
-    version.textContent = copy.version;
-    head.append(title, version);
-
-    const route = document.createElement('div');
-    route.className = 'consent-update-route';
-    const currentVersion = state.currentVersion ? 'v' + state.currentVersion : '';
-    const latestVersion = state.latestVersion ? 'v' + state.latestVersion : '';
-    route.textContent = currentVersion && latestVersion && currentVersion !== latestVersion
-      ? currentVersion + ' → ' + latestVersion
-      : latestVersion || currentVersion;
-
-    const detail = document.createElement('p');
-    detail.className = 'consent-update-detail';
-    detail.textContent = copy.detail;
-
-    const progressEl = document.createElement('div');
-    progressEl.className = 'consent-update-progress' + (progress.determinate ? '' : ' is-indeterminate');
-    progressEl.setAttribute('role', 'progressbar');
-    progressEl.setAttribute('aria-label', copy.phase);
-    progressEl.setAttribute('aria-valuemin', '0');
-    progressEl.setAttribute('aria-valuemax', '100');
-    progressEl.setAttribute('aria-valuetext', copy.phase);
-    if (progress.determinate) progressEl.setAttribute('aria-valuenow', String(progress.value || 0));
-    const progressFill = document.createElement('span');
-    progressFill.style.width = Math.max(0, Math.min(100, Number(progress.value || 0))) + '%';
-    progressEl.append(progressFill);
-
-    const phase = document.createElement('div');
-    phase.className = 'consent-update-phase';
-    phase.textContent = copy.phase;
-    const showPhaseText = Boolean(copy.phase && copy.phase !== copy.detail);
-    const steps = createUpdateSteps(stateName);
-    const footnote = createUpdateFootnote(stateName);
-
-    const actions = document.createElement('div');
-    actions.className = 'consent-update-actions';
-    for (const action of getVisibleActions(view, options.busyAction)) {
-      const actionButton = document.createElement('button');
-      actionButton.type = 'button';
-      actionButton.dataset.updateAction = action.id;
-      actionButton.className = action.primary ? 'update-primary' : 'update-secondary';
-      actionButton.textContent = action.label;
-      actionButton.disabled = Boolean(options.busyAction) || action.disabled;
-      actions.append(actionButton);
+    heading.append(title);
+    if (copy.link) {
+      const link = document.createElement('a');
+      link.href = CodexOverleafCompatibility?.buildReleaseUrl?.(copy.link)
+        || 'https://github.com/Ghqqqq/codex-overleaf-link/releases/tag/v' + copy.link;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.color = 'var(--popup-text)';
+      link.style.textUnderlineOffset = '2px';
+      link.textContent = utx("What's new", '更新内容');
+      heading.append(' · ', link);
     }
-
-    const live = document.createElement('div');
-    live.className = 'consent-update-live';
-    live.setAttribute('aria-live', 'polite');
-    live.textContent = ['committed', 'rolled_back', 'failed'].includes(state.state) ? copy.phase : '';
-
-    card.append(head);
-    if ((focusMode || stateName === 'update_available') && route.textContent) card.append(route);
-    card.append(detail);
-    if (!['idle', 'update_available'].includes(state.state) || options.busyAction === 'check') {
-      card.append(progressEl);
-      if (showPhaseText) card.append(phase);
-    }
-    if (steps) card.append(steps);
-    if (footnote) card.append(footnote);
-    card.append(actions, live);
-    if (state.state === 'failed' && (state.code || state.message)) {
-      const details = document.createElement('details');
-      const summary = document.createElement('summary');
-      summary.textContent = utx('Technical details', '技术详情');
-      const code = document.createElement('code');
-      code.textContent = [state.code, formatUpdateFailure(state)].filter(Boolean).join(': ');
-      details.append(summary, code);
-      card.append(details);
-    }
-    section.replaceChildren(card);
-    if (focusedAction) {
-      section.querySelector('[data-update-action="' + focusedAction + '"]:not(:disabled)')?.focus();
-    }
-  }
-
-  function createUpdateSteps(state) {
-    const activeIndex = {
-      downloading: 0,
-      staged: 1,
-      waiting_for_idle: 1,
-      applying: 2,
-      awaiting_health: 2,
-      committed: 3,
-      rolled_back: 2
-    }[state];
-    if (!Number.isInteger(activeIndex)) return null;
-    const labels = [
-      utx('Download and verify', '下载并验证'),
-      utx('Wait for a safe point', '等待安全时机'),
-      utx('Restart and health check', '重启并健康检查')
-    ];
-    const list = document.createElement('ol');
-    list.className = 'consent-update-steps';
-    labels.forEach((label, index) => {
-      const item = document.createElement('li');
-      const status = state === 'committed'
-        ? 'done'
-        : state === 'rolled_back' && index === 2
-          ? 'error'
-          : index < activeIndex
-            ? 'done'
-            : index === activeIndex
-              ? 'active'
-              : 'pending';
-      item.className = 'is-' + status;
-      const marker = document.createElement('span');
-      marker.className = 'consent-update-step-marker';
-      marker.textContent = String(index + 1);
-      const text = document.createElement('span');
-      text.textContent = label;
-      item.append(marker, text);
-      list.append(item);
+    const lines = [copy.detail, copy.note, copy.hint].filter(Boolean).map(text => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      return line;
     });
-    return list;
+    row.replaceChildren(heading, ...lines);
   }
 
-  function createUpdateFootnote(state) {
-    if (!['downloading', 'staged', 'waiting_for_idle', 'applying', 'awaiting_health'].includes(state)) return null;
-    const note = document.createElement('p');
-    note.className = 'consent-update-footnote';
-    note.textContent = ['applying', 'awaiting_health'].includes(state)
-      ? utx('This popup may close briefly while the extension restarts.', '扩展重启时此窗口可能会短暂关闭。')
-      : utx('You can close this popup. The update continues in the background.', '可以关闭此窗口，更新会在后台继续。');
-    return note;
-  }
-
-  function getVisibleActions(view = {}, busyAction = '') {
-    const state = view.state?.state || 'idle';
-    if (busyAction) {
-      return [{ id: busyAction, label: getBusyLabel(busyAction), primary: true, disabled: true }];
+  // The same phase wording as the panel notice (UpdateNotice.getCopy).
+  function getUpdateCopy(view) {
+    const state = view?.state;
+    if (!state?.state) return null;
+    const version = String(state.latestVersion || '');
+    const target = version ? 'v' + version : '';
+    const panelHint = utx('Manage it from the Codex panel in Overleaf: Settings > Software updates.',
+      '可在 Overleaf 的 Codex 面板中处理：设置 > 软件更新。');
+    const installsWhenIdle = utx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs.',
+      '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。');
+    if (state.cancelRequested) {
+      return { title: utx('Cancelling update', '正在取消更新'),
+        detail: utx('Stopping this update and clearing its authorization.', '正在停止本次更新并清理更新授权。') };
     }
-    if (state === 'update_available') {
-      return [
-        { id: 'later', label: utx('Later', '稍后提醒'), primary: false },
-        { id: 'install', label: utx('Update now', '立即更新'), primary: true }
-      ];
+    if (state.recoveryPending) {
+      return { title: utx('Checking update recovery', '正在确认更新恢复状态'),
+        detail: formatUpdateFailure(state) || utx('Waiting for the installed version to be confirmed.', '正在确认实际安装的版本。'), hint: panelHint };
     }
-    if (['staged', 'waiting_for_idle'].includes(state)) {
-      return [{ id: 'later', label: utx('Later', '稍后提醒'), primary: false }];
+    switch (state.state) {
+      case 'update_available':
+        return view.available === false ? null : { title: utx(`Update ${target} available`, `${target} 可更新`), link: version,
+          detail: utx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs. Sessions and settings are kept.',
+            '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。会话和设置都会保留。'),
+          hint: utx('Install it from the Codex panel in Overleaf: Settings > Software updates.', '可在 Overleaf 的 Codex 面板中安装：设置 > 软件更新。') };
+      case 'manual_install_required':
+        return view.manualInstall === false ? null : { title: utx(`${target} needs a one-time reinstall`, `${target} 需要重新安装一次`), link: version,
+          detail: utx(state.manualReason?.en || state.manualReason?.zh || 'Update now cannot apply this release.',
+            state.manualReason?.zh || state.manualReason?.en || '这一版无法通过“立即更新”完成。'),
+          hint: utx('The Codex panel in Overleaf shows the command to run.', 'Overleaf 的 Codex 面板会显示需要运行的命令。') };
+      case 'downloading':
+        return { title: utx(`Downloading ${target}`, `正在下载 ${target}`), link: version,
+          detail: utx('Downloading and verifying the signed update. You can keep working.', '正在下载并验证签名更新，你可以继续工作。') };
+      case 'staged':
+        return { title: utx(`${target} is ready to install`, `${target} 准备安装`), link: version, detail: installsWhenIdle };
+      case 'waiting_for_idle':
+        return { title: utx(`${target} is waiting to install`, `${target} 等待安装`), link: version,
+          detail: formatBlocker(state.blocker), note: installsWhenIdle };
+      case 'applying':
+        return { title: utx(`Installing ${target}`, `正在安装 ${target}`), link: version,
+          detail: utx('Installing the extension and Native Host. Saved, idle Overleaf tabs refresh next.', '正在安装扩展和 Native Host，随后会刷新已保存且空闲的 Overleaf 标签页。') };
+      case 'awaiting_health':
+        return { title: utx('Refreshing Overleaf tabs', '正在刷新 Overleaf 标签页'), link: version,
+          detail: utx('The extension restarts and saved, idle Overleaf tabs are refreshed, then both components are checked.', '扩展正在重启，已保存且空闲的 Overleaf 标签页会被刷新，随后检查两个组件。') };
+      case 'committed':
+        return { title: utx(`Updated to ${target}`, `已更新到 ${target}`), link: version,
+          detail: utx('Sessions and settings were kept.', '会话和设置均已保留。') };
+      case 'rolling_back':
+        return { title: utx('Restoring previous version', '正在恢复上一版本'),
+          detail: utx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。') };
+      case 'rolled_back':
+        return { title: utx('Previous version restored', '已恢复上一版本'),
+          detail: state.code === 'update_user_rollback'
+            ? utx('You restored the previous version. Automatic reminders for this version are paused for 24 hours.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。')
+            : utx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。') };
+      case 'reload_required':
+        return { title: utx(`${target} installed, reload needed`, `${target} 已安装，需要重新加载`), link: version,
+          detail: utx('Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.', '请在 Overleaf 已保存且空闲时重新加载扩展，随后会刷新已保存且空闲的 Overleaf 标签页。'), hint: panelHint };
+      case 'reload_tabs_required':
+        return { title: utx(`${target} is ready`, `${target} 已就绪`), link: version,
+          detail: utx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。'), hint: panelHint };
+      case 'failed':
+        return view.showPanel ? { title: utx('Update could not continue', '更新无法继续'),
+          detail: formatUpdateFailure(state) || utx('Review the update details and retry.', '请查看更新详情后重试。'), hint: panelHint } : null;
+      default:
+        return null;
     }
-    if (['downloading', 'applying', 'awaiting_health', 'checking'].includes(state)) return [];
-    if (state === 'committed') {
-      return [{ id: 'dismiss', label: utx('Done', '完成'), primary: true }];
-    }
-    if (['failed', 'rolled_back'].includes(state)) {
-      return [{ id: 'retry', label: utx('Retry', '重试'), primary: true }];
-    }
-    return [{ id: 'check', label: utx('Check latest', '检查更新'), primary: false }];
-  }
-
-  function getBusyLabel(action) {
-    return {
-      check: utx('Checking...', '正在检查...'),
-      retry: utx('Checking...', '正在检查...'),
-      install: utx('Starting update...', '正在启动更新...'),
-      later: utx('Saving...', '正在保存...')
-      , dismiss: utx('Closing...', '正在关闭...')
-    }[action] || utx('Working...', '处理中...');
-  }
-
-  function getUpdateCopy(state, view) {
-    const current = state.currentVersion ? 'v' + state.currentVersion : '';
-    const latest = state.latestVersion ? 'v' + state.latestVersion : '';
-    const blocker = formatBlocker(state.blocker);
-    const map = {
-      idle: [utx('Updates', '更新'), utx('Up to date', '已是最新版'), utx('Signed stable channel.', '签名稳定版通道。')],
-      checking: [utx('Checking for updates', '正在检查更新'), '', utx('Checking the latest signed stable release', '正在检查最新签名稳定版本')],
-      update_available: [utx('Update available', '发现新版本'), latest, view.snoozed ? utx('Reminder paused. Update remains ready here.', '提醒已暂停，仍可随时从这里更新。') : utx('Signed stable update for the extension and Native Host.', '扩展与 Native Host 的签名稳定更新。')],
-      downloading: [utx('Downloading update', '正在下载更新'), latest, utx('Downloading and verifying the coordinated update', '正在下载并验证协调更新')],
-      staged: [utx('Update ready', '更新已就绪'), latest, utx('Verified and ready to install at a safe point.', '已完成验证，将在安全时机安装。')],
-      waiting_for_idle: [utx('Waiting for a safe point', '正在等待安全时机'), latest, blocker],
-      applying: [utx('Installing update', '正在安装更新'), latest, utx('Installing extension and Native Host', '正在安装扩展与 Native Host')],
-      awaiting_health: [utx('Checking updated components', '正在检查更新后的组件'), latest, utx('Restarting and checking both components', '正在重启并检查两个组件')],
-      committed: [utx('Update complete', '更新完成'), latest || current, utx('Extension and Native Host are healthy.', '扩展与 Native Host 均运行正常。')],
-      rolled_back: [utx('Previous version restored', '已恢复上一版本'), current, utx('Health check failed, so the previous coordinated pair was restored.', '健康检查失败，已恢复上一组协调版本。')],
-      failed: [utx('Update could not continue', '更新无法继续'), latest, formatUpdateFailure(state) || utx('Check the details and retry.', '请查看详情后重试。')]
-    };
-    const value = map[state.state] || map.idle;
-    return { title: value[0], version: value[1], detail: value[2], phase: value[2] };
   }
 
   function formatUpdateFailure(state = {}) {
@@ -715,17 +584,23 @@ async function sendConsentAction(action) {
     if (['update_bootstrap_transaction_mismatch', 'update_bootstrap_transaction_invalid'].includes(code)) return utx('The startup update transaction could not be matched. Check recovery before retrying.', '未能匹配启动组件的更新事务，请先检查恢复状态。');
     if (code.startsWith('update_bootstrap_')) return utx('The startup update package or installed files could not be verified. Check recovery before retrying.', '无法验证启动组件更新包或已安装文件，请先检查恢复状态。');
     if (['update_health_failed', 'update_request_failed', 'update_failed'].includes(code)) return utx('The updated components could not be confirmed. Check recovery before retrying.', '尚未确认更新后的组件正常，请先检查恢复状态。');
-    return state.message || '';
+    // Coordinator messages are English-only; only show them in English.
+    return /^zh\b/i.test(document.documentElement?.lang || '') ? '' : state.message || '';
   }
 
   function formatBlocker(blocker) {
     const labels = {
       unsaved: utx('Overleaf has not confirmed that this document is saved.', 'Overleaf 尚未确认当前文档已保存。'),
       active_run: utx('A Codex task is still running.', 'Codex 任务仍在运行。'),
+      run: utx('A Codex task is still running in an Overleaf tab.', '某个 Overleaf 标签页中的 Codex 任务仍在运行。'),
       cancelling: utx('Cancellation is still settling.', '取消操作仍在收尾。'),
       storage_write: utx('Extension state is still being saved.', '扩展状态仍在保存。'),
+      storage: utx('Extension state is still being saved.', '扩展状态仍在保存。'),
       review_action: utx('Accept or Undo is still running.', '接受或撤销操作仍在进行。'),
+      reviewAction: utx('Accept or Undo is still running.', '接受或撤销操作仍在进行。'),
       dialog_open: utx('A confirmation dialog is open.', '确认对话框仍处于打开状态。'),
+      dialog: utx('A confirmation dialog is open.', '确认对话框仍处于打开状态。'),
+      recent_user_activity: utx('Waiting briefly after the latest editor activity.', '正在等待最近一次编辑操作稳定下来。'),
       native_project_locked: utx('Native Host still holds a project lock.', 'Native Host 仍持有项目锁。'),
       native_run_active: utx('Native Host is still processing a task.', 'Native Host 仍在处理任务。'),
       overleaf_tab_required: utx('Open Overleaf (the project list or a project). The update installs once every open project is saved and idle.', '请打开 Overleaf（项目列表或任一项目）。所有已打开的项目都保存并空闲后，即会安装更新。')
@@ -744,64 +619,5 @@ async function sendConsentAction(action) {
     popupCopyPairs.set(chinese, pair);
     const locale = document.documentElement?.lang || 'en';
     return /^zh\b/i.test(locale) ? chinese : english;
-  }
-
-  function injectConsentUpdateStyles() {
-    if (document.getElementById('codex-overleaf-consent-update-styles')) return;
-    const style = document.createElement('style');
-    style.id = 'codex-overleaf-consent-update-styles';
-    style.textContent = [
-      'html { overflow:hidden; background:#171918; }',
-      'body { width:344px; padding:16px; background:#171918; color:#eceeec; font-family:"Avenir Next","Segoe UI",sans-serif; }',
-      'h1 { font-size:16px; letter-spacing:-.01em; }',
-      '.version-status { color:#a8ada9; }',
-      '.status-icon { min-width:10px; min-height:10px; width:10px; height:10px; box-shadow:0 0 0 3px rgba(255,255,255,.04); }',
-      '.status-icon.compatible { background:#7fd58a; } .status-icon.update-available { background:#d7b96e; } .status-icon.incompatible { background:#d87972; }',
-      '#open-panel { border-color:#39403c; background:#242825; color:#dfe4df; font-weight:600; }',
-      '#status { color:#9ba19c; font-size:12px; }',
-      '.consent-updates { margin-top:14px; padding-top:13px; border-top:1px solid #303431; }',
-      '.consent-update-card { padding-top:1px; }',
-      '.consent-update-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; }',
-      '.consent-update-head strong { font-size:13px; color:#f0f2f0; } .consent-update-head span { color:#85d99a; font-size:11px; font-weight:700; }',
-      '.consent-update-detail,.consent-update-phase { color:#a9aea9; font-size:12px; line-height:1.45; }',
-      '.consent-update-progress { position:relative; height:4px; margin:12px 0 8px; overflow:hidden; border-radius:999px; background:#2c312e; }',
-      '.consent-update-progress span { display:block; height:100%; border-radius:inherit; background:#4f9ee8; transition:width .25s ease; }',
-      '.consent-update-progress.is-indeterminate span { width:42% !important; animation:consent-progress 1.25s ease-in-out infinite; }',
-      '.consent-update-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }',
-      '.consent-update-actions button { width:auto; min-width:92px; margin:0; padding:7px 12px; font-weight:650; }',
-      '.consent-update-actions .update-primary { border-color:#4a91d7; background:#3578bd; }',
-      '.consent-update-actions .update-secondary { border-color:#3c433f; background:transparent; color:#d5dad6; }',
-      '.consent-update-actions button:focus-visible { outline:2px solid #79b8f2; outline-offset:2px; }',
-      '.consent-update-live { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }',
-      '.consent-update-card details { margin-top:10px; color:#a9aea9; font-size:11px; } .consent-update-card details code { background:#202320; color:#c9ceca; }',
-      'body .consent-updates { margin-top:16px; padding:13px 0 0; border:0; border-top:1px solid #303733; border-radius:0; background:transparent; }',
-      'body .consent-update-card { border:0; padding:0; background:transparent; box-shadow:none; }',
-      'body .consent-updates.is-quiet .consent-update-card { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:6px 12px; }',
-      'body .consent-updates.is-quiet .consent-update-detail { display:none; }',
-      'body .consent-updates.is-quiet .consent-update-actions { grid-column:2; grid-row:1; margin:0; }',
-      'body .consent-updates.is-quiet .consent-update-actions button { width:auto; min-width:0; padding:5px 9px; border-color:transparent; background:transparent; color:#aeb7b1; }',
-      'body .consent-updates.is-offer, body .consent-updates.is-focus { padding-top:0; border-top:0; }',
-      'body .consent-updates.is-offer .consent-update-card { padding:15px; border:1px solid #34433b; border-radius:12px; background:linear-gradient(145deg,#202622,#1b201d); box-shadow:0 12px 32px rgba(0,0,0,.16); }',
-      'body.consent-update-focus { width:340px; min-height:340px; padding:20px; }',
-      'body.consent-update-focus > .version-status, body.consent-update-focus > #open-panel, body.consent-update-focus > #status, body.consent-update-focus > .install { display:none !important; }',
-      'body.consent-update-focus > h1 { margin-bottom:18px; }',
-      'body.consent-update-focus .consent-updates { margin-top:0; padding:0; border:0; }',
-      'body.consent-update-focus .consent-update-card { min-height:274px; padding:18px; border:1px solid #35443d; border-radius:14px; background:radial-gradient(circle at 95% 0,rgba(79,158,232,.12),transparent 42%),linear-gradient(150deg,#202522,#1a1e1c); box-shadow:0 18px 42px rgba(0,0,0,.24); }',
-      '.consent-update-route { margin:9px 0 0; color:#d9e6dd; font:600 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:-.02em; }',
-      '.consent-update-steps { display:grid; gap:10px; margin:16px 0 0; padding:0; list-style:none; }',
-      '.consent-update-steps li { display:grid; grid-template-columns:24px minmax(0,1fr); align-items:center; gap:9px; color:#8f9892; font-size:12px; }',
-      '.consent-update-step-marker { display:inline-flex; width:22px; height:22px; align-items:center; justify-content:center; border:1px solid #3a413d; border-radius:999px; color:#89918c; font:700 10px/1 ui-monospace,monospace; }',
-      '.consent-update-steps li.is-done { color:#aeb9b2; }',
-      '.consent-update-steps li.is-done .consent-update-step-marker { border-color:#42694f; color:#8bd79e; background:#21392a; }',
-      '.consent-update-steps li.is-active { color:#edf2ef; }',
-      '.consent-update-steps li.is-active .consent-update-step-marker { border-color:#68a8e2; color:#eef7ff; background:#2d669a; box-shadow:0 0 0 3px rgba(98,168,232,.12); }',
-      '.consent-update-steps li.is-error .consent-update-step-marker { border-color:#9d554f; color:#ffd9d5; background:#542b28; }',
-      '.consent-update-footnote { margin:15px 0 0; padding-top:12px; border-top:1px solid #303733; color:#929b95; font-size:11px; }',
-      'body .consent-updates.is-result .consent-update-progress { margin-top:18px; }',
-      'body .consent-updates.is-focus .consent-update-actions { margin-top:18px; }',
-      '@keyframes consent-progress { 0% { transform:translateX(-110%); } 100% { transform:translateX(240%); } }',
-      '@media (prefers-reduced-motion:reduce) { .consent-update-progress.is-indeterminate span { animation:none; width:65% !important; } }'
-    ].join('\n');
-    document.head.append(style);
   }
 })();

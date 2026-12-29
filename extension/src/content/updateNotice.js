@@ -27,13 +27,24 @@
   let settingsActionInFlight = false;
   let restartWatchdog = null;
   let manualCommandCopied = false;
+  // The panel's branded confirm (showPluginConfirm); window.confirm only when none is injected.
+  let confirmDialog = null;
+  let lastSeenStorage;
+  let lastSeenClaimStarted = false;
+  // Set while the one-time "Updated to vX" notice is waiting to show or showing.
+  let updatedVersion = '';
+  // First run of this key: only coordinator evidence of this update may show the notice.
+  let updateEvidenceVersion = '';
   const ACTIVE_UPDATE_STATES = new Set([...UpdateProjection.activePhases('update_page'), 'rolling_back']);
   const RESTART_WATCHDOG_MS = 30 * 1000;
+  const LAST_SEEN_VERSION_KEY = 'codex-overleaf-last-seen-version-v1';
 
   function mount(panelLike, options = {}) {
     if (typeof options.getLocale === 'function') {
       getLocale = options.getLocale;
     }
+    if (typeof options.confirm === 'function') confirmDialog = options.confirm;
+    if (options.storage) lastSeenStorage = options.storage;
     const panel = panelLike?.panelEl || panelLike;
     if (!panel) return;
     if (mountedPanel === panel) {
@@ -92,14 +103,94 @@
         render();
       })
       .catch(() => {});
+    startLastSeenClaim();
+  }
+
+  function runningVersion() {
+    return String(Compatibility?.BUILD_TARGET_VERSION || manifestVersion || '').replace(/^v/i, '');
+  }
+
+  // Claims the version change for the first visible Overleaf tab, so the
+  // "Updated to" notice appears once and in a tab the user is looking at.
+  function startLastSeenClaim() {
+    if (lastSeenClaimStarted) return;
+    lastSeenClaimStarted = true;
+    const doc = typeof document !== 'undefined' ? document : null;
+    if (doc?.visibilityState === 'hidden' && typeof doc.addEventListener === 'function') {
+      const onVisible = () => {
+        if (doc.visibilityState === 'hidden') return;
+        doc.removeEventListener?.('visibilitychange', onVisible);
+        void claimLastSeenVersion();
+      };
+      doc.addEventListener('visibilitychange', onVisible);
+      return;
+    }
+    void claimLastSeenVersion();
+  }
+
+  async function claimLastSeenVersion() {
+    let storage = lastSeenStorage;
+    if (!storage) {
+      try { storage = chrome.storage?.local; } catch (_) { storage = null; }
+    }
+    const version = runningVersion();
+    if (!/^\d+\.\d+\.\d+$/.test(version) || typeof storage?.get !== 'function' || typeof storage.set !== 'function') return;
+    let previous;
+    try {
+      const stored = await storage.get(LAST_SEEN_VERSION_KEY);
+      previous = String(stored?.[LAST_SEEN_VERSION_KEY] || '').replace(/^v/i, '');
+    } catch (_) { return; }
+    if (previous === version) return;
+    try { await storage.set({ [LAST_SEEN_VERSION_KEY]: version }); } catch (_) { return; }
+    if (previous) {
+      if (isNewerStableVersion(version, previous)) showUpdatedOnce(version);
+      return;
+    }
+    // Nothing stored: a first install shows nothing. An update from a release
+    // without this key is recognised only by the coordinator's own record.
+    updateEvidenceVersion = version;
+    if (provesUpdateTo(currentView, version)) showUpdatedOnce(version);
+  }
+
+  function provesUpdateTo(view, version) {
+    const state = view?.state || {};
+    return Boolean(version) && !state.recoveryPending && !state.cancelRequested
+      && ['awaiting_health', 'committed'].includes(state.state) && state.latestVersion === version;
+  }
+
+  function showUpdatedOnce(version) {
+    updateEvidenceVersion = '';
+    updatedVersion = version;
+    render();
+  }
+
+  async function confirmRestorePrevious() {
+    const message = restorePreviousConfirmText();
+    if (!confirmDialog) return typeof window.confirm === 'function' && window.confirm(message);
+    const choice = await new Promise(resolve => resolve(confirmDialog({
+      title: tx('Restore the previous version?', '恢复到上一版本？'),
+      message,
+      // Cancel comes first, so the panel confirm focuses it by default.
+      choices: [
+        { value: 'cancel', label: tx('Cancel', '取消') },
+        { value: 'restore', label: restorePreviousLabel() }
+      ]
+    }))).catch(() => 'cancel');
+    return choice === 'restore' || choice === true;
+  }
+
+  async function restorePreviousAfterConfirm() {
+    if (!(await confirmRestorePrevious())) return;
+    if (!currentView?.actions?.restorePrevious) return;
+    return runUpdateAction('restore-previous');
   }
 
   async function handleClick(event) {
     const action = event.target?.closest?.('[data-update-notice-action]')?.dataset?.updateNoticeAction;
     if (!action) return;
-    if (action === 'release-notes') {
-      const version = currentView?.state?.latestVersion || '';
-      window.open('https://github.com/Ghqqqq/codex-overleaf-link/releases/tag/v' + version, '_blank', 'noopener');
+    if (action === 'dismiss-updated') {
+      updatedVersion = '';
+      render();
       return;
     }
     if (action === 'copy-manual') {
@@ -113,7 +204,7 @@
       } catch (_) { manualCommandCopied = false; }
       return;
     }
-    if (action === 'restore-previous' && !window.confirm(restorePreviousConfirmText())) return;
+    if (action === 'restore-previous') return restorePreviousAfterConfirm();
     return runUpdateAction(action);
   }
 
@@ -123,8 +214,8 @@
   }
 
   function restorePreviousConfirmText() {
-    return tx('Restore the previous version? The extension reloads, and saved, idle Overleaf tabs are refreshed. Sessions, settings and provider keys are kept.',
-      '恢复到上一版本？扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。会话、设置和模型服务的密钥都会保留。');
+    return tx('The extension reloads, and saved, idle Overleaf tabs are refreshed. Sessions, settings and provider keys are kept.',
+      '扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。会话、设置和模型服务的密钥都会保留。');
   }
 
   function adoptView(view, action) {
@@ -136,6 +227,10 @@
     viewEpoch++;
     receivedAt = Date.now();
     currentView = view;
+    if (updateEvidenceVersion && provesUpdateTo(view, updateEvidenceVersion)) {
+      updatedVersion = updateEvidenceVersion;
+      updateEvidenceVersion = '';
+    }
   }
 
   async function verifyIdleFallback(operationId) {
@@ -343,9 +438,7 @@
     const restore = panel.querySelector?.('[data-restore-previous-version]');
     if (restore && restore.dataset.updateSettingsBound !== 'true') {
       restore.dataset.updateSettingsBound = 'true';
-      restore.addEventListener('click', () => {
-        if (window.confirm(restorePreviousConfirmText())) void runUpdateAction('restore-previous');
-      });
+      restore.addEventListener('click', () => { void restorePreviousAfterConfirm(); });
     }
     renderSettings();
   }
@@ -363,7 +456,14 @@
 
 
   function render() {
-    if (!currentView) return;
+    if (!currentView) {
+      if (updatedVersion) renderUpdatedNotice();
+      else if (notice?.dataset?.state === 'updated') {
+        notice.hidden = true;
+        notice.replaceChildren();
+      }
+      return;
+    }
     renderSettings();
     if (!notice) return;
     if (currentView.state?.state !== 'awaiting_health') {
@@ -372,12 +472,18 @@
     } else if (!restartWatchdog) scheduleRestartWatchdog();
     notice.setAttribute('aria-label', tx('Stable update', '稳定版更新'));
     if (!currentView.showPanel) {
+      // An active update notice always wins; the one-time result waits behind it.
+      if (updatedVersion) {
+        renderUpdatedNotice();
+        return;
+      }
       notice.hidden = true;
       notice.replaceChildren();
       return;
     }
 
     const focusedAction = document.activeElement?.dataset?.updateNoticeAction || '';
+    const focusedLink = document.activeElement?.dataset?.updateNoticeLink || '';
     const state = currentView.state || {};
     const recoveryOffered = ['manual_install_required', 'failed', 'rolled_back'].includes(state.state)
       && !state.cancelRequested && !state.recoveryPending;
@@ -397,17 +503,7 @@
     notice.hidden = false;
     notice.dataset.state = state.state || 'idle';
 
-    const body = document.createElement('div');
-    body.className = 'codex-update-notice-body';
-    const eyebrow = document.createElement('span');
-    eyebrow.className = 'codex-update-notice-eyebrow';
-    eyebrow.textContent = copy.eyebrow;
-    const title = document.createElement('strong');
-    title.textContent = copy.title;
-    const detail = document.createElement('span');
-    detail.className = 'codex-update-notice-detail';
-    detail.textContent = copy.detail;
-    body.append(eyebrow, title, detail);
+    const body = buildNoticeBody(copy);
 
     if (recoveryOffered && !manualCommand) {
       const guidance = document.createElement('span');
@@ -448,7 +544,8 @@
       bar.setAttribute('role', 'progressbar');
       bar.setAttribute('aria-valuemin', '0');
       bar.setAttribute('aria-valuemax', '100');
-      bar.setAttribute('aria-valuetext', copy.detail);
+      bar.setAttribute('aria-label', copy.eyebrow);
+      bar.setAttribute('aria-valuetext', [copy.eyebrow, copy.detail].filter(Boolean).join(': '));
       if (progress.determinate) bar.setAttribute('aria-valuenow', String(progress.value || 0));
       const fill = document.createElement('span');
       fill.style.width = Math.max(0, Math.min(100, Number(progress.value || 0))) + '%';
@@ -473,7 +570,96 @@
     notice.replaceChildren(body, actions);
     if (focusedAction) {
       notice.querySelector('[data-update-notice-action="' + focusedAction + '"]:not(:disabled)')?.focus();
+    } else if (focusedLink) {
+      notice.querySelector('[data-update-notice-link="' + focusedLink + '"]')?.focus();
     }
+  }
+
+  // Shown once after the running version changes; it never calls the coordinator.
+  function renderUpdatedNotice() {
+    if (!notice) return;
+    const focused = document.activeElement?.dataset?.updateNoticeAction === 'dismiss-updated';
+    notice.setAttribute('aria-label', tx('Stable update', '稳定版更新'));
+    notice.hidden = false;
+    notice.dataset.state = 'updated';
+    const body = buildNoticeBody({
+      eyebrow: tx('Update complete', '更新完成'),
+      title: tx(`Updated to v${updatedVersion}`, `已更新到 v${updatedVersion}`),
+      link: updatedVersion,
+      detail: tx('Sessions and settings were kept.', '会话和设置均已保留。')
+    });
+    const actions = document.createElement('div');
+    actions.className = 'codex-update-notice-actions';
+    const done = document.createElement('button');
+    done.type = 'button';
+    done.dataset.updateNoticeAction = 'dismiss-updated';
+    done.className = 'is-primary';
+    done.textContent = tx('Done', '完成');
+    actions.append(done);
+    notice.replaceChildren(body, actions);
+    if (focused) done.focus?.();
+  }
+
+  function buildNoticeBody(copy) {
+    const body = document.createElement('div');
+    body.className = 'codex-update-notice-body';
+    const eyebrow = document.createElement('span');
+    eyebrow.className = 'codex-update-notice-eyebrow';
+    eyebrow.textContent = copy.eyebrow;
+    const heading = document.createElement('span');
+    heading.className = 'codex-update-notice-heading';
+    const title = document.createElement('strong');
+    title.textContent = copy.title;
+    heading.append(title);
+    if (copy.link) {
+      const separator = document.createElement('span');
+      separator.className = 'codex-update-notice-separator';
+      separator.setAttribute('aria-hidden', 'true');
+      separator.textContent = '·';
+      heading.append(separator, releaseNotesLink(copy.link));
+    }
+    const detail = document.createElement('span');
+    detail.className = 'codex-update-notice-detail';
+    detail.textContent = copy.detail;
+    body.append(eyebrow);
+    if (copy.title || copy.link) body.append(heading);
+    body.append(detail);
+    if (copy.note) {
+      const note = document.createElement('span');
+      note.className = 'codex-update-notice-note';
+      note.textContent = copy.note;
+      body.append(note);
+    }
+    return body;
+  }
+
+  function releaseNotesLink(version, className = 'codex-update-notice-link') {
+    const link = document.createElement('a');
+    link.className = className;
+    link.href = Compatibility.buildReleaseUrl(version);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.dataset.updateNoticeLink = 'release-notes';
+    link.textContent = tx("What's new", '更新内容');
+    link.title = tx(`Release notes for v${version}`, `v${version} 的发布说明`);
+    return link;
+  }
+
+  // "today at 11:02", "yesterday at 11:02" or "on Dec 27 at 11:02" in the panel language.
+  function formatCheckedAt(timestamp, now = Date.now()) {
+    const locale = getLocale() || undefined;
+    const date = new Date(timestamp);
+    const time = date.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' });
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+    if (timestamp >= startOfToday.getTime()) return tx(`today at ${time}`, `今天 ${time}`);
+    const startOfYesterday = new Date(startOfToday);
+    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+    if (timestamp >= startOfYesterday.getTime()) return tx(`yesterday at ${time}`, `昨天 ${time}`);
+    const sameYear = date.getFullYear() === startOfToday.getFullYear();
+    const day = date.toLocaleDateString(locale, sameYear
+      ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+    return tx(`on ${day} at ${time}`, `${day} ${time}`);
   }
 
   function renderSettings() {
@@ -488,8 +674,8 @@
     const currentVersion = state.currentVersion || manifestVersion || '';
     const latestVersion = state.latestVersion || '';
     let summaryText = tx(
-      `Current v${currentVersion}. Signed stable releases are checked automatically.`,
-      `当前版本 v${currentVersion}。系统会自动检查签名稳定版本。`
+      `Current v${currentVersion}. Signed stable releases are checked automatically; nothing installs until you choose Update now.`,
+      `当前版本 v${currentVersion}。系统会自动检查签名稳定版本；在你点“立即更新”之前不会安装。`
     );
     let statusText = '';
     // Only failures may look like errors; the CSS colours the note by this tone.
@@ -513,8 +699,9 @@
     } else if (stateName === 'idle' && !state.code && state.lastCheckedAt > 0
       && (!latestVersion || !isNewerStableVersion(latestVersion, currentVersion))) {
       // A finished check with nothing newer still answers the user's question.
-      const time = new Date(state.lastCheckedAt).toLocaleTimeString(getLocale() || undefined, { hour: 'numeric', minute: '2-digit' });
-      statusText = tx(`You have the latest stable version. Checked at ${time}.`, `已是最新稳定版本。检查时间 ${time}。`);
+      // Checks run daily, so a bare time could be days old.
+      const checkedAt = formatCheckedAt(state.lastCheckedAt);
+      statusText = tx(`You have the latest stable version. Checked ${checkedAt}.`, `已是最新稳定版本。检查时间：${checkedAt}。`);
     } else if (['reload_required', 'reload_tabs_required'].includes(stateName)) {
       summaryText = tx(`Installed v${latestVersion}; running extension v${currentVersion}.`, `已安装 v${latestVersion}；扩展当前运行 v${currentVersion}。`);
       statusText = getCopy(state).detail;
@@ -526,7 +713,7 @@
       buttonText = tx('Checking…', '检查中…');
     } else if (stateName === 'update_available') {
       summaryText = tx(`Stable v${latestVersion} is available.`, `稳定版本 v${latestVersion} 已可用。`);
-      statusText = tx('Ready to download and verify.', '已可下载并验证。');
+      statusText = getCopy(state).detail;
       statusTone = 'info';
       buttonText = tx('Update now', '立即更新');
     } else if (stateName === 'manual_install_required') {
@@ -534,7 +721,8 @@
       statusText = manualReasonText(state) || getCopy(state).detail;
       statusTone = 'warn';
     } else if (ACTIVE_UPDATE_STATES.has(stateName)) {
-      statusText = getCopy(state).detail;
+      const copy = getCopy(state);
+      statusText = [copy.detail, copy.note].filter(Boolean).join(' ');
       statusTone = 'info';
       buttonText = tx('Update in progress', '更新进行中');
     } else if (stateName === 'failed' || stateName === 'rolled_back') {
@@ -569,6 +757,34 @@
       restore.textContent = restorePreviousLabel();
       restore.disabled = actionInFlight || settingsActionInFlight;
     }
+    renderSettingsReleaseNotes(button, settingsReleaseVersion(state, currentVersion));
+  }
+
+  // The offered target when one is newer, otherwise the running release.
+  function settingsReleaseVersion(state, currentVersion) {
+    const target = String(state.latestVersion || '');
+    const running = String(currentVersion || '');
+    const offered = !['idle', 'failed', 'rolled_back', 'rolling_back'].includes(state.state || 'idle')
+      && /^\d+\.\d+\.\d+$/.test(target) && isNewerStableVersion(target, running);
+    if (offered) return target;
+    return /^\d+\.\d+\.\d+$/.test(running) ? running : '';
+  }
+
+  function renderSettingsReleaseNotes(anchor, version) {
+    let link = settingsRoot.querySelector?.('[data-update-settings-release-notes]');
+    if (!version) {
+      if (link) link.hidden = true;
+      return;
+    }
+    if (!link) {
+      link = releaseNotesLink(version, 'codex-set-btn');
+      link.dataset.updateSettingsReleaseNotes = '';
+      anchor.after?.(link);
+    }
+    link.hidden = false;
+    link.href = Compatibility.buildReleaseUrl(version);
+    link.textContent = tx(`What's new in v${version}`, `v${version} 更新内容`);
+    link.title = tx(`Release notes for v${version}`, `v${version} 的发布说明`);
   }
 
   function visibleActions(state) {
@@ -596,9 +812,9 @@
       return [{ id: 'cancel', label: tx('Cancel update', '取消更新'), primary: false }];
     }
     if (state === 'manual_install_required') {
+      // Release notes are the "What's new" link beside the version.
       return [
         { id: 'later', label: tx('Later', '稍后'), primary: false },
-        { id: 'release-notes', label: tx('Release notes', '发布说明'), primary: false },
         { id: 'copy-manual', label: manualCommandCopied ? tx('Copied', '已复制') : tx('Copy command', '复制命令'), primary: true }
       ];
     }
@@ -625,63 +841,77 @@
       detail: formatUpdateMessage(state) || tx('Waiting for the installed version to be confirmed.', '正在确认实际安装的版本。')
     };
     const blocker = blockersCopy(state.blockers?.length ? state.blockers : [state.blocker]);
+    // "What's new" beside the version wherever a target release is in play.
+    const link = state.latestVersion || '';
+    const installsWhenIdle = tx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs.',
+      '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。');
     return {
       checking: { eyebrow: tx('Checking for updates', '正在检查更新'), title: target,
-        detail: tx('Reading the latest signed release.', '正在读取最新签名版本。') },
+        detail: tx('Looking for a newer signed stable release.', '正在查找更新的签名稳定版本。') },
       reload_required: {
-        eyebrow: tx('Installed, awaiting reload', '已安装，等待加载'), title: target,
-        detail: formatUpdateMessage(state) || tx('The new files are installed. Reload the extension when Overleaf is saved and idle.', '新版文件已安装，请在 Overleaf 保存并空闲后重新加载扩展。')
+        eyebrow: tx('Installed, reload needed', '已安装，需要重新加载'), title: target, link,
+        detail: formatUpdateMessage(state) || tx('The new version is installed. Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.',
+          '新版本已安装。请在 Overleaf 已保存且空闲时重新加载扩展，随后会刷新已保存且空闲的 Overleaf 标签页。')
       },
       reload_tabs_required: {
-        eyebrow: tx('Updated runtime is ready', '新版运行组件已就绪'), title: target,
+        eyebrow: tx('Updated runtime is ready', '新版运行组件已就绪'), title: target, link,
         detail: formatUpdateMessage(state) || tx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。')
       },
       manual_install_required: {
         eyebrow: tx('Reinstall needed for this update', '这次更新需要重新安装'),
-        title: target,
+        title: target, link,
         detail: manualReasonText(state) || tx('This release changes what Chrome lets the extension do, so Update now cannot apply it.', '这一版改动了 Chrome 授予扩展的权限，无法通过“立即更新”完成。')
       },
       update_available: {
         eyebrow: tx('Update available', '发现新版本'),
-        title: target,
-        detail: tx('Signed stable update for the extension and Native Host.', '扩展与 Native Host 的签名稳定更新。')
+        title: target, link,
+        detail: tx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs. Sessions and settings are kept.',
+          '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。会话和设置都会保留。')
       },
       downloading: {
-        eyebrow: tx('Updating Codex Overleaf Link', '正在更新 Codex Overleaf Link'),
-        title: target,
-        detail: tx('Downloading and verifying the coordinated update.', '正在下载并验证协调更新。')
+        eyebrow: tx('Downloading update', '正在下载更新'),
+        title: target, link,
+        detail: tx('Downloading and verifying the signed update. You can keep working.', '正在下载并验证签名更新，你可以继续工作。')
       },
       staged: {
-        eyebrow: tx('Update ready', '更新已就绪'),
-        title: target,
-        detail: tx('Verified and ready to install at a safe point.', '已完成验证，将在安全时机安装。')
+        eyebrow: tx('Ready to install', '准备安装'),
+        title: target, link,
+        detail: tx('Verified. Checking that Overleaf is saved and idle.', '已验证，正在确认 Overleaf 已保存且空闲。'),
+        note: installsWhenIdle
       },
       waiting_for_idle: {
-        eyebrow: tx('Waiting for a safe point', '正在等待安全时机'),
-        title: target,
-        detail: blocker
+        eyebrow: tx('Waiting to install', '等待安装'),
+        title: target, link,
+        detail: blocker,
+        note: installsWhenIdle
       },
       applying: {
         eyebrow: tx('Installing update', '正在安装更新'),
-        title: target,
-        detail: tx('Installing extension and Native Host.', '正在安装扩展与 Native Host。')
+        title: target, link,
+        detail: tx('Installing the extension and Native Host. Saved, idle Overleaf tabs refresh next.', '正在安装扩展和 Native Host，随后会刷新已保存且空闲的 Overleaf 标签页。')
       },
       awaiting_health: {
-        eyebrow: tx('Checking updated components', '正在检查更新后的组件'),
-        title: target,
-        detail: tx('Restarting and checking both components.', '正在重启并检查两个组件。')
+        eyebrow: tx('Refreshing Overleaf tabs', '正在刷新 Overleaf 标签页'),
+        title: target, link,
+        detail: tx('The extension restarts and saved, idle Overleaf tabs are refreshed, then both components are checked.', '扩展正在重启，已保存且空闲的 Overleaf 标签页会被刷新，随后检查两个组件。')
       },
       committed: {
         eyebrow: tx('Update complete', '更新完成'),
-        title: target,
-        detail: tx('Both components passed health confirmation.', '两个组件均已通过健康检查。')
+        title: target, link,
+        detail: tx('Both components passed their health check. Sessions and settings were kept.', '两个组件均已通过健康检查，会话和设置均已保留。')
+      },
+      rolling_back: {
+        // The coordinator records the version being left here, not the one restored.
+        eyebrow: tx('Restoring previous version', '正在恢复上一版本'),
+        title: '',
+        detail: tx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。')
       },
       rolled_back: {
         eyebrow: tx('Previous version restored', '已恢复上一版本'),
         title: state.currentVersion ? 'v' + state.currentVersion : '',
         detail: state.code === 'update_user_rollback'
           ? tx('You restored the previous version. Automatic reminders for this version are paused for 24 hours. Check for updates to install it again.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。点“检查更新”可以重新安装。')
-          : tx('The replacement failed its health check.', '替换版本未通过健康检查。')
+          : tx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。')
       },
       failed: {
         eyebrow: tx('Update could not continue', '更新无法继续'),
@@ -759,7 +989,7 @@
       native_project_locked: tx('Native Host still holds a project lock.', 'Native Host 仍持有项目锁。'),
       native_process_stop_unconfirmed: tx('A previous Codex process has not yet confirmed its exit.', '前一次 Codex 进程尚未确认退出。'),
       native_run_active: tx('Native Host is still processing a task.', 'Native Host 仍在处理任务。'),
-      busy: tx('A component is still busy.', '某个组件仍处于忙碌状态。')
+      busy: tx('The extension or Native Host is still busy.', '扩展或 Native Host 仍在忙碌。')
     }[value] || tx('Waiting until every Overleaf tab is saved and idle.', '正在等待所有 Overleaf 标签页完成保存并进入空闲状态。');
   }
 
