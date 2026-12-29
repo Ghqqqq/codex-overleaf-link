@@ -95,7 +95,7 @@
       { label: 'diagnosticsNativeShort', run: inspectNativeEnvironment },
       { label: 'diagnosticsPageShort', run: inspectPageStateDiagnostics },
       { label: 'diagnosticsSnapshotShort', run: inspectProjectSnapshot },
-      { label: 'diagnosticsOtShort', run: inspectOtWarmMirrorDiagnostics }
+      ...(isOtDiagnosticsRelevant() ? [{ label: 'diagnosticsOtShort', run: inspectOtWarmMirrorDiagnostics }] : [])
     ];
     const checks = [];
     let worst = 'ok';
@@ -140,6 +140,14 @@
       checks: checks.map(project => project())
     })));
     if (isCurrentDiagnosticsRequest(request)) setDiagnosticsHealth(worst);
+  }
+
+  // The OT mirror is experimental and off by default, so its check is listed
+  // only while it is on or has a failure to explain. The export still reports it.
+  function isOtDiagnosticsRelevant() {
+    if (isExperimentalOtEnabled?.()) return true;
+    const mirrorState = getOtWarmMirrorState?.() || {};
+    return Boolean(mirrorState.failureActive && mirrorState.lastFailure);
   }
 
   async function inspectProjectSnapshot(options = {}) {
@@ -237,7 +245,7 @@
         : { label: 'Codex', value: tx('Not found', '未找到'), tone: 'fail' },
       latexOk
         ? { label: 'LaTeX', value: latexTools.join(', ') }
-        : { label: 'LaTeX', value: tx('Not found', '未找到'), tone: 'warn' }
+        : { label: 'LaTeX', value: tx('Not found (optional)', '未找到（可选）') }
     ];
     if (codexOk && latexOk) {
       return {
@@ -249,17 +257,26 @@
         technical: JSON.stringify(environment, null, 2)
       };
     }
+    // Local LaTeX is optional: Overleaf still compiles, so its absence is a
+    // note on a passing check rather than something needing attention.
+    if (codexOk) {
+      return {
+        title: tx('Local Connection OK', '本机连接正常'),
+        subtitle: tx('Codex is available, but compile tools were not found (optional).', 'Codex 可用，但编译工具未找到（可选）。'),
+        status: 'completed',
+        summary: tx('Local Codex can run. Local LaTeX tools were not found; they are optional. File edits are unaffected and Overleaf still compiles the project; only local compile checks are skipped.', '本机 Codex 可以运行。没有找到本机 LaTeX 工具，它们是可选的：修改文件不受影响，Overleaf 仍会编译项目，只是跳过本地编译检查。'),
+        facts,
+        notes: [tx('Optional: to enable local compile checks, make sure latexmk or pdflatex is available on your Terminal PATH.', '可选：如需本地编译检查，请确认 latexmk 或 pdflatex 在终端 PATH 中可用。')],
+        technical: JSON.stringify(environment, null, 2)
+      };
+    }
     return {
-      title: codexOk ? tx('Local Connection Partially Available', '本机连接部分可用') : tx('Codex Unavailable', 'Codex 不可用'),
-      subtitle: codexOk ? tx('Codex is available, but compile tools are incomplete.', 'Codex 可用，但编译工具不完整。') : tx('Local Codex was not found.', '没有找到本机 Codex。'),
-      status: codexOk ? 'warning' : 'failed',
-      summary: codexOk
-        ? tx('Local Codex can run, but LaTeX compile tools were not found. File edits are unaffected, but compile verification is limited.', '本机 Codex 可以运行，但没有找到 LaTeX 编译工具；修改文件不受影响，编译验证会受限。')
-        : tx('The extension reached the native host, but local Codex was not found, so tasks cannot start.', '插件已经连上 native host，但没有找到本机 Codex，所以不能启动任务。'),
+      title: tx('Codex Unavailable', 'Codex 不可用'),
+      subtitle: tx('Local Codex was not found.', '没有找到本机 Codex。'),
+      status: 'failed',
+      summary: tx('The extension reached the native host, but local Codex was not found, so tasks cannot start.', '扩展已经连上 native host，但没有找到本机 Codex，所以不能启动任务。'),
       facts,
-      nextStep: codexOk
-        ? tx('For compile verification, make sure latexmk or pdflatex is available on your Terminal PATH.', '如需编译验证，请确认 latexmk 或 pdflatex 在终端 PATH 中可用。')
-        : tx('Make sure codex works in Terminal, then reload the extension.', '请确认终端里可以运行 codex，然后重新加载扩展。'),
+      nextStep: tx('Make sure codex works in Terminal, then reload the extension.', '请确认终端里可以运行 codex，然后重新加载扩展。'),
       technical: JSON.stringify(environment, null, 2)
     };
   }
@@ -776,6 +793,7 @@
       inspectNativeEnvironment,
       inspectPageStateDiagnostics,
       inspectOtWarmMirrorDiagnostics,
+      isOtDiagnosticsRelevant,
       fallbackNativeCompatibility,
       getNativeCompatibilityClassification,
       isNativeCompatibilityCompatible

@@ -1719,8 +1719,18 @@
 }
 
 #codex-overleaf-panel .codex-panel-resize-handle:hover::after,
+#codex-overleaf-panel .codex-panel-resize-handle:focus-visible::after,
 :root.codex-overleaf-panel-resizing #codex-overleaf-panel .codex-panel-resize-handle::after {
   background: var(--tl-accent);
+}
+
+#codex-overleaf-panel .codex-panel-resize-handle:focus-visible {
+  outline: none;
+}
+
+#codex-overleaf-panel .codex-panel-resize-handle:focus-visible::after {
+  left: 2px;
+  width: 3px;
 }
 
 #codex-overleaf-panel.is-open {
@@ -2895,6 +2905,35 @@
 #codex-overleaf-panel .codex-diagnostics-facts dd[data-tone="warn"] { color: var(--tl-review); }
 #codex-overleaf-panel .codex-diagnostics-facts dd[data-tone="fail"] { color: var(--tl-fail); }
 
+#codex-overleaf-panel .codex-diagnostics-result-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+#codex-overleaf-panel .codex-diagnostics-result-actions button {
+  min-height: 28px;
+  padding: 4px 10px;
+  color: var(--tl-fg-1);
+  font-size: var(--tl-text-sm, 12px);
+  border: 1px solid var(--tl-border);
+  border-radius: 6px;
+}
+
+#codex-overleaf-panel .codex-diagnostics-result-actions button:focus-visible {
+  outline: 2px solid var(--tl-accent);
+  outline-offset: 2px;
+}
+
+#codex-overleaf-panel .codex-diagnostics-report-link {
+  display: inline-block;
+  margin-top: 4px;
+  color: var(--tl-accent);
+  text-decoration: none;
+}
+
+#codex-overleaf-panel .codex-diagnostics-report-link::after { content: " ↗"; }
+#codex-overleaf-panel .codex-diagnostics-report-link:hover { text-decoration: underline; }
+
 #codex-overleaf-panel .codex-diagnostics-notes {
   display: grid;
   gap: 4px;
@@ -3134,6 +3173,7 @@
 
 #codex-overleaf-panel .codex-native-guidance-link { display: block; margin-top: 12px; color: var(--tl-accent); text-decoration: none; }
 #codex-overleaf-panel .codex-native-guidance-link::after { content: " ↗"; }
+#codex-overleaf-panel .codex-native-guidance-status { margin: 12px 0 0; color: var(--tl-review); white-space: normal; }
 
 #codex-overleaf-panel .codex-plugin-confirm-actions {
   display: flex;

@@ -214,7 +214,8 @@
   } = markdownText;
 
   const projectSettingsCoordinator = Modules.ProjectSettingsCoordinator.create({
-    CodexOverleafTheme: Modules.Theme,
+    // Global preferences own the theme, including values older session normalizers drop.
+    CodexOverleafTheme: Modules.Theme?.withPreferenceSource?.(() => getGlobalPreferences().overlay?.({})?.theme) || Modules.Theme,
     GovernanceRules,
     SettingsPanel,
     closeContextTray: () => closeContextTray(),
@@ -1281,11 +1282,17 @@
     composerDraftEditedHere = false;
     await getRunReviewController().recoverInterruptedUndoStatuses();
     initializeRunQueueScheduler();
-    recoverInterruptedRunJournals().catch(() => {});
+    const runsBeforeRecovery = describePanelRuns();
+    const runRecovery = recoverInterruptedRunJournals().catch(() => {});
     setTimeout(() => {
       recoverInterruptedRunJournals().catch(() => {});
     }, 900);
-    ensurePanelOpen();
+    // A remembered close (kept only while the side button is visible) still
+    // yields to work the user must see.
+    const startClosed = await PanelRenderer.readPanelClosedPreference?.(chrome) === true
+      && !PanelRenderer.needsPanelOnLoad?.({ sessions: state?.sessions, runActive: Boolean(currentRunView) });
+    ensurePanelOpen({ reason: 'load', show: !startClosed });
+    if (startClosed) reopenPanelForPendingWork(runRecovery, runsBeforeRecovery);
     Modules.UpdateNotice?.mount?.(panel?.panelEl || panel, {
       getInstallIdentity: async () => {
         const cached = nativeCompatibilityController.getLastCompatibility();
@@ -1410,7 +1417,13 @@
     return getLocale() === 'zh' ? '、' : ', ';
   }
 
-  function ensurePanelOpen() {
+  // Set once the user opens or closes the panel; automatic reopening then stops.
+  let panelVisibilityChosenByUser = false;
+
+  // Without a reason the user asked for the panel (side button, popup, Add to
+  // Chat). Automatic opens pass a reason: load, guidance, confirm, run, update.
+  function ensurePanelOpen(openOptions = {}) {
+    const { reason = '', show = true } = openOptions && typeof openOptions === 'object' ? openOptions : {};
     if (!panel) {
       panelRendererInstance = PanelRenderer.create({
         container: document.documentElement,
@@ -1470,6 +1483,7 @@
             closeDiagnosticsMenu();
             inspectOtWarmMirrorDiagnostics();
           },
+          isOtDiagnosticsVisible: () => diagnosticsController.isOtDiagnosticsRelevant?.() !== false,
           onExport: () => {
             closeDiagnosticsMenu();
             exportDiagnosticsBundle().catch(error => showPluginToast(tx(`Diagnostics export failed: ${error.message}`, `导出诊断信息失败：${error.message}`), { status: 'failed' }));
@@ -1498,6 +1512,7 @@
           onOtToggleClick: handleExperimentalOtToggleClick
         }
       });
+      Modules.Theme?.ensureOverleafThemeChoice?.(panelRendererInstance.settingsSlot, tr);
       writingStyleSettings.mount(panel);
       providerSettingsCoordinator.refreshSummary().catch(() => {});
 
@@ -1580,7 +1595,39 @@
       primeCodexLocalSkillsCatalog().catch(() => { /* retry through settings, slash, or submission */ });
     }
 
+    if (show === false) return;
     PanelRenderer.setVisible(panelRendererInstance, true);
+    if (reason) return;
+    panelVisibilityChosenByUser = true;
+    PanelRenderer.rememberPanelClosed?.(panelRendererInstance, false);
+    focusComposerAfterOpen();
+  }
+
+  function focusComposerAfterOpen() {
+    if (pluginConfirmController?.isOpen?.()
+      || panel.querySelector?.('.codex-plugin-confirm, .codex-settings-workbench[open]')
+      || document.querySelector?.('.codex-provider-dialog-root[open]')) return;
+    panel.querySelector?.('[data-task]')?.focus?.({ preventScroll: true });
+  }
+
+  // After a remembered close, open for work found after load: a recovered or
+  // queued run, or an update in progress or failed. The user's own choice wins.
+  function reopenPanelForPendingWork(runRecovery, runsBeforeRecovery) {
+    const reopen = reason => {
+      if (panel && !isPanelOpen() && !panelVisibilityChosenByUser) ensurePanelOpen({ reason });
+    };
+    Promise.resolve(runRecovery).then(() => {
+      if (describePanelRuns() !== runsBeforeRecovery
+        || PanelRenderer.needsPanelOnLoad?.({ sessions: state?.sessions, runActive: Boolean(currentRunView) })) reopen('run');
+    }).catch(() => {});
+    Promise.resolve(chrome.runtime.sendMessage?.({ type: 'codex-overleaf/consent-update-get-state' })).then(response => {
+      if (response?.ok && PanelRenderer.needsPanelOnLoad?.({ updateView: response.result })) reopen('update');
+    }).catch(() => {});
+  }
+
+  function describePanelRuns() {
+    return (state?.sessions || []).flatMap(session => (Array.isArray(session?.runs) ? session.runs : [])
+      .map(run => `${run?.id}:${run?.status}`)).join('|');
   }
 
   // Panel prefetch and first submission share the same official catalog read.
@@ -1665,6 +1712,8 @@
   function closePanel() {
     PanelRenderer.setVisible(panel, false);
     chatQuoteView.dismiss();
+    panelVisibilityChosenByUser = true;
+    PanelRenderer.rememberPanelClosed?.(panelRendererInstance, true);
   }
 
   function isPanelOpen() {

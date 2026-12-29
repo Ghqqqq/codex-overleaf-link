@@ -34,6 +34,8 @@
   let lastCompatibility = null;
   let launcherVisible = false;
   let launcherReady = false;
+  let tabActionCopyNodes = [];
+  const OVERLEAF_PROJECTS_URL = 'https://www.overleaf.com/project';
 
   installCommand.textContent = currentInstallCommand;
   setVersionStatus({ status: 'checking', extensionVersion: getExtensionCompatibilityMetadata().version });
@@ -172,8 +174,9 @@
 
   function applyPopupPreferences(preferences) {
     document.documentElement.lang = preferences.locale === 'zh' ? 'zh-CN' : 'en';
-    document.documentElement.dataset.popupTheme = ['light', 'dark', 'auto'].includes(preferences.theme)
-      ? preferences.theme : 'dark';
+    // The popup is not beside an Overleaf editor, so "Match Overleaf" follows the system.
+    document.documentElement.dataset.popupTheme = preferences.theme === 'overleaf' ? 'auto'
+      : ['light', 'dark', 'auto'].includes(preferences.theme) ? preferences.theme : 'dark';
     document.getElementById('launcher-label').textContent = utx('Show Codex side button', '显示 Codex 侧边入口');
     document.getElementById('launcher-description').textContent = utx('When the panel is closed', '面板关闭时显示');
     document.getElementById('extension-version-label').textContent = utx('Extension', '扩展');
@@ -181,7 +184,7 @@
     connectionDetails.setAttribute('aria-label', utx('Version details', '版本信息'));
     connectionToggle.title = utx('Show or hide version details', '展开或收起版本信息');
     copyInstallCommand.textContent = utx('Copy install command', '复制安装命令');
-    [status, copyFeedback, ...newSiteCopyNodes].forEach(refreshPopupCopy);
+    [status, copyFeedback, ...newSiteCopyNodes, ...tabActionCopyNodes].forEach(refreshPopupCopy);
     if (lastCompatibility) {
       setVersionStatus(lastCompatibility);
       if (!nativeInstall.hidden) showNativeInstallGuide(lastCompatibility);
@@ -197,11 +200,13 @@
   async function refreshPanelButtonState() {
     launcherReady = false;
     launcherToggle.disabled = true;
+    setTabAction('');
     try {
       const tab = await getActiveOverleafProjectTab();
       activeOverleafTab = tab;
       if (!tab?.id) {
         setLauncherStatus(utx('Open an Overleaf project to change this preference.', '打开 Overleaf 项目页后可设置侧边入口。'));
+        if (!(await isActiveTabOnOverleaf())) setTabAction('open-overleaf');
         return;
       }
       const response = await chrome.tabs.sendMessage(tab.id, { type: 'codex-overleaf/get-panel-state' });
@@ -212,8 +217,52 @@
       launcherToggle.disabled = false;
       setLauncherStatus('');
     } catch (_error) {
-      setLauncherStatus(utx('Refresh the Overleaf tab, then reopen this popup.', '请刷新 Overleaf 页面，再打开此弹窗。'));
+      // Tabs opened before install (or before an update) run no panel until reloaded.
+      setLauncherStatus(utx('The panel is not running in this tab yet. Refresh the tab to load it.',
+        '此标签页还没有运行面板。刷新标签页即可加载。'));
+      if (activeOverleafTab?.id) setTabAction('refresh', activeOverleafTab);
     }
+  }
+
+  async function isActiveTabOnOverleaf() {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      return /^https:\/\/(?:[a-z0-9-]+\.)*overleaf\.com(?:[/?#]|$)/i.test(String(tab?.url || ''));
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  // One action under the note: reload an Overleaf tab that has no panel, or
+  // open Overleaf from any other tab. The popup closes once it has acted.
+  function setTabAction(kind, tab) {
+    document.getElementById('popup-tab-action')?.remove();
+    tabActionCopyNodes = [];
+    if (!kind) return;
+    const wrap = document.createElement('div');
+    wrap.id = 'popup-tab-action';
+    wrap.className = 'popup-tab-action';
+    wrap.style.padding = '0 18px 12px';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-command';
+    button.dataset.popupTabAction = kind;
+    button.textContent = kind === 'refresh'
+      ? utx('Refresh this tab', '刷新此标签页')
+      : utx('Open Overleaf', '打开 Overleaf');
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        if (kind === 'refresh') await chrome.tabs.reload(tab.id);
+        else await chrome.tabs.create({ url: OVERLEAF_PROJECTS_URL });
+        window.close();
+      } catch (_error) {
+        button.disabled = false;
+      }
+    });
+    tabActionCopyNodes = [button];
+    wrap.append(button);
+    status.insertAdjacentElement('afterend', wrap);
   }
 
   async function getActiveOverleafProjectTab() {

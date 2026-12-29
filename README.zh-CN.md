@@ -127,7 +127,7 @@ npm exec --yes codex-overleaf-link@2.8.2 -- install-managed
 
 ### 在 Chrome 里完成
 
-打开 `chrome://extensions`，开启**开发者模式**，点**加载已解压的扩展程序**，选择扩展所在的文件夹。之后打开任意 Overleaf 项目，面板会出现在右侧。
+打开 `chrome://extensions`，开启**开发者模式**，点**加载已解压的扩展程序**，选择扩展所在的文件夹。之后打开（或刷新）任意 Overleaf 项目，面板会出现在右侧。安装前就已打开的标签页需要先刷新。
 
 <details>
 <summary>其他安装方式</summary>
