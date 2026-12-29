@@ -3445,6 +3445,8 @@
         stopRunElapsedTick();
         runCancellationController = null;
       }
+      // A start blocker that already showed its own notice (writing_style_not_ready) needs no second line.
+      if (error?.notified) return;
       console.error('[codex-overleaf] failed to start task', error);
       appendPlainLog(tx(`Could not start Codex task: ${localizeVisibleReason(error.message)}`, `无法启动 Codex 任务：${localizeVisibleReason(error.message)}`), 'failed');
     }).finally(() => {

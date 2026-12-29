@@ -17,6 +17,9 @@ const RunExecutionSnapshot = require('../extension/src/shared/runExecutionSnapsh
 
 const PROJECT_ID = '0123456789abcdef01234567';
 const RUNTIME_SOURCE = fs.readFileSync(require.resolve('../extension/src/content/contentRuntime'), 'utf8');
+// The runtime calls the real composer decision helpers (routeSubmit, resolveSendControls, …).
+const composerWindow = {};
+vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/composerPanel'), 'utf8'), { window: composerWindow });
 
 const inert = new Proxy(function inertValue() {}, {
   get(_target, key) {
@@ -244,7 +247,7 @@ async function bootComposer(options = {}) {
     SelectionContextView: withInert({ create: () => withInert({ capture: () => null, getRevision: () => 0 }) }),
     MarkdownText: { create: () => withInert({ sanitizeAssistantVisibleText: value => value, sanitizeAssistantVisibleValue: value => value }) },
     PanelRenderer: withInert({ create: () => withInert({ panelEl: panel }) }),
-    ComposerPanel: { create(deps) { callbacks.composer = deps.callbacks; return inert; } },
+    ComposerPanel: { ...composerWindow.CodexOverleafComposerPanel, create(deps) { callbacks.composer = deps.callbacks; return inert; } },
     // Entering a running state uses the retry owner, parked on its turn binding.
     RunTimelineView: { create(deps) { callbacks.timeline = deps; return inert; } },
     ActiveTurnControl: { create: () => withInert({ bindBrowserRun: () => new Promise(() => {}), release() {} }) },
