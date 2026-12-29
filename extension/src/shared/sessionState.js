@@ -90,6 +90,11 @@
   ]);
   const TERMINAL_TRACKED_CHANGE_STATUS = new Set(['accepted', 'rejected']);
   const LEGACY_DEFAULT_SESSION_TITLE = 'New task';
+  // Sessions a project keeps. A new or forked session that would exceed it
+  // first deletes one the user picks (sessionManager); nothing is dropped silently.
+  const SESSION_LIMIT = 20;
+  const BUSY_RUN_STATUSES = new Set(['running', 'queued']);
+  const BUSY_INPUT_STATUSES = new Set(['queued', 'claimed', 'executing', 'steering']);
   const SESSION_AUTO_TITLE_CHARS = 24;
   const MAX_RUN_EVENTS = 300;
   const CUSTOM_INSTRUCTIONS_MAX_CHARS = 12000;
@@ -197,12 +202,10 @@
       .map(session => normalizeSession(session, state, options));
 
     if (sessions.length) {
-      const recent = sessions.slice(-20);
-      if (sessions.length > recent.length && !recent.some(session => session.id === input.activeSessionId)) {
-        const selected = sessions.find(session => session.id === input.activeSessionId);
-        if (selected) recent[0] = selected;
-      }
-      return recent;
+      // Never drop a session here: a dropped record stayed in storage and on
+      // the dashboard. SESSION_LIMIT is enforced when a session is created or
+      // forked, through the normal delete path (sessionManager).
+      return sessions;
     }
 
     const legacySession = input.session?.id ? input.session : createSession();
@@ -538,6 +541,55 @@
       }
       return sessionTime >= latestTime ? session : latest;
     }, sessions[0]);
+  }
+
+  // Last use = the later of creation and the latest run start/finish. Renames
+  // and draft keystrokes bump updatedAt, so they must not reorder the switcher
+  // or shield a session from the cap. A fork counts from its own creation.
+  function getSessionActivityTime(session) {
+    let latest = Date.parse(session?.createdAt || '');
+    if (!Number.isFinite(latest)) latest = 0;
+    for (const run of Array.isArray(session?.runs) ? session.runs : []) {
+      for (const value of [run?.startedAt, run?.finishedAt]) {
+        const time = Date.parse(value || '');
+        if (Number.isFinite(time) && time > latest) latest = time;
+      }
+    }
+    return latest;
+  }
+
+  function hasActiveSessionWork(session) {
+    return (Array.isArray(session?.runs) ? session.runs : []).some(run => BUSY_RUN_STATUSES.has(run?.status)
+      || run?.undoStatus === 'running' || run?.retryingWriteback)
+      || (Array.isArray(session?.pendingInputs) ? session.pendingInputs : []).some(item => BUSY_INPUT_STATUSES.has(item?.status));
+  }
+
+  // The least recently used session that may be deleted to make room: never
+  // an excluded one (the active or fork source), and never one with running,
+  // queued or undo work. Ties keep creation order.
+  function pickSessionToEvict(sessions, options = {}) {
+    const excluded = new Set((options.excludeIds || []).filter(Boolean));
+    const isBusy = typeof options.isBusy === 'function' ? options.isBusy : () => false;
+    let candidate = null;
+    let candidateTime = Infinity;
+    for (const session of Array.isArray(sessions) ? sessions : []) {
+      if (!session?.id || excluded.has(session.id) || !isDisplayableSession(session)
+        || hasActiveSessionWork(session) || isBusy(session)) continue;
+      const time = getSessionActivityTime(session);
+      if (time < candidateTime) {
+        candidate = session;
+        candidateTime = time;
+      }
+    }
+    return candidate;
+  }
+
+  // Native keeps Antigravity's own history (`agy:` threads). Decide from the
+  // session record, never from the panel's active provider.
+  function isAntigravitySession(session) {
+    const threadId = typeof session?.codexThreadId === 'string' ? session.codexThreadId.trim() : '';
+    if (threadId) return threadId.startsWith('agy:');
+    return String(session?.providerId || '').trim() === 'antigravity';
   }
 
   function deriveSessionTitle(runs, task) {
@@ -1855,6 +1907,10 @@
     deleteSession,
     getActiveSession,
     isDisplayableSession,
+    SESSION_LIMIT,
+    getSessionActivityTime,
+    pickSessionToEvict,
+    isAntigravitySession,
       normalizePanelState,
       deriveSessionTitle,
     renameSession,

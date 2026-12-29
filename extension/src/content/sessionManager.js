@@ -21,7 +21,11 @@
       getActiveSession,
       isDisplayableSession,
       normalizePanelState,
-      deriveSessionTitle
+      deriveSessionTitle,
+      SESSION_LIMIT = 20,
+      getSessionActivityTime,
+      pickSessionToEvict,
+      isAntigravitySession
     } = SessionState;
     const {
       tr,
@@ -54,7 +58,10 @@
       formatSessionTime,
       getActiveSession,
       getPanel,
+      getSessionActivityTime,
       getSessionDisplayTitle,
+      // The dashboard's status rule (storageDb), so both surfaces agree.
+      getSessionStatus: session => StorageDb?.derivePrimaryStatusBadge?.(session) || '',
       icons: PanelIcons,
       getState,
       isDisplayableSession,
@@ -68,6 +75,7 @@
       bindActiveSessionHeader,
       closeSessionMenu
     } = sessionMenuView;
+    const deleteToastKey = sessionId => `delete-session:${sessionId}`;
 
   let transitionToken = null;
 
@@ -89,54 +97,32 @@
     }
   }
 
-  function startNewSession() {
-    return withSessionTransition(createNewSession);
+  async function startNewSession() {
+    const evicted = await withSessionTransition(createNewSession);
+    // Native cleanup of a session deleted to make room runs after the new
+    // composer is released, exactly like a manual delete.
+    if (evicted?.inScope()) await clearDeletedHistory(evicted.sessionId, evicted);
   }
 
   async function createNewSession(draftScope) {
-    // Leaving a still-running session is allowed but never silent: the run
-    // keeps going in the background and lands in its own session.
-    const runningActive = getActiveSession(getState());
-    if (runningActive && isSessionRunning(runningActive)) {
-      const approved = await showPluginConfirm({
-        title: tr('sessionSwitchRunningTitle'),
-        message: tr('sessionSwitchRunningMessage'),
-        confirmLabel: tr('sessionSwitchRunningConfirm')
-      });
-      if (!approved) {
-        return;
-      }
-    }
-    if (getDraftScope?.() !== draftScope) return;
+    // Leaving a running session needs no confirmation: the run keeps going in
+    // the background and lands in its own session. Say so once.
+    const leavingRunning = isSessionRunning(getActiveSession(getState()));
     readPanelInputs();
     await flushComposerDraft?.();
     if (getDraftScope?.() !== draftScope) return;
     // Reuse an already-empty, idle active session instead of minting a ghost.
-    // Empty sessions are invisible in the list yet still consume the storage cap
-    // (slice(-20) / maxSessions), so spamming "New Session" could silently evict
-    // real history. Only mint when the current session holds real work.
+    // Empty sessions are invisible in the list, so spamming "New session"
+    // would only pile up hidden drafts. Only mint when the current session
+    // holds real work.
     const active = getActiveSession(getState());
     if (active && !isDisplayableSession(active) && !isSessionRunning(active)) {
       getPanel().querySelector('[data-task]')?.focus();
       return;
     }
-    // The 21st session silently and PERMANENTLY evicts the oldest one
-    // (slice(-20) + the storage retention diff physically deletes its
-    // record). Never let that happen without consent.
-    const currentSessions = getState().sessions || [];
-    if (currentSessions.length >= 20) {
-      const oldest = currentSessions[0];
-      const evictionApproved = await showPluginConfirm({
-        title: tr('sessionEvictTitle'),
-        message: tr('sessionEvictMessage', { title: String(oldest?.title || '').slice(0, 40) || '…' }),
-        confirmLabel: tr('sessionEvictConfirm'),
-        destructive: true
-      });
-      if (!evictionApproved) {
-        return;
-      }
-      if (getDraftScope?.() !== draftScope) return;
-    }
+    const room = await makeRoomForSession(draftScope);
+    if (!room) return;
+    const evicted = room.cleanup ? { ...room.cleanup, sessionId: room.sessionId } : undefined;
     const session = createSession({
       mode: getState().mode,
       providerId: getState().providerId || 'builtin',
@@ -147,16 +133,78 @@
     });
     setState(normalizePanelState({
       ...getState(),
-      sessions: [...(getState().sessions || []), session].slice(-20),
+      sessions: [...(getState().sessions || []), session],
       activeSessionId: session.id
     }));
     applyStateToPanel();
+    if (leavingRunning) notifyRunContinues();
     const destinationScope = getDraftScope?.();
     await syncSessionProvider?.();
-    if (getDraftScope?.() !== destinationScope) return;
+    if (getDraftScope?.() !== destinationScope) return evicted;
     await saveState();
-    if (getDraftScope?.() !== destinationScope) return;
+    if (getDraftScope?.() !== destinationScope) return evicted;
     getPanel().querySelector('[data-task]')?.focus();
+    return evicted;
+  }
+
+  function countDisplayableSessions() {
+    return (getState().sessions || []).filter(isDisplayableSession).length;
+  }
+
+  // The session cap is enforced here and never by normalization: one more
+  // session first deletes one the user agreed to delete, named in the dialog,
+  // through the same path as a manual delete (shared deletion, tombstone via
+  // deletedSessionIds, then Native history cleanup by the caller).
+  // Resolves to { sessionId?, cleanup? } when there is room, or null.
+  async function makeRoomForSession(draftScope, options = {}) {
+    if (countDisplayableSessions() < SESSION_LIMIT) return {};
+    const state = getState();
+    const victim = pickSessionToEvict?.(state.sessions, {
+      excludeIds: [state.activeSessionId, ...(options.excludeIds || [])],
+      isBusy: session => isSessionRunning(session) || isSessionBusy?.(session) === true
+    });
+    if (!victim) {
+      showPluginToast(tr('sessionEvictNoCandidateToast', { limit: SESSION_LIMIT }), { status: 'warning', key: 'session-limit' });
+      return null;
+    }
+    const title = String(getSessionDisplayTitle(victim) || '').trim();
+    const choice = await showPluginConfirm({
+      title: tr('sessionEvictTitle'),
+      message: tr('sessionEvictMessage', {
+        limit: SESSION_LIMIT,
+        title: title.length > 60 ? `${title.slice(0, 59)}…` : (title || '…')
+      }),
+      destructive: true,
+      choices: [
+        { value: 'cancel', label: tr('confirmDefaultCancel') },
+        { value: 'choose', label: tr('sessionEvictChooseAnother'), secondary: true },
+        { value: 'delete', label: tr('sessionEvictConfirm') }
+      ]
+    });
+    if (getDraftScope?.() !== draftScope) return null;
+    if (choice === 'choose') {
+      sessionMenuView.openSessionMenu?.();
+      return null;
+    }
+    if (choice !== 'delete') return null;
+    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
+    const cleanup = await deleteFromView(victim.id, shared, { approved: true });
+    if (getDraftScope?.() !== draftScope) return null;
+    // deleteFromView already explained a refusal; without room, stop here.
+    if ((getState().sessions || []).some(session => session.id === victim.id)) return null;
+    return { sessionId: victim.id, cleanup };
+  }
+
+  // Fork gate: same cap and dialog as a new session. Never evicts the source.
+  async function ensureSessionRoom(options = {}) {
+    if (countDisplayableSessions() < SESSION_LIMIT) return true;
+    const room = await withSessionTransition(scope => makeRoomForSession(scope, options));
+    if (room?.cleanup?.inScope()) await clearDeletedHistory(room.sessionId, room.cleanup);
+    return Boolean(room);
+  }
+
+  function notifyRunContinues() {
+    showPluginToast(tr('sessionSwitchRunningToast'), { status: 'info', key: 'session-run-continues' });
   }
 
   function switchSession(sessionId) {
@@ -167,23 +215,13 @@
   }
 
   async function switchToSession(sessionId, draftScope) {
-    const runningActive = getActiveSession(getState());
-    if (runningActive && isSessionRunning(runningActive)) {
-      const approved = await showPluginConfirm({
-        title: tr('sessionSwitchRunningTitle'),
-        message: tr('sessionSwitchRunningMessage'),
-        confirmLabel: tr('sessionSwitchRunningConfirm')
-      });
-      if (!approved) {
-        return;
-      }
-    }
-    if (getDraftScope?.() !== draftScope) return;
+    const leavingRunning = isSessionRunning(getActiveSession(getState()));
     readPanelInputs();
     await flushComposerDraft?.();
     if (getDraftScope?.() !== draftScope) return;
     setState(setActiveSession(getState(), sessionId));
     applyStateToPanel();
+    if (leavingRunning && getState().activeSessionId === sessionId) notifyRunContinues();
     const destinationScope = getDraftScope?.();
     await syncSessionProvider?.();
     if (getDraftScope?.() !== destinationScope) return;
@@ -198,13 +236,14 @@
     if (cleanup?.inScope()) await clearDeletedHistory(sessionId, cleanup);
   }
 
-  async function deleteFromView(sessionId, shared) {
+  async function deleteFromView(sessionId, shared, options = {}) {
     const target = (getState().sessions || []).find(session => session.id === sessionId);
     if (!target) {
       return;
     }
+    const toastKey = deleteToastKey(sessionId);
     if (isSessionRunning(target)) {
-      showPluginToast(tr('deleteSessionRunningToast'), { status: 'warning' });
+      showPluginToast(tr('deleteSessionRunningToast'), { status: 'warning', key: toastKey });
       return;
     }
 
@@ -258,11 +297,14 @@
         }
       }
 
-      const approved = empty || await showPluginConfirm({
+      // A session deleted to make room was already confirmed by name.
+      const approved = empty || options.approved === true || await showPluginConfirm({
         title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
         message: lastSession
           ? tr('resetSessionMessage')
-          : [getSessionDisplayTitle(target), '', tr('deleteSessionMessage')].join('\n'),
+          : [getSessionDisplayTitle(target), '',
+            // The record's own agent decides what Native can clear, not the panel's.
+            tr(isAntigravitySession?.(target) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')].join('\n'),
         confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
         cancelLabel: tr('confirmDefaultCancel'),
         destructive: true
@@ -282,15 +324,23 @@
       if (!inScope()) return;
       assertCurrent();
     } catch (error) {
+      // Uncertain outcomes stay until dismissed; refusals that need no action
+      // expire. One key per session, so a retry's result replaces this one.
+      const uncertain = committed || !['shared_session_conflict', 'history_clear_busy'].includes(error?.code);
       const message = committed
         ? tx('The saved session was deleted, but this page changed. Its local content was kept.',
           '已删除存储的会话，但当前页面已发生变化，已保留页面中的内容。')
         : error?.code === 'shared_session_conflict'
-          ? tx('This session changed in another tab and was not deleted.', '此会话已在其他标签页中更改，未被删除。')
+          // Our own route/account change during the confirm is not another tab.
+          ? (inScope()
+            ? tx('This session changed in another tab and was not deleted. Check it, then try again.',
+              '此会话已在其他标签页中更改，未被删除。请查看后重试。')
+            : tx('The project or account changed while you were confirming, so the session was not deleted.',
+              '确认期间项目或账号已切换，会话未被删除。'))
           : error?.code === 'history_clear_busy'
             ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
             : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
-      showPluginToast(message, { status: 'warning', sticky: true });
+      showPluginToast(message, { status: 'warning', sticky: uncertain, key: toastKey });
       return;
     }
 
@@ -299,13 +349,14 @@
     if (!inScope()) return;
     applyStateToPanel();
     if (empty || localOnly) {
-      showPluginToast(tr('deleteSessionDeletedToast'), { status: 'info' });
+      showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: toastKey });
       return;
     }
     return { threadId, assertScope, inScope };
   }
 
   async function clearDeletedHistory(sessionId, { threadId, assertScope, inScope }) {
+    const key = deleteToastKey(sessionId);
     try {
       const response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',
@@ -313,17 +364,16 @@
       }, { assertCurrent: assertScope });
       if (!inScope()) return;
       if (!response?.ok) {
-        showPluginToast(tr('deleteSessionHistoryFailedToast', { message: response?.error?.message || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true });
+        showPluginToast(tr('deleteSessionHistoryFailedToast', { message: response?.error?.message || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true, key });
       } else if (response.result?.skipped && response.result?.reason === 'external_agent_history') {
-        showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'info' });
-      } else if (response.result?.skipped) {
-        showPluginToast(tr('deleteSessionNoThreadToast'), { status: 'info' });
+        showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'success', key });
       } else {
-        showPluginToast(tr('deleteSessionDoneToast'), { status: 'completed' });
+        // missing_thread_id (a brand-new or draft-only session) is a plain success.
+        showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key });
       }
     } catch (error) {
       if (!inScope()) return;
-      showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true });
+      showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true, key });
     }
   }
   function renderSessionList(options = {}) {
@@ -410,6 +460,7 @@
       bindActiveSessionHeader,
       startNewSession,
       switchSession,
+      ensureSessionRoom,
       isTransitioning: () => transitionToken !== null,
       deleteSessionWithConfirm,
       renderSessionList,

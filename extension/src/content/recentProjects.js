@@ -778,7 +778,9 @@
       message: [
         sessionRecordDisplayTitle(record),
         '',
-        storedRunning ? tr('recentProjects_zombieDeleteConfirm') : tr('deleteSessionMessage')
+        // The dashboard has no active agent; the record says what Native can clear.
+        storedRunning ? tr('recentProjects_zombieDeleteConfirm')
+          : tr(SessionState?.isAntigravitySession?.(record) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')
       ].join('\n'),
       confirmLabel: tr('deleteSessionConfirm'),
       cancelLabel: tr('confirmDefaultCancel'),

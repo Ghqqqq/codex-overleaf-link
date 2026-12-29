@@ -462,6 +462,8 @@
     },
     applyStateToPanel,
     showPluginToast,
+    // sessionManager is composed below; forks run only after startup.
+    ensureSessionRoom: options => sessionManager.ensureSessionRoom(options),
     tr
   });
   const runResultActions = Modules.RunResultActions.create({

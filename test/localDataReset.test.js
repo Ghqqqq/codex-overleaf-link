@@ -498,9 +498,9 @@ test('agy: thread deletion returns skipped external_agent_history and UI surface
   }
   assert.equal(
     I18n.t('en', 'deleteSessionExternalAgentHistoryToast'),
-    "This Antigravity conversation stays in Antigravity's local history on this computer. Clear local history removes it."
+    'Session deleted. Antigravity keeps its own history of this session on this computer; Clear local history removes it.'
   );
-  assert.match(I18n.t('zh', 'deleteSessionExternalAgentHistoryToast'), /Antigravity 对话仍保存在本机 Antigravity 的历史中/);
+  assert.match(I18n.t('zh', 'deleteSessionExternalAgentHistoryToast'), /Antigravity 仍在本机保留这个会话的历史/);
   assert.match(I18n.t('zh', 'deleteSessionExternalAgentHistoryToast'), /清理本地历史/);
 
   // Verify RecentProjects dashboard session delete also picks the Antigravity toast.
