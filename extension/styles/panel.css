@@ -210,6 +210,8 @@
 .codex-provider-v2 .codex-provider-advanced summary { padding: 8px 0; font-weight: 500; }
 .codex-provider-v2 .codex-provider-advanced[open] summary { margin-bottom: 8px; }
 .codex-provider-v2 .codex-provider-disclosure { margin-top: 24px; background: var(--provider-bg); color: var(--provider-muted); padding: 10px 12px; }
+/* Set when "Save and use" is blocked by the unchecked disclosure. */
+.codex-provider-v2 .codex-provider-disclosure[data-attention="true"] { outline: 2px solid var(--provider-danger); outline-offset: 2px; color: inherit; }
 .codex-provider-v2 .codex-provider-test-row { background: transparent; border: 0; padding: 12px 0 0; box-shadow: none; gap: 8px; }
 .codex-provider-v2 .codex-provider-test-copy > span { display: none; }
 .codex-provider-v2 .codex-provider-test-controls { grid-template-columns: minmax(0,1fr) auto; }
@@ -892,41 +894,32 @@
 }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel [data-skills-back] svg { width: 17px; height: 17px; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel [data-skills-back]:hover { background: var(--wb-input); color: var(--wb-fg); }
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-master {
-  display: block;
-  box-sizing: border-box;
-  min-height: 0;
-  height: auto;
-  margin: 0 0 25px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-master-row {
+/* Manage skills: a search field, then one section per catalog. Each section
+   header carries that catalog's switch and its "N of M enabled" count. */
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search { display: flex; align-items: center; gap: 9px; min-width: 0; min-height: 32px; margin: 0 0 22px; padding: 0 11px; border: 1px solid var(--wb-line); border-radius: 7px; background: var(--wb-surface); }
+/* The ring sits on the field box; the bare input inside draws none. */
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search:focus-within { outline: 2px solid var(--wb-green); outline-offset: 2px; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search-mark { position: relative; display: inline-block; flex: 0 0 11px; width: 11px; height: 11px; margin-right: 3px; border: 1.3px solid var(--wb-muted); border-radius: 50%; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search-mark::after { position: absolute; content: ""; width: 5px; height: 1.3px; background: var(--wb-muted); right: -4px; bottom: -2px; transform: rotate(45deg); }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search .codex-skills-search-input { flex: 1 1 auto; width: 100%; min-width: 0; min-height: 30px; margin: 0; padding: 4px 0; border: 0; border-radius: 0; background: transparent; color: var(--wb-fg); font-size: var(--tl-text-sm, 12px); cursor: text; outline: none; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search .codex-skills-search-input::placeholder { color: var(--wb-muted); opacity: .8; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog { margin: 0 0 25px; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 44px;
   align-items: center;
   gap: 12px;
-  min-height: 0;
-  padding: 0;
   margin: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  padding: 0;
+  cursor: pointer;
 }
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-master-copy { min-width: 0; }
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-master-row .codex-project-settings-row-label { font-size: var(--tl-text-md, 13px); font-weight: 500; line-height: 1.55; }
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-help {
-  display: block;
-  margin: 3px 0 0;
-  color: var(--wb-muted);
-  font-size: var(--tl-text-sm, 12px);
-  font-weight: 400;
-  line-height: 1.6;
-}
-#codex-overleaf-panel .codex-settings-workbench .codex-wb-skills-list-title { margin: 0 0 7px; color: var(--wb-muted); font-size: var(--tl-text-xs, 11px); font-weight: 500; line-height: 1.5; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-copy { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-title { color: var(--wb-fg); font-size: var(--tl-text-md, 13px); font-weight: 500; line-height: 1.55; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-count { color: var(--wb-muted); font-size: var(--tl-text-xs, 11px); font-weight: 400; line-height: 1.5; font-variant-numeric: tabular-nums; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-help { display: block; margin: 3px 0 9px; color: var(--wb-muted); font-size: var(--tl-text-sm, 12px); font-weight: 400; line-height: 1.6; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-bulk { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin: 0 0 6px; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-bulk .codex-set-btn { min-height: 26px; padding: 2px 10px; font-size: var(--tl-text-xs, 11px); }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-bulk .codex-set-btn:disabled { opacity: .5; cursor: default; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-divider { display: none; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-local-skill-list {
   display: flex;
@@ -988,6 +981,9 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* Built-in skills are few and their descriptions explain behaviour, so they wrap. */
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-local-skill-row[data-scope="codex-overleaf"] .codex-local-skill-description,
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-local-skill-note { overflow: visible; white-space: normal; text-overflow: clip; overflow-wrap: anywhere; }
 #codex-overleaf-panel .codex-settings-workbench .codex-local-skill-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 44px; }
 #codex-overleaf-panel .codex-settings-workbench .codex-local-skill-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin: 0; }
 #codex-overleaf-panel .codex-settings-workbench .codex-local-skill-actions button { min-height: 29px; height: auto; padding: 4px 8px; font-size: var(--tl-text-xs, 11px); line-height: 1.5; white-space: normal; }
@@ -1041,6 +1037,7 @@
 #codex-overleaf-panel .codex-settings-workbench .codex-local-skill-row[data-disabled="true"] .codex-local-skill-copy,
 #codex-overleaf-panel .codex-settings-workbench .codex-local-skill-row[data-disabled="true"] .codex-local-skill-icon { opacity: .55; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-project-settings-empty { padding: 10px 12px; margin: 0; color: var(--wb-muted); font-size: var(--tl-text-sm, 12px); line-height: 1.6; }
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-project-settings-empty[data-tone="failed"] { color: var(--tl-fail); }
 @media (max-width: 640px) {
   #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel .codex-custom-instructions-title { font-size: 17px; }
   #codex-overleaf-panel .codex-settings-workbench .codex-skills-panel [data-skills-back] { inset-inline-start: -21px; width: 23px; min-width: 23px; }
@@ -2366,6 +2363,10 @@
   color: var(--tl-fg-3);
   font-size: var(--tl-text-sm, 12px);
   line-height: 1.35;
+}
+
+#codex-overleaf-panel .codex-project-settings-empty[data-tone="failed"] {
+  color: var(--tl-fail);
 }
 
 #codex-overleaf-panel .codex-project-settings-status[data-status="failed"] {

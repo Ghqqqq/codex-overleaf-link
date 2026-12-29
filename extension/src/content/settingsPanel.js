@@ -242,11 +242,7 @@
             </summary>
             <div class="codex-set-card">
               <div class="codex-set-note" data-skills-antigravity-note data-tone="info" hidden></div>
-              <label class="codex-project-settings-row codex-project-settings-row--switch">
-                <span class="codex-project-settings-row-label" data-i18n="loadCodexLocalSkills">Load local Codex skills</span>
-                <input type="checkbox" class="codex-switch" data-load-codex-local-skills>
-              </label>
-              <p class="codex-set-row-help" data-i18n="loadCodexLocalSkillsHelp">Pull skills from your local Codex installation.</p>
+              <p class="codex-set-row-help" data-i18n="skillsCardHelp">Choose which Codex Overleaf skills and local Codex skills runs can use.</p>
               <button type="button" class="codex-skills-entry" data-skills-entry>
                 <span class="codex-skills-entry-label" data-i18n="skillsManageEntry">Manage skills</span>
                 <span class="codex-skills-entry-summary" data-skills-entry-summary></span>
@@ -264,17 +260,38 @@
           </div>
           <span class="codex-set-saved" data-set-saved hidden><svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg><span data-i18n="settingsSaved">Saved</span></span>
         </div>
-        <div class="codex-set-card">
-          <label class="codex-project-settings-row codex-project-settings-row--switch">
-            <span class="codex-project-settings-row-label" data-i18n="loadCodexOverleafSkills">Load Codex Overleaf skills</span>
-            <input type="checkbox" class="codex-switch" data-load-codex-overleaf-skills>
+        <label class="codex-skills-search">
+          <span class="codex-skills-search-mark" aria-hidden="true"></span>
+          <input type="search" class="codex-set-select codex-skills-search-input" data-skills-search autocomplete="off" spellcheck="false" placeholder="${t(instance, 'skillsSearchPlaceholder')}" aria-label="${t(instance, 'skillsSearchPlaceholder')}">
+        </label>
+        <div class="codex-skills-catalog" data-skills-catalog="codex-overleaf">
+          <label class="codex-skills-catalog-head">
+            <span class="codex-skills-catalog-copy">
+              <span class="codex-skills-catalog-title" data-i18n="codexOverleafSkillsTitle">Codex Overleaf skills</span>
+              <span class="codex-skills-catalog-count" data-skills-count="codex-overleaf" aria-live="polite" hidden></span>
+            </span>
+            <input type="checkbox" class="codex-switch" data-load-codex-overleaf-skills data-i18n-aria-label="loadCodexOverleafSkills" aria-label="Use Codex Overleaf skills">
           </label>
+          <p class="codex-set-row-help codex-skills-catalog-help" data-i18n="codexOverleafSkillsCatalogHelp">Skills that ship with this extension. The switch turns them all off without changing each skill's own setting.</p>
+          <div class="codex-skills-divider"></div>
+          <div class="codex-local-skill-list" data-local-skill-list></div>
         </div>
-        <div class="codex-skills-divider"></div>
-        <div class="codex-local-skill-list" data-local-skill-list></div>
-        <div class="codex-skills-divider"></div>
-        <div class="codex-wb-skills-list-title codex-wb-skills-caption" data-i18n="codexLocalSkillsTitle">Local Codex skills</div>
-        <div class="codex-local-skill-list" data-codex-local-skill-list></div>
+        <div class="codex-skills-catalog" data-skills-catalog="codex-local">
+          <label class="codex-skills-catalog-head">
+            <span class="codex-skills-catalog-copy">
+              <span class="codex-skills-catalog-title" data-i18n="codexLocalSkillsTitle">Local Codex skills</span>
+              <span class="codex-skills-catalog-count" data-skills-count="codex-local" aria-live="polite" hidden></span>
+            </span>
+            <input type="checkbox" class="codex-switch" data-load-codex-local-skills data-i18n-aria-label="loadCodexLocalSkills" aria-label="Use local Codex skills">
+          </label>
+          <p class="codex-set-row-help codex-skills-catalog-help" data-i18n="loadCodexLocalSkillsHelp">Skills from your local Codex installation. The switch turns them all off without changing each skill's own setting.</p>
+          <div class="codex-skills-bulk">
+            <button type="button" class="codex-set-btn" data-skills-bulk="enable">Enable all</button>
+            <button type="button" class="codex-set-btn" data-skills-bulk="disable">Disable all</button>
+          </div>
+          <div class="codex-skills-divider"></div>
+          <div class="codex-local-skill-list" data-codex-local-skill-list></div>
+        </div>
       </section>
     `;
 
@@ -434,9 +451,8 @@
       updateGovernanceNotes(instance);
     }
     if (Object.prototype.hasOwnProperty.call(state, 'skillToggles')) {
-      // The local-skills switch lives on the settings screen; the Codex Overleaf
-      // master switch lives on the skills screen. Both are reachable from the
-      // shared container, so query that instead of a single screen root.
+      // Both catalog switches live in the Manage skills screen headers, outside
+      // the settings root, so query the shared container instead.
       const scope = instance?.container || root;
       const toggles = state.skillToggles || {};
       setChecked(scope, '[data-preload-project-context]', toggles.preloadProjectContext !== false);

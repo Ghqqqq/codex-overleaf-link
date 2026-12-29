@@ -900,56 +900,99 @@
     };
   }
 
+  // Localized message for the error code, followed by the specific reason the
+  // Native Host gave (without its "[code] " prefix) when that adds information.
   function formatError(instance, error) {
     const code = error?.code || error?.details?.code || '';
+    const english = {};
+    const tx = (en, zh) => { english[zh] = en; english[en] = en; return instance.tx(en, zh); };
     const messages = {
-      provider_auth_rejected: instance.tx('The provider rejected the API key.', '模型服务拒绝了 API 密钥。'),
-      provider_model_not_found: instance.tx('The configured model was not found.', '未找到所配置的模型。'),
-      provider_protocol_incompatible: instance.tx('The endpoint is incompatible with the selected API protocol.', '端点与所选 API 协议不兼容。'),
-      provider_request_rejected: instance.tx('The provider rejected the probe request. Review the model and compatibility settings.', '模型服务拒绝了探测请求，请检查模型和兼容设置。'),
-      provider_agent_tools_incompatible: instance.tx('The model answered, but it could not complete the Codex tool-call loop.', '模型能够回答，但无法完成 Codex 工具调用闭环。'),
-      provider_stream_tool_parse_failed: instance.tx('Streaming tool calls were malformed. Test again with Auto or Buffered upstream responses.', '流式工具调用解析异常，请使用“自动”或“缓冲上游响应”后重新测试。'),
-      provider_response_invalid: instance.tx('The provider completed without usable text or tool calls.', '模型服务结束了请求，但没有返回可用文本或工具调用。'),
-      provider_configuration_invalid: instance.tx('Review the endpoint, authentication, headers, and compatibility settings.', '请检查端点、鉴权、请求头和兼容设置。'),
-      provider_connection_timeout: instance.tx('The provider connection timed out.', '连接模型服务超时。'),
-      provider_revision_conflict: instance.tx('This provider changed in another tab. Reload it and retry.', '此模型服务已在其他标签页发生变化，请刷新后重试。'),
-      provider_protocol_negotiation_required: instance.tx('The Auto protocol could not be negotiated for this model.', '无法为此模型自动协商 API 协议。')
+      provider_auth_rejected: tx('The provider rejected the API key.', '模型服务拒绝了 API 密钥。'),
+      provider_model_not_found: tx('The configured model was not found.', '未找到所配置的模型。'),
+      provider_protocol_incompatible: tx('The endpoint is incompatible with the selected API protocol.', '端点与所选 API 协议不兼容。'),
+      provider_request_rejected: tx('The provider rejected the probe request. Review the model and compatibility settings.', '模型服务拒绝了探测请求，请检查模型和兼容设置。'),
+      provider_agent_tools_incompatible: tx('The model answered, but it could not complete the Codex tool-call loop.', '模型能够回答，但无法完成 Codex 工具调用闭环。'),
+      provider_stream_tool_parse_failed: tx('Streaming tool calls were malformed. Test again with Auto or Buffered upstream responses.', '流式工具调用解析异常，请使用“自动”或“缓冲上游响应”后重新测试。'),
+      provider_response_invalid: tx('The provider completed without usable text or tool calls.', '模型服务结束了请求，但没有返回可用文本或工具调用。'),
+      provider_configuration_invalid: tx('Review the endpoint, authentication, headers, and compatibility settings.', '请检查端点、鉴权、请求头和兼容设置。'),
+      provider_connection_timeout: tx('The provider connection timed out.', '连接模型服务超时。'),
+      provider_revision_conflict: tx('This provider changed in another tab. Reload it and retry.', '此模型服务已在其他标签页发生变化，请刷新后重试。'),
+      provider_protocol_negotiation_required: tx('The Auto protocol could not be negotiated for this model.', '无法为此模型自动协商 API 协议。')
     };
     Object.assign(messages, {
-      provider_store_busy: instance.tx('Provider settings are being updated by another Native Host. Retry shortly.', '其他 Native Host 正在更新模型服务设置，请稍后重试。'),
-      provider_store_too_large: instance.tx('Provider settings exceed the storage limit. Reduce the configuration and retry.', '模型服务设置超过存储上限，请精简配置后重试。'),
-      provider_store_unavailable: instance.tx('Provider settings could not be read or saved. Check the local service and retry.', '无法读取或保存模型服务设置，请检查本机服务后重试。'),
-      provider_store_corrupt: instance.tx('Stored provider settings are inconsistent or invalid. Repair the local configuration before retrying.', '已存储的模型服务设置不一致或无效，请修复本机配置后重试。'),
-      provider_not_found: instance.tx('The selected provider no longer exists. Refresh the provider list.', '所选模型服务已不存在，请刷新服务列表。'),
-      provider_dns_failed: instance.tx('The provider hostname could not be resolved. Check the endpoint and network.', '无法解析模型服务域名，请检查端点和网络。'),
-      provider_tls_failed: instance.tx('A secure connection to the provider could not be established. Check the endpoint certificate.', '无法与模型服务建立安全连接，请检查端点证书。'),
-      provider_rate_limited: instance.tx('The provider is rate limiting requests. Retry later.', '模型服务已限制请求频率，请稍后重试。'),
-      provider_model_not_configured: instance.tx('The selected model is not configured for this provider.', '当前模型服务未配置所选模型。'),
-      provider_selection_unavailable: instance.tx('The selected provider or model is unavailable. Review the project selection.', '所选模型服务或模型不可用，请检查当前项目的选择。'),
-      provider_disclosure_required: instance.tx('Confirm the provider endpoint before activation.', '启用前请确认模型服务端点。'),
-      provider_secret_invalid: instance.tx('The API key change could not be accepted. Review the key settings.', '无法接受此次 API 密钥变更，请检查密钥设置。'),
-      provider_model_catalog_unavailable: instance.tx('The provider model catalog could not be loaded. Retry shortly.', '无法加载模型服务的模型目录，请稍后重试。'),
-      antigravity_not_found: instance.tx('Antigravity CLI (agy) was not found on this machine. Install agy and retry.', '本机未找到 Antigravity CLI（agy），请安装 agy 后重试。'),
-      antigravity_auth_required: instance.tx('Sign in with Google in Antigravity before activating or loading models.', '请先在 Antigravity 中完成 Google 登录，再启用或加载模型。'),
-      antigravity_unsupported_operation: instance.tx('This operation is not supported while Antigravity is selected.', '使用 Antigravity 时不支持此操作。'),
-      antigravity_login_timeout: instance.tx('Google sign-in for Antigravity timed out. Click Sign in with Google to try again.', 'Antigravity 的 Google 登录超时，请重新点击“使用 Google 登录”。'),
-      antigravity_login_cancelled: instance.tx('Sign-in cancelled', '已取消登录'),
-      antigravity_login_failed: instance.tx('Google sign-in for Antigravity failed. Check your browser and network, then retry.', 'Antigravity 的 Google 登录失败，请检查浏览器和网络后重试。'),
-      antigravity_status_failed: instance.tx('Could not check Antigravity status. Confirm agy works locally and refresh status.', '无法检查 Antigravity 状态，请确认本机可以运行 agy 后刷新状态。'),
-      antigravity_models_unavailable: instance.tx('Antigravity could not load the Gemini model list. Check sign-in status and retry.', 'Antigravity 无法加载 Gemini 模型列表，请检查登录状态后重试。'),
-      antigravity_mode_unavailable: instance.tx('Antigravity could not switch to the required permission mode. Update agy and retry.', 'Antigravity 无法切换到所需的权限模式，请更新 agy 后重试。'),
-      antigravity_rate_limited: instance.tx('Antigravity reached a request rate or quota limit. Wait briefly and retry.', 'Antigravity 触发了请求频率或配额限制，请稍候重试。'),
-      antigravity_runtime_error: instance.tx('Antigravity could not complete this operation. Refresh status and retry.', 'Antigravity 无法完成此操作，请刷新状态后重试。'),
-      native_unavailable: instance.tx('The local service is unavailable. Check the Native Host connection.', '本机服务不可用，请检查 Native Host 连接。'),
-      provider_request_failed: instance.tx('The provider operation failed. Review the settings and retry.', '模型服务操作失败，请检查设置后重试。')
+      provider_store_busy: tx('Provider settings are being updated by another Native Host. Retry shortly.', '其他 Native Host 正在更新模型服务设置，请稍后重试。'),
+      provider_store_too_large: tx('Provider settings exceed the storage limit. Reduce the configuration and retry.', '模型服务设置超过存储上限，请精简配置后重试。'),
+      provider_store_unavailable: tx('Provider settings could not be read or saved. Check the local service and retry.', '无法读取或保存模型服务设置，请检查本机服务后重试。'),
+      provider_store_corrupt: tx('Stored provider settings are inconsistent or invalid. Repair the local configuration before retrying.', '已存储的模型服务设置不一致或无效，请修复本机配置后重试。'),
+      provider_not_found: tx('The selected provider no longer exists. Refresh the provider list.', '所选模型服务已不存在，请刷新服务列表。'),
+      provider_dns_failed: tx('The provider hostname could not be resolved. Check the endpoint and network.', '无法解析模型服务域名，请检查端点和网络。'),
+      provider_tls_failed: tx('A secure connection to the provider could not be established. Check the endpoint certificate.', '无法与模型服务建立安全连接，请检查端点证书。'),
+      provider_rate_limited: tx('The provider is rate limiting requests. Retry later.', '模型服务已限制请求频率，请稍后重试。'),
+      provider_quota_exceeded: tx('The provider account has run out of quota or balance. Check its plan or billing, then retry.', '模型服务账户的配额或余额已用尽。请检查套餐或账单后重试。'),
+      provider_base_url_invalid: tx('The Base URL is not valid. Enter a full http(s) address without a user name, password, query string or fragment.', '基础 URL 无效。请填写完整的 http(s) 地址，不要包含用户名、密码、查询参数或片段。'),
+      provider_base_url_insecure: tx('The Base URL must use HTTPS. Plain HTTP is allowed only for localhost.', '基础 URL 必须使用 HTTPS；仅 localhost 允许使用 HTTP。'),
+      provider_test_spawn_failed: tx('The connection test could not start local Codex. Check that the Codex CLI is installed and runs, then retry.', '连接测试无法启动本机 Codex。请确认 Codex CLI 已安装并可运行后重试。'),
+      provider_model_not_configured: tx('The selected model is not configured for this provider.', '当前模型服务未配置所选模型。'),
+      provider_selection_unavailable: tx('The selected provider or model is unavailable. Review the project selection.', '所选模型服务或模型不可用，请检查当前项目的选择。'),
+      provider_disclosure_required: tx('Confirm the provider endpoint before activation.', '启用前请确认模型服务端点。'),
+      provider_secret_invalid: tx('The API key change could not be accepted. Review the key settings.', '无法接受此次 API 密钥变更，请检查密钥设置。'),
+      provider_model_catalog_unavailable: tx('The provider model catalog could not be loaded. Retry shortly.', '无法加载模型服务的模型目录，请稍后重试。'),
+      antigravity_not_found: tx('Antigravity CLI (agy) was not found on this machine. Install agy and retry.', '本机未找到 Antigravity CLI（agy），请安装 agy 后重试。'),
+      antigravity_auth_required: tx('Sign in with Google in Antigravity before activating or loading models.', '请先在 Antigravity 中完成 Google 登录，再启用或加载模型。'),
+      antigravity_unsupported_operation: tx('This operation is not supported while Antigravity is selected.', '使用 Antigravity 时不支持此操作。'),
+      antigravity_login_timeout: tx('Google sign-in for Antigravity timed out. Click Sign in with Google to try again.', 'Antigravity 的 Google 登录超时，请重新点击“使用 Google 登录”。'),
+      antigravity_login_cancelled: tx('Sign-in cancelled', '已取消登录'),
+      antigravity_login_failed: tx('Google sign-in for Antigravity failed. Check your browser and network, then retry.', 'Antigravity 的 Google 登录失败，请检查浏览器和网络后重试。'),
+      antigravity_status_failed: tx('Could not check Antigravity status. Confirm agy works locally and refresh status.', '无法检查 Antigravity 状态，请确认本机可以运行 agy 后刷新状态。'),
+      antigravity_models_unavailable: tx('Antigravity could not load the Gemini model list. Check sign-in status and retry.', 'Antigravity 无法加载 Gemini 模型列表，请检查登录状态后重试。'),
+      antigravity_mode_unavailable: tx('Antigravity could not switch to the required permission mode. Update agy and retry.', 'Antigravity 无法切换到所需的权限模式，请更新 agy 后重试。'),
+      antigravity_rate_limited: tx('Antigravity reached a request rate or quota limit. Wait briefly and retry.', 'Antigravity 触发了请求频率或配额限制，请稍候重试。'),
+      antigravity_runtime_error: tx('Antigravity could not complete this operation. Refresh status and retry.', 'Antigravity 无法完成此操作，请刷新状态后重试。'),
+      native_unavailable: tx('The local service is unavailable. Check the Native Host connection.', '本机服务不可用，请检查 Native Host 连接。'),
+      provider_request_failed: tx('The provider operation failed. Review the settings and retry.', '模型服务操作失败，请检查设置后重试。')
     });
-    if (messages[code]) {
-      return messages[code];
+    const rawMessage = String(error?.details?.message || error?.message || '');
+    const message = messages[code]
+      || (/^(?:antigravity_|ACP_)/i.test(code) || /\[(?:antigravity_|ACP_)[^\]]*\]/i.test(rawMessage)
+        ? messages.antigravity_runtime_error : '');
+    // Only Native responses carry a reason; client-side errors are already worded for the user.
+    const nativeReason = error?.details?.message ? sanitizeProviderReason(error.details.message) : '';
+    const generic = tx('Provider operation failed.', '模型服务操作失败。');
+    const genericReason = GENERIC_NATIVE_REASONS.has(comparableText(nativeReason));
+    if (!message) {
+      if (nativeReason) return genericReason ? generic : reasonText(instance, generic, nativeReason);
+      return sanitizeProviderReason(error?.message) || generic;
     }
-    if (/^(?:antigravity_|ACP_)/i.test(code) || /\[(?:antigravity_|ACP_)[^\]]*\]/i.test(String(error?.message || ''))) {
-      return messages.antigravity_runtime_error;
-    }
-    return error?.message || instance.tx('Provider operation failed.', '模型服务操作失败。');
+    const redundant = !nativeReason || genericReason
+      || comparableText(nativeReason) === comparableText(english[message] || message);
+    return redundant ? message : reasonText(instance, message, nativeReason);
+  }
+
+  // Native defaults that add nothing to a localized message.
+  const GENERIC_NATIVE_REASONS = new Set(['provider operation failed', 'provider request failed']);
+
+  function reasonText(instance, message, reason) {
+    return message + instance.tx(' Reason: ', '原因：') + reason;
+  }
+
+  function comparableText(value) {
+    return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+
+  // Native already redacts provider messages; this keeps the display copy short
+  // and strips internal "[code]" markers and any credential-looking token.
+  function sanitizeProviderReason(value) {
+    let text = String(value || '')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/^(?:\s*\[[A-Za-z0-9_.:-]+\])+\s*/, '')
+      .replace(/\[(?:provider_|antigravity_|ACP_)[A-Za-z0-9_.:-]*\]\s*/gi, '')
+      .replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+      .replace(/\b(api[_ -]?key|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+      .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text.length > 300) text = text.slice(0, 299).trimEnd() + '…';
+    return text;
   }
 
   function createClientError(code, message) {
@@ -963,5 +1006,8 @@
     instance.dialog?.destroy?.();
   }
 
-  window.CodexOverleafProviderSettingsCoordinator = { create };
+  window.CodexOverleafProviderSettingsCoordinator = {
+    create,
+    formatProviderError: (error, tx = english => english) => formatError({ tx }, error)
+  };
 })();

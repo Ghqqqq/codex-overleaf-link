@@ -39,6 +39,14 @@
     { id: 'glm', name: 'GLM', short: 'G', ...PROVIDER_CONNECTIONS.glm.anthropic },
     { id: 'deepseek', name: 'DeepSeek', short: 'D', ...PROVIDER_CONNECTIONS.deepseek.anthropic }
   ];
+  // Placeholder hints only; a model ID is never inferred or filled in.
+  const PRESET_EXAMPLE_MODEL_IDS = Object.freeze({
+    'openai-compatible': 'gpt-4.1',
+    'anthropic-compatible': 'claude-sonnet-4-5',
+    kimi: 'kimi-k2-turbo-preview',
+    glm: 'glm-4.6',
+    deepseek: 'deepseek-chat'
+  });
   const MODEL_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
   function getPresetConnectionInfo(baseUrl) {
@@ -61,6 +69,43 @@
 
   function getProviderPresets() {
     return PROVIDER_PRESETS.map(preset => ({ ...preset }));
+  }
+
+  // An example model ID for the add-model placeholder: the chosen shortcut
+  // first, then a recognized preset address, then the Anthropic protocol.
+  function getExampleModelId({ presetId = '', baseUrl = '', wireApiPreference = '' } = {}) {
+    const has = id => Object.prototype.hasOwnProperty.call(PRESET_EXAMPLE_MODEL_IDS, id);
+    if (has(presetId)) return PRESET_EXAMPLE_MODEL_IDS[presetId];
+    const info = getPresetConnectionInfo(baseUrl);
+    if (info && has(info.id)) return PRESET_EXAMPLE_MODEL_IDS[info.id];
+    if (normalizeText(wireApiPreference) === 'anthropic' && presetId !== 'custom') {
+      return PRESET_EXAMPLE_MODEL_IDS['anthropic-compatible'];
+    }
+    return '';
+  }
+
+  // Mirrors the Native Host Base URL rules so the form can explain a problem
+  // before saving. Returns the Native error code and a specific reason.
+  function validateBaseUrl(value) {
+    const text = normalizeText(value);
+    const fail = (code, reason) => ({ ok: false, code, reason });
+    if (!text) return fail('provider_base_url_invalid', 'missing');
+    let parsed;
+    try {
+      parsed = new URL(text);
+    } catch (_error) {
+      return fail('provider_base_url_invalid', 'invalid');
+    }
+    if (!['https:', 'http:'].includes(parsed.protocol) || !parsed.hostname) return fail('provider_base_url_invalid', 'invalid');
+    if (parsed.username || parsed.password) return fail('provider_base_url_invalid', 'credentials');
+    if (parsed.search || parsed.hash) return fail('provider_base_url_invalid', 'query');
+    if (parsed.protocol !== 'https:' && !isLoopbackHost(parsed.hostname)) return fail('provider_base_url_insecure', 'insecure');
+    return { ok: true, code: '', reason: '' };
+  }
+
+  function isLoopbackHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
   }
 
   function buildPresetDraft(id) {
@@ -415,6 +460,8 @@
     MODEL_EFFORTS,
     isFixedProviderId,
     getProviderPresets,
+    getExampleModelId,
+    validateBaseUrl,
     getPresetConnectionInfo,
     getPresetConnection,
     buildPresetDraft,

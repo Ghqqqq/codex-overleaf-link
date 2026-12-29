@@ -74,6 +74,7 @@
       providerFilter: '',
       modelFilter: '',
       templatePicker: false,
+      presetId: '',
       previousProviderId: 'builtin',
       modelEditor: null,
       verificationStale: false,
@@ -235,6 +236,7 @@
     instance.verifications = {};
     instance.verificationStale = false;
     instance.templatePicker = false;
+    instance.presetId = '';
     instance.modelFilter = '';
     closeModelEditor(instance, false);
     instance.pendingCatalog = null;
@@ -269,10 +271,13 @@
       reload.textContent = tx('Refresh', '刷新');
     }
     instance.root.querySelector('[data-provider-dialog-title]').textContent = tx('Models & providers', '模型与服务');
-    instance.root.querySelector('[data-provider-dialog-experimental]').textContent = tx(
+    const experimental = instance.root.querySelector('[data-provider-dialog-experimental]');
+    experimental.textContent = tx(
       'Third-party experimental',
       '第三方实验性'
     );
+    // Built-in Codex is not a third-party connection.
+    experimental.hidden = !instance.templatePicker && getSelectedProvider(instance)?.kind === 'builtin';
     instance.root.querySelector('[data-provider-dialog-subtitle]').textContent = tx(
       'Connect a provider, configure its models, and choose it for this project.',
       '连接模型服务，管理模型，并选择当前项目使用的连接。'
@@ -844,6 +849,7 @@
     if (template && (!instance.busy || instance.busy === 'failed')) {
       instance.draft = instance.Profiles.buildPresetDraft(template.dataset.providerTemplate);
       instance.draft.name = providerTemplateTitle(instance, template.dataset.providerTemplate);
+      instance.presetId = template.dataset.providerTemplate;
       instance.templatePicker = false;
       instance.dirty = true;
       instance.root.dataset.dirty = 'true';
@@ -998,6 +1004,7 @@
           tone: 'failed',
           title: instance.tx('Confirm the endpoint disclosure before activating this provider.', '启用此服务前，请先确认端点披露说明。')
         });
+        revealDisclosure(instance);
         return;
       }
       instance.callbacks.onActivate?.(context);
@@ -1011,6 +1018,7 @@
           tone: 'failed',
           title: instance.tx('Confirm the endpoint disclosure before activating this provider.', '启用此服务前，请先确认端点披露说明。')
         });
+        revealDisclosure(instance);
         return;
       }
       instance.callbacks.onSave?.(context, { activate: action === 'save-use' });
@@ -1038,6 +1046,8 @@
       return;
     }
     if (event.target.matches('[data-provider-disclosure]')) {
+      const label = event.target.closest('.codex-provider-disclosure');
+      if (label) delete label.dataset.attention;
       renderFooter(instance);
       applyBusyState(instance);
       return;
@@ -1121,6 +1131,7 @@
     }
     if (id === '__new__') instance.previousProviderId = instance.selectedId;
     instance.templatePicker = id === '__new__';
+    instance.presetId = '';
     instance.modelFilter = '';
     instance.verificationStale = false;
     instance.selectedId = id;
@@ -1348,7 +1359,8 @@
   function formatVerification(instance, provider, modelId) {
     const transient = instance.verifications[modelId];
     if (transient?.status === 'failed') {
-      return instance.tx('Failed in this dialog', '本次测试失败') + (transient.errorCode ? ' · ' + transient.errorCode : '');
+      const reason = formatFailureLabel(instance, transient.errorCode);
+      return instance.tx('Failed in this dialog', '本次测试失败') + (reason ? ' · ' + reason : '');
     }
     if (transient?.status === 'tested') {
       return instance.tx('Tested for this draft', '当前草稿已测试');
@@ -1362,6 +1374,33 @@
         : instance.tx('Tested', '已测试');
     }
     return instance.tx('Untested; testing is optional', '尚未测试；测试为可选功能');
+  }
+
+  // Short localized row labels; raw error codes stay out of the model list.
+  function formatFailureLabel(instance, code) {
+    const tx = instance.tx;
+    const labels = {
+      provider_auth_rejected: ['API key rejected', 'API 密钥被拒绝'],
+      provider_model_not_found: ['Model not found', '未找到模型'],
+      provider_rate_limited: ['Rate limited', '请求频率受限'],
+      provider_quota_exceeded: ['Quota or balance used up', '配额或余额已用尽'],
+      provider_connection_timeout: ['Timed out', '连接超时'],
+      provider_dns_failed: ['Host not found', '无法解析域名'],
+      provider_tls_failed: ['Secure connection failed', '安全连接失败'],
+      provider_protocol_incompatible: ['Protocol not supported', '协议不兼容'],
+      provider_protocol_negotiation_required: ['Protocol not detected', '未能检测协议'],
+      provider_request_rejected: ['Request rejected', '请求被拒绝'],
+      provider_response_invalid: ['No usable response', '没有可用响应'],
+      provider_agent_tools_incompatible: ['Tool calls not supported', '不支持工具调用'],
+      provider_stream_tool_parse_failed: ['Streaming tool calls malformed', '流式工具调用异常'],
+      provider_configuration_invalid: ['Check the settings', '请检查配置'],
+      provider_base_url_invalid: ['Invalid Base URL', '基础 URL 无效'],
+      provider_base_url_insecure: ['HTTPS required', '需要 HTTPS'],
+      provider_test_spawn_failed: ['Test could not start', '测试无法启动'],
+      provider_test_cancelled: ['Test cancelled', '测试已取消']
+    };
+    const label = Object.prototype.hasOwnProperty.call(labels, code) ? labels[code] : null;
+    return label ? tx(label[0], label[1]) : '';
   }
 
   function refreshTestState(instance) {
@@ -1552,6 +1591,8 @@
     if (!section) return;
     const tx = instance.tx, provider = getSelectedProvider(instance), draft = instance.draft || provider;
     const models = draft.models || [];
+    const exampleModelId = models.length ? '' : instance.Profiles.getExampleModelId?.({
+      presetId: instance.presetId, baseUrl: draft.baseUrl, wireApiPreference: draft.wireApiPreference }) || '';
     section.innerHTML = '<div class="codex-provider-section-head"><div><h4>' + escapeHtml(tx('Models', '模型'))
       + ' <span>' + models.length + '/32</span></h4><p>' + escapeHtml(tx(
         'Model IDs are sent exactly as configured.', '模型 ID 将按配置原样发送。')) + '</p></div>'
@@ -1582,7 +1623,8 @@
       }).join('') + '</div>'
       + (!models.length ? '<div class="codex-provider-model-empty">' + escapeHtml(tx(
         'Add the first model to finish this connection. No model is inferred from the provider name.',
-        '添加第一个模型以完成配置。服务名称不会被当成模型 ID。')) + '</div>' : '')
+        '添加第一个模型以完成配置。服务名称不会被当成模型 ID。'))
+        + (exampleModelId ? ' ' + escapeHtml(tx(`For example: ${exampleModelId}`, `例如：${exampleModelId}`)) : '') + '</div>' : '')
       + '<p class="codex-provider-help" data-provider-model-no-results hidden>' + escapeHtml(tx('No matching models.', '没有匹配的模型。')) + '</p>';
     refreshModelStatuses(instance);
     filterModelRows(instance);
@@ -1681,7 +1723,7 @@
       + escapeAttr(tx('Close model editor', '关闭模型编辑')) + '"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"></path></svg></button></header>'
       + '<div class="codex-provider-model-editor-body"><div class="codex-provider-model-basics">'
       + field('id', tx('Model ID', '模型 ID'), model.id, 'type="text" maxlength="200" spellcheck="false" autofocus placeholder="'
-        + escapeAttr(tx('Exact model ID from the provider', '填写服务商提供的模型 ID')) + '"')
+        + escapeAttr(formatModelIdPlaceholder(instance, provider)) + '"')
       + '<div class="codex-provider-form-grid">'
       + field('contextWindow', tx('Context window', '上下文窗口'), model.contextWindow, 'type="number" min="8192" max="4000000" step="1"')
       + field('maxOutputTokens', tx('Max output tokens', '最大输出 Token'), model.maxOutputTokens,
@@ -1729,6 +1771,19 @@
       + escapeHtml(id ? tx('Apply', '应用') : tx('Add model', '添加模型')) + '</button></footer>';
     updateModelReasoningSummary(instance);
     if (options.show !== false) { if (modal.showModal) modal.showModal(); else modal.setAttribute('open', ''); }
+  }
+
+  // The example follows the chosen shortcut or a recognized preset address;
+  // it is only a hint and is never filled in.
+  function formatModelIdPlaceholder(instance, draft = {}) {
+    const example = instance.Profiles.getExampleModelId?.({
+      presetId: instance.presetId,
+      baseUrl: draft.baseUrl,
+      wireApiPreference: draft.wireApiPreference
+    }) || '';
+    return example
+      ? instance.tx(`Exact model ID from the provider, e.g. ${example}`, `填写服务商提供的模型 ID，例如 ${example}`)
+      : instance.tx('Exact model ID from the provider', '填写服务商提供的模型 ID');
   }
 
   function updateModelReasoningSummary(instance) {
@@ -1795,12 +1850,41 @@
   function validateConnectionForm(instance) {
     const context = readContext(instance), tx = instance.tx;
     let message = '';
+    const url = context.draft.baseUrl ? instance.Profiles.validateBaseUrl?.(context.draft.baseUrl) : null;
     if (!context.draft.name) message = tx('Enter a provider name.', '请填写服务名称。');
     else if (!context.draft.baseUrl) message = tx('Enter the API Base URL.', '请填写 API 地址。');
+    else if (url && !url.ok) message = formatBaseUrlProblem(instance, url.reason);
     else if (!context.draft.models.length || !context.draft.models.some(model => model.id === context.draft.defaultModelId))
       message = tx('Add at least one model and select a default.', '请添加至少一个模型，并选择默认模型。');
-    if (message) { setStatus(instance, { tone: 'failed', title: message }); return false; }
+    if (message) {
+      setStatus(instance, { tone: 'failed', title: message });
+      if (url && !url.ok) instance.root.querySelector('[data-provider-field="baseUrl"]')?.focus?.();
+      return false;
+    }
     return true;
+  }
+
+  function formatBaseUrlProblem(instance, reason) {
+    const tx = instance.tx;
+    if (reason === 'credentials') return tx('Remove the user name or password from the Base URL, and enter the key under API key instead.',
+      '请从基础 URL 中删除用户名或密码，并在“API 密钥”中填写密钥。');
+    if (reason === 'query') return tx('Remove the query string or fragment from the Base URL. Add query parameters under Advanced compatibility instead.',
+      '请从基础 URL 中删除查询参数或片段；如需参数，请在“高级兼容设置”的查询参数中填写。');
+    if (reason === 'insecure') return tx('Use an https:// Base URL. Plain http:// is allowed only for localhost.',
+      '请使用 https:// 基础 URL；仅 localhost 允许使用 http://。');
+    return tx('Enter a full Base URL that starts with https://, for example https://api.example.com/v1.',
+      '请填写以 https:// 开头的完整基础 URL，例如 https://api.example.com/v1。');
+  }
+
+  // A blocked activation scrolls to the disclosure, focuses it and marks it
+  // until the user changes it, so the footer message has a visible target.
+  function revealDisclosure(instance) {
+    const checkbox = instance.root.querySelector('[data-provider-disclosure]');
+    const label = checkbox?.closest('.codex-provider-disclosure');
+    if (!checkbox || !label) return;
+    label.dataset.attention = 'true';
+    try { label.scrollIntoView?.({ block: 'center', behavior: 'smooth' }); } catch (_error) { label.scrollIntoView?.(); }
+    try { checkbox.focus?.({ preventScroll: true }); } catch (_error) { checkbox.focus?.(); }
   }
 
 

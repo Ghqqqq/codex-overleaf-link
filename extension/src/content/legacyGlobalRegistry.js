@@ -124,7 +124,8 @@
     'ProviderSettingsDialog',
     'RunGuidanceView',
     'RunRecoveryActions',
-    'SessionMenuView'
+    'SessionMenuView',
+    'SkillCatalog'
   ]);
 
   function create(root) {

@@ -1600,6 +1600,8 @@
           'Could not load Codex Overleaf skills. Try again.', '无法加载 Codex Overleaf 技能，请重试。'));
         state = { ...state, codexOverleafSkills: skills };
         saveStateSoon();
+        // The Skills card's "N enabled" counts both catalogs.
+        updateSkillsEntrySummary();
         return skills;
       }).finally(() => { codexOverleafSkillsCatalogPromise = null; });
     }
@@ -2155,7 +2157,7 @@
       if (!compact && !queuedInput && submittedSkillLoadingSettings.loadCodexOverleafSkills !== false) {
         const skills = await primeCodexOverleafSkillsCatalog({ required: true });
         submittedEnabledSkillIds = skills.map(skill => String(skill?.id || '').trim())
-          .filter(id => id && submittedSkillEnabled[id] !== false);
+          .filter(id => id && Modules.SkillCatalog.isSkillEnabled(submittedSkillEnabled, id));
       }
     }
     // Keep the previous mirror's completion events on its own run.
@@ -4272,19 +4274,19 @@
       if (!isCodexOverleafSkillEnabled(id)) {
         continue;
       }
-      const title = id === 'reviewer-response' ? tx('Reviewer response', '审稿回复')
-        : String(skill?.title || skill?.name || id).trim().slice(0, 80) || id;
+      // Settings reads the same localized name/description table.
+      const copy = Modules.SkillCatalog.localizeSkill(skill, tx);
       commands.push({
         id: `skill:${id}`,
         kind: 'codex-overleaf-skill',
         group: 'overleaf',
         scope: 'codex-overleaf',
         skillId: id,
-        title,
+        title: copy.title.slice(0, 80) || id,
         disabled: antigravity,
         subtitle: antigravity
           ? tr(id === 'parallel-subagents' ? 'parallelSubagentsUnavailableAntigravity' : 'slashSkillUnsupportedAntigravity')
-          : tr('slashUseOverleafSkillSubtitle')
+          : copy.description || tr('slashUseOverleafSkillSubtitle')
       });
     }
     const localSkills = settings.loadCodexLocalSkills === false ? [] : (getCodexLocalSkillsCatalog() || []);

@@ -31,6 +31,10 @@
       tx,
       window
     } = deps;
+    // The shared table decides which bundled skills are on without a stored
+    // choice. Resolved on use, so callers that only need the normalizers work
+    // without it.
+    const getSkillCatalog = () => deps.SkillCatalog || window?.CodexOverleafSkillCatalog;
     let customInstructionsEditorProjectId = '';
     let customInstructionsEditorValue = '';
     let themeAutoDisposer = null;
@@ -304,26 +308,39 @@
       return map && typeof map === 'object' && !Array.isArray(map) ? map : {};
     }
 
+    // An explicit stored choice wins. Without one, the shared catalog default
+    // applies: Annotated Rewrite is off, every other skill is on.
     function isCodexOverleafSkillEnabled(skillId) {
-      const map = getCodexOverleafSkillEnabled();
-      if (!Object.prototype.hasOwnProperty.call(map, skillId)) {
-        return true;
-      }
-      return map[skillId] !== false;
+      return getSkillCatalog().isSkillEnabled(getCodexOverleafSkillEnabled(), skillId);
     }
 
     function setCodexOverleafSkillEnabled(skillId, enabled) {
       const map = getCodexOverleafSkillEnabled();
+      const { patch, skipped } = getSkillCatalog().planSkillPreferencePatch(map, { [skillId]: Boolean(enabled) });
+      if (skipped.length) reportSkillPreferenceLimit(skipped.length);
+      if (!Object.keys(patch).length) {
+        renderLocalSkillList();
+        return;
+      }
       setState({
         ...getState(),
         codexOverleafSkillEnabled: {
           ...map,
-          [skillId]: Boolean(enabled)
+          ...patch
         }
       });
       saveStateSoon();
       renderLocalSkillList();
-      deps.updateGlobalPreferences?.({ codexOverleafSkillEnabled: { [skillId]: Boolean(enabled) } })?.catch(() => {});
+      try {
+        Promise.resolve(deps.updateGlobalPreferences?.({ codexOverleafSkillEnabled: patch })).catch(() => {});
+      } catch (_error) {
+        // The global store rejects oversized maps synchronously; the local choice stays visible.
+      }
+    }
+
+    function reportSkillPreferenceLimit(count) {
+      setProjectSettingsStatus(tr('skillsPreferenceLimit', { count, max: getSkillCatalog().MAX_SKILL_PREFERENCES }),
+        'failed', SKILLS_STATUS);
     }
 
     function getCodexLocalSkillEnabled() {
@@ -336,10 +353,26 @@
       return Object.prototype.hasOwnProperty.call(map, skillId) ? map[skillId] !== false : skill?.enabled !== false;
     }
 
-    function setCodexLocalSkillEnabled(skillId, enabled) {
+    // Accepts one skill (id, enabled) or a bulk map { id: enabled }. Either way
+    // a single patch is written, and it never grows the stored map past the cap.
+    function setCodexLocalSkillEnabled(skillIdOrChanges, enabled) {
+      const changes = typeof skillIdOrChanges === 'string'
+        ? { [skillIdOrChanges]: Boolean(enabled) }
+        : Object.fromEntries(Object.entries(skillIdOrChanges || {}).map(([id, value]) => [id, Boolean(value)]));
+      const skills = deps.getCodexLocalSkills?.() || [];
+      const { patch, skipped } = getSkillCatalog().planSkillPreferencePatch(getCodexLocalSkillEnabled(), changes, {
+        isEnabledByDefault: id => (Array.isArray(skills) ? skills.find(skill => skill?.id === id) : null)?.enabled !== false
+      });
+      const result = { changed: Object.keys(patch).length, skipped: skipped.length };
+      if (skipped.length) reportSkillPreferenceLimit(skipped.length);
+      if (!result.changed) {
+        renderLocalSkillList();
+        deps.onSkillsChange?.();
+        return result;
+      }
       if (deps.updateGlobalPreferences) {
         try {
-          const pending = deps.updateGlobalPreferences({ codexLocalSkillEnabled: { [skillId]: Boolean(enabled) } });
+          const pending = deps.updateGlobalPreferences({ codexLocalSkillEnabled: patch });
           Promise.resolve(pending).then(() => saveStateSoon()).catch(() => {
             renderLocalSkillList();
             setProjectSettingsStatus(tx('Could not save the local skill selection. Try again.', '无法保存本地技能选择，请重试。'), 'failed', SKILLS_STATUS);
@@ -349,11 +382,12 @@
           setProjectSettingsStatus(tx('Could not save the local skill selection. Try again.', '无法保存本地技能选择，请重试。'), 'failed', SKILLS_STATUS);
         }
       } else {
-        setState({ ...getState(), codexLocalSkillEnabled: { ...getCodexLocalSkillEnabled(), [skillId]: Boolean(enabled) } });
+        setState({ ...getState(), codexLocalSkillEnabled: { ...getCodexLocalSkillEnabled(), ...patch } });
         saveStateSoon();
         renderLocalSkillList();
       }
       deps.onSkillsChange?.();
+      return result;
     }
 
     function readSkillLoadingSettingsFromSettings() {
@@ -384,7 +418,12 @@
     }
 
     async function refreshLocalSkills() {
-      return getLocalSkillsPanel().refreshLocalSkills();
+      try {
+        return await getLocalSkillsPanel().refreshLocalSkills();
+      } finally {
+        // The parent card's "N enabled" follows the refreshed catalogs.
+        updateSkillsEntrySummary();
+      }
     }
 
     function renderLocalSkillList() {
