@@ -27,7 +27,8 @@
         applying = state === 'applying' || state === 'awaiting_health' || state === 'rolling_back';
         options.onApplyingChange?.(applying);
         const copy = options.getStateMessage?.(state);
-        if (copy) options.showToast?.(copy, { status: state === 'rolled_back' ? 'warning' : 'info', sticky: applying });
+        // One keyed toast per tab: a later phase replaces the earlier one in place.
+        if (copy) options.showToast?.(copy, { status: state === 'rolled_back' ? 'warning' : 'info', sticky: applying, key: 'codex-managed-update-state' });
         sendResponse?.({ ok: true });
         return false;
       }

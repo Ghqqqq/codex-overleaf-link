@@ -1779,6 +1779,24 @@
   height: 15px;
 }
 
+/* Local-connection badge: an alert glyph in the attention colour. The text
+   size only serves the "!" fallback, since header buttons are font-size 0. */
+#codex-overleaf-panel .codex-vscode-head-actions [data-panel-header-badge] {
+  color: var(--tl-review);
+  font-size: var(--tl-text-sm, 12px);
+  font-weight: 700;
+}
+
+#codex-overleaf-panel .codex-vscode-head-actions [data-panel-header-badge][data-tone="fail"] {
+  color: var(--tl-fail);
+}
+
+#codex-overleaf-panel .codex-vscode-head-actions [data-panel-header-badge] .codex-glyph {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5;
+}
+
 #codex-overleaf-panel .codex-vscode-head-actions [data-diagnostics-menu][data-active="true"],
 #codex-overleaf-panel .codex-vscode-head-actions [data-custom-instructions-settings][data-active="true"] {
   background: var(--tl-hover);
@@ -7093,12 +7111,53 @@
   font-size: var(--tl-text-sm, 12px);
 }
 
+/* Version and its "What's new" link share one line. */
+#codex-overleaf-panel .codex-update-notice-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 6px;
+  min-width: 0;
+}
+
+#codex-overleaf-panel .codex-update-notice-separator {
+  color: var(--tl-fg-3, #8a8a8a);
+  font-size: var(--tl-text-xs, 11px);
+}
+
+#codex-overleaf-panel .codex-update-notice-link {
+  color: var(--tl-accent, #6f9fd8);
+  font-size: var(--tl-text-xs, 11px);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+#codex-overleaf-panel .codex-update-notice-link:hover {
+  text-decoration-color: currentColor;
+}
+
+#codex-overleaf-panel .codex-update-notice-link:focus-visible {
+  outline: 2px solid #79b8f2;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* The explanation is the point of the notice: fg-2 keeps it above 4.5:1 on the tint. */
 #codex-overleaf-panel .codex-update-notice-detail {
   overflow: hidden;
-  color: var(--tl-fg-3, #9da39e);
+  color: var(--tl-fg-2, #b7b7b7);
   font-size: var(--tl-text-xs, 11px);
   line-height: 1.35;
   text-overflow: ellipsis;
+}
+
+#codex-overleaf-panel .codex-update-notice-note {
+  margin-top: 2px;
+  color: var(--tl-fg-2, #b7b7b7);
+  font-size: var(--tl-text-xs, 11px);
+  line-height: 1.35;
 }
 
 #codex-overleaf-panel .codex-update-notice-recovery {
@@ -7146,6 +7205,7 @@
 }
 
 #codex-overleaf-panel .codex-update-notice-actions button.is-primary {
+  min-width: 76px;
   border-color: #4a91d7;
   background: #3578bd;
   color: #fff;
@@ -7188,7 +7248,7 @@
   color: #d4b86f;
 }
 
-#codex-overleaf-panel .codex-update-notice[data-state="committed"] .codex-update-notice-eyebrow {
+#codex-overleaf-panel .codex-update-notice:is([data-state="committed"], [data-state="updated"]) .codex-update-notice-eyebrow {
   color: var(--tl-ok, #7fd58a);
 }
 
@@ -7202,6 +7262,76 @@
 #codex-overleaf-panel .codex-update-notice[data-state="failed"] .codex-update-notice-eyebrow,
 #codex-overleaf-panel .codex-update-notice[data-state="rolled_back"] .codex-update-notice-eyebrow {
   color: var(--tl-fail, #d87972);
+}
+
+/* The panel is a 340-400px sidebar whatever the viewport: with two or more
+   actions the explanation takes the full width and the buttons sit below it;
+   three or more share the row and wrap instead of squeezing the text. */
+#codex-overleaf-panel .codex-update-notice:has(.codex-update-notice-actions > :nth-child(2)) {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+#codex-overleaf-panel .codex-update-notice:has(.codex-update-notice-actions > :nth-child(2)) .codex-update-notice-actions {
+  justify-content: flex-end;
+}
+
+#codex-overleaf-panel .codex-update-notice-actions:has(> :nth-child(3)) {
+  flex-wrap: wrap;
+}
+
+#codex-overleaf-panel .codex-update-notice-actions:has(> :nth-child(3)) button {
+  flex: 1 1 auto;
+}
+
+/* Light theme: the dark-theme literals above fall below AA on white. Tints are
+   lighter so accent and state text stay at or above 4.5:1. */
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice {
+  background:
+    linear-gradient(100deg, rgba(53, 120, 189, 0.08), transparent 58%),
+    var(--tl-surface-1);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice:is([data-state="manual_install_required"], [data-state="waiting_for_idle"]) {
+  background: linear-gradient(100deg, rgba(199, 160, 83, 0.08), transparent 58%), var(--tl-surface-1);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice:is([data-state="failed"], [data-state="rolled_back"]) {
+  background: linear-gradient(100deg, rgba(184, 84, 80, 0.08), transparent 58%), var(--tl-surface-1);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice-eyebrow {
+  color: var(--tl-accent);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice:is([data-state="manual_install_required"], [data-state="waiting_for_idle"]) .codex-update-notice-eyebrow {
+  color: var(--tl-review);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice:is([data-state="committed"], [data-state="updated"]) .codex-update-notice-eyebrow {
+  color: var(--tl-action);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice-command {
+  color: var(--tl-fg-1);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice-actions button.is-primary {
+  border-color: var(--tl-accent);
+  background: var(--tl-accent);
+  color: var(--tl-on-solid);
+}
+
+#codex-overleaf-panel[data-theme="light"] :is(.codex-update-notice-actions button, .codex-update-notice-link):focus-visible {
+  outline-color: var(--tl-accent);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice-progress {
+  background: var(--tl-border);
+}
+
+#codex-overleaf-panel[data-theme="light"] .codex-update-notice-progress > span {
+  background: var(--tl-accent);
 }
 
 @keyframes codex-update-notice-progress {
