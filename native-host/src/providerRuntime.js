@@ -18,7 +18,7 @@ const {
   normalizeProviderDraft,
   providerError
 } = require('./providerProfile');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const { sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
 const { createProviderLaunch } = require('./codexProviderLaunch');
 const { runProviderConnectionTest } = require('./codexProviderTest');
 const { getReasoningControl } = require('./providerReasoning');
@@ -84,7 +84,9 @@ async function handleProviderRequest(request, env = process.env, emit = () => {}
         throw providerError('method_not_found', `Unknown provider method: ${request.method}`);
     }
   } catch (error) {
-    return providerErrorResponse(request.id, error);
+    // Draft validation can fail before testProvider resolves the dedicated key.
+    const key = request.params?.secretMutation?.value;
+    return providerErrorResponse(request.id, error, typeof key === 'string' ? [key] : []);
   }
 }
 
@@ -429,14 +431,17 @@ async function resolveRunProviderForRun(params = {}, env = process.env, options 
   return resolveRunProvider(params, env);
 }
 
-function providerErrorResponse(id, error) {
+function providerErrorResponse(id, error, secrets = []) {
   const code = error?.code || 'provider_operation_failed';
+  const reason = /^provider_/.test(code)
+    ? sanitizeProviderReason(error?.message, secrets)
+    : sanitizeProviderMessage(error?.message, secrets);
   return {
     id,
     ok: false,
     error: {
       code,
-      message: `[${code}] ${sanitizeProviderMessage(error?.message || 'Provider operation failed.')}`
+      message: `[${code}] ${reason}`
     }
   };
 }

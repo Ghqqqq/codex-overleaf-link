@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexCommand');
 const { applyProviderEnvironment, buildProviderConfigArgs, prepareProviderLaunch } = require('./codexProviderLaunch');
+const { describeProviderFailure } = require('./providerHttp');
 const { providerError } = require('./providerProfile');
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -18,17 +19,19 @@ async function runProviderConnectionTest({ launch, env = process.env, signal } =
   throwIfTestCancelled(signal);
   return runOwnedNativeHelper(async ownedSignal => {
     throwIfTestCancelled(ownedSignal);
-    const prepared = await prepareProviderLaunch(launch, { signal: ownedSignal });
+    const prepared = await prepareProviderLaunch({ ...launch, connectionTest: {} }, { signal: ownedSignal });
     try {
       throwIfTestCancelled(ownedSignal);
-      return await runProviderConnectionTestProcess({ launch: prepared.launch, env, signal: ownedSignal });
+      return await runProviderConnectionTestProcess({
+        launch: prepared.launch, env, signal: ownedSignal, secrets: [launch.apiKey, prepared.launch.apiKey]
+      });
     } finally {
       await prepared.close();
     }
   }, signal);
 }
 
-function runProviderConnectionTestProcess({ launch, env = process.env, signal } = {}) {
+function runProviderConnectionTestProcess({ launch, env = process.env, signal, secrets } = {}) {
   return new Promise((resolve, reject) => {
     throwIfTestCancelled(signal);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-overleaf-provider-test-'));
@@ -131,7 +134,7 @@ function runProviderConnectionTestProcess({ launch, env = process.env, signal } 
         ));
         return;
       }
-      finish(classifyProviderFailure(stderr || stdout, code));
+      finish(classifyProviderFailure(stderr || stdout, code, secrets, launch.connectionTest.failure));
     });
     child.stdin.on('error', error => {
       // Early CLI rejection can close stdin before the write completes; the
@@ -162,39 +165,51 @@ function runProviderConnectionTestProcess({ launch, env = process.env, signal } 
   });
 }
 
-function classifyProviderFailure(text, exitCode) {
-  const message = String(text || '');
+function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) {
+  const message = upstream ? `HTTP ${upstream.status} ${upstream.reason || ''}` : String(text || '');
+  const status = upstream?.status || Number(
+    message.match(/\b(?:http(?:\/[\d.]+)?|status(?:[_ ]?code)?|error code)["':=\s]+(\d{3})\b/i)?.[1]
+    || message.match(/(?:^\s*|\b(?:error|returned)[:\s]+)(402|403|429)\b/im)?.[1]
+    || message.match(/\b(402|403|429) (?:payment required|forbidden|too many requests)\b/i)?.[1]
+  );
+  const { reason, quota } = upstream || describeProviderFailure(status, message, secrets);
+  const failure = (code, fallback) => providerError(code, reason || fallback);
+  if (quota) {
+    return failure('provider_quota_exceeded', 'The provider quota or billing limit was reached.');
+  }
   if (hasLeakedToolControlTokens(message) || /provider_stream_tool_parse_failed/i.test(message)) {
     return providerError('provider_stream_tool_parse_failed', 'The provider failed to parse streaming tool calls.');
   }
-  if (/\b401\b|unauthori[sz]ed|invalid api key|incorrect api key|authentication/i.test(message)) {
-    return providerError('provider_auth_rejected', 'The provider rejected the API key.');
+  if (status !== 429 && /\b401\b|unauthori[sz]ed|invalid api key|incorrect api key|authentication/i.test(message)) {
+    return failure('provider_auth_rejected', 'The provider rejected the API key.');
   }
-  if (/\b403\b|forbidden/i.test(message)) {
-    return providerError('provider_auth_rejected', 'The provider denied access for this credential.');
+  if (status !== 429 && /\b403\b|forbidden/i.test(message)) {
+    return failure('provider_auth_rejected', 'The provider denied access for this credential.');
   }
   if (/\b429\b|rate.?limit|too many requests/i.test(message)) {
-    return providerError('provider_rate_limited', 'The provider rate limit was reached.');
+    return failure('provider_rate_limited', 'The provider rate limit was reached.');
   }
   if (/model.{0,40}(not found|does not exist|unknown)|\b404\b.{0,80}model/i.test(message)) {
-    return providerError('provider_model_not_found', 'The configured model was not found.');
+    return failure('provider_model_not_found', 'The configured model was not found.');
   }
   if (/certificate|self.signed|tls|ssl/i.test(message)) {
-    return providerError('provider_tls_failed', 'TLS verification failed for the provider endpoint.');
+    return failure('provider_tls_failed', 'TLS verification failed for the provider endpoint.');
   }
   if (/enotfound|eai_again|name or service not known|dns/i.test(message)) {
-    return providerError('provider_dns_failed', 'The provider hostname could not be resolved.');
+    return failure('provider_dns_failed', 'The provider hostname could not be resolved.');
   }
   if (/\b404\b|\b405\b|cannot\s+(?:post|get)|(?:route|endpoint).{0,40}(?:not found|unsupported)|unsupported.{0,30}(?:endpoint|api|protocol)|responses.{0,30}(?:unsupported|not found)|chat\/completions.{0,30}(?:unsupported|not found)|v1\/messages.{0,30}(?:unsupported|not found)/i.test(message)) {
-    return providerError('provider_protocol_incompatible', 'The endpoint is incompatible with this API protocol.');
+    return failure('provider_protocol_incompatible', 'The endpoint is incompatible with this API protocol.');
   }
   if (/\b400\b|\b415\b|\b422\b|invalid.{0,30}(?:request|parameter|field)|unknown.{0,20}(?:field|parameter)|unsupported.{0,30}(?:field|parameter|tool|schema)|max[_ -]?tokens|context.{0,30}(?:length|window|limit)/i.test(message)) {
-    return providerError('provider_request_rejected', 'The provider rejected this protocol probe request. Review the model and compatibility settings.');
+    return failure('provider_request_rejected', 'The provider rejected this protocol probe request. Review the model and compatibility settings.');
   }
   if (/timed?\s*out|timeout/i.test(message)) {
-    return providerError('provider_connection_timeout', 'The provider connection timed out.');
+    return failure('provider_connection_timeout', 'The provider connection timed out.');
   }
-  return providerError('provider_response_invalid', `Provider connection test failed with exit code ${exitCode}.`);
+  return failure('provider_response_invalid', upstream
+    ? `Provider returned HTTP ${status}.`
+    : `Provider connection test failed with exit code ${exitCode}.`);
 }
 
 function hasLeakedToolControlTokens(value) {
