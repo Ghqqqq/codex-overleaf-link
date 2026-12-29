@@ -59,7 +59,9 @@
           </div>
         </div>
         <div class="codex-composer-toolbar">
-          <button type="button" data-add-context title="Add @ context" aria-label="Add @ context" aria-expanded="false">${icon('plus')}</button>
+          <button type="button" data-add-context title="Choose files as @ context" aria-label="Choose files as @ context" aria-expanded="false">${icon('plus')}</button>
+          <button type="button" class="codex-attach-button" data-attach-file title="Attach files (PDF, images)" aria-label="Attach files (PDF, images)">${icon('attach')}</button>
+          <input type="file" data-attach-input multiple hidden>
           <div class="codex-model-config" data-model-config>
             <div class="codex-context-usage" data-context-usage data-unknown="true">
               <button type="button" class="codex-context-usage-button" data-context-usage-toggle aria-expanded="false">
@@ -133,9 +135,11 @@
               </div>
             </div>
           </div>
+          <button type="button" class="codex-stop-run" data-stop-run title="Stop current task" aria-label="Stop current task" hidden>${icon('stop')}</button>
           <button type="submit" data-run data-action="send" title="Send" aria-label="Send">
             <span class="codex-run-glyph" data-run-glyph="send">${icon('send')}</span>
             <span class="codex-run-glyph" data-run-glyph="cancel">${icon('stop')}</span>
+            <span class="codex-run-glyph" data-run-glyph="sending">${icon('spin')}</span>
           </button>
         </div>
         <div class="codex-slash-menu" data-slash-menu hidden>
@@ -156,13 +160,11 @@
                 </svg>
                 <span class="codex-context-sync-copy" data-context-sync-copy></span>
               </span>
-              <button type="button" class="codex-attach-button" data-attach-file title="Attach files (PDF, images)" aria-label="Attach files (PDF, images)">${icon('attach')}</button>
-              <input type="file" data-attach-input multiple hidden>
               <button type="button" data-context-refresh title="Refresh file list" aria-label="Refresh file list">${icon('refresh')}</button>
             </span>
           </div>
           <div class="codex-context-selection" data-context-selection></div>
-          <div class="codex-context-status" data-context-status>Type @ to choose files or add @compile-log. Name the section you want in your request.</div>
+          <div class="codex-context-status" data-context-status>Choose files to focus on. For a section, name it in your request.</div>
           <div class="codex-context-files" data-context-file-list></div>
         </div>
       </form>
@@ -200,6 +202,11 @@
         return;
       }
       form?.requestSubmit?.();
+    });
+    // Stop stays reachable while the box holds a follow-up; it uses the same cancel path.
+    bind(instance, instance.container.querySelector('[data-stop-run]'), 'click', event => {
+      event.preventDefault();
+      instance.callbacks.onCancel?.();
     });
     bind(instance, task, 'keydown', event => instance.callbacks.onTaskKeydown?.(event));
     bind(instance, task, 'input', event => {
@@ -294,16 +301,121 @@
       return;
     }
     const hasInput = Boolean(String(instance?.container?.querySelector('[data-task]')?.value || '').trim());
-    const action = running && (!hasInput || instance.sessionTransition) ? 'cancel' : 'send';
-    const label = action === 'cancel'
-      ? t(instance, 'cancelRun')
-      : running
-        ? t(instance, 'queueNextInput')
-        : t(instance, 'send');
-    runButton.dataset.action = action;
-    runButton.disabled = action === 'send' && (!hasInput || instance.sessionTransition);
-    runButton.title = label;
+    const controls = resolveSendControls({
+      running, runningHere: running, hasInput, transitioning: Boolean(instance.sessionTransition)
+    });
+    const label = t(instance, controls.labelKey);
+    applySendControls(instance.container, controls, { label });
+  }
+
+  // Composer send/stop state. Pure, so the content runtime and this panel agree
+  // and tests can cover it. `running` is any active run; `runningHere` is a run
+  // in the visible session. With an empty box the primary button cancels; once
+  // the box has text it sends or queues, and a separate Stop stays visible.
+  function resolveSendControls(state = {}) {
+    const hasInput = state.hasInput === true;
+    const transitioning = state.transitioning === true;
+    const runningHere = state.runningHere === true;
+    const cancelling = state.cancelling === true;
+    if (runningHere && (!hasInput || transitioning)) {
+      return { action: 'cancel', labelKey: 'cancelRun', disabled: cancelling, submitting: false,
+        stopHidden: true, stopDisabled: true };
+    }
+    const submitting = state.submitting === true;
+    const attachmentsLoading = state.attachmentsLoading === true;
+    const labelKey = submitting
+      ? 'composerSending'
+      : attachmentsLoading
+        ? 'attachmentsLoading'
+        : state.running === true && hasInput
+          ? 'queueNextInput'
+          : 'send';
+    return {
+      action: 'send',
+      labelKey,
+      disabled: submitting || !hasInput || transitioning || attachmentsLoading
+        || (state.writebackRetry === true && hasInput),
+      submitting,
+      stopHidden: !runningHere,
+      stopDisabled: cancelling
+    };
+  }
+
+  function applySendControls(root, controls, labels = {}) {
+    const runButton = root?.querySelector?.('[data-run]');
+    if (!runButton || !controls) return;
+    const label = labels.label || '';
+    runButton.dataset.action = controls.action;
+    runButton.dataset.submitting = controls.submitting ? 'true' : 'false';
+    runButton.disabled = controls.disabled === true;
+    runButton.title = labels.title || label;
     runButton.setAttribute('aria-label', label);
+    if (controls.submitting) runButton.setAttribute('aria-busy', 'true');
+    else runButton.removeAttribute?.('aria-busy');
+    const stop = root.querySelector('[data-stop-run]');
+    if (stop) {
+      stop.hidden = controls.stopHidden !== false;
+      stop.disabled = controls.stopDisabled === true;
+    }
+  }
+
+  // Enter sends (or queues during a run). Cmd/Ctrl+Enter during a run in the
+  // visible session steers that run right away. Shift+Enter and IME input stay text.
+  function resolveEnterKey(event = {}, state = {}) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return null;
+    return (event.metaKey || event.ctrlKey) && state.runningHere === true ? 'steer' : 'submit';
+  }
+
+  // What one composer submission does. While the submitted draft is still being
+  // handed off (`submitting`) every further submission is ignored, so a second
+  // Enter or click can never queue the same draft again.
+  function routeSubmit(state = {}) {
+    if (state.compact && (state.running || state.startPending)) return 'compactBusy';
+    if (state.submitting) return 'ignore';
+    if (state.running) return state.steer ? 'steer' : 'queue';
+    return state.startPending ? 'ignore' : 'start';
+  }
+
+  // One composer hand-off at a time, owned by the session it was sent from.
+  function createSubmitGate() {
+    let active = null;
+    return {
+      begin(owner) {
+        active = { owner };
+        return active;
+      },
+      end(token) {
+        if (!token || active !== token) return false;
+        active = null;
+        return true;
+      },
+      current() {
+        return active;
+      },
+      blocks(owner) {
+        return Boolean(active) && active.owner === owner;
+      }
+    };
+  }
+
+  // Queue the draft, then steer exactly the item it created into the running
+  // turn. A turn that cannot take a steer yet keeps the item queued.
+  function queueAndSteer(deps = {}) {
+    const before = new Set((deps.readQueue?.() || []).map(item => item?.id));
+    deps.queue?.();
+    const item = (deps.readQueue?.() || []).find(entry => entry?.id && !before.has(entry.id));
+    if (!item) return { queued: false, steered: false };
+    if (deps.canSteer?.() === false) {
+      deps.onNotReady?.(item);
+      return { queued: true, steered: false, itemId: item.id };
+    }
+    return { queued: true, steered: true, itemId: item.id, result: deps.steer?.(item.id) };
+  }
+
+  function steerShortcutModifier(platform) {
+    const value = platform ?? (typeof navigator === 'undefined'
+      ? '' : navigator.userAgentData?.platform || navigator.platform || '');
+    return /mac|iphone|ipad|ipod/i.test(String(value)) ? '⌘' : 'Ctrl+';
   }
 
   function setModels(target, models = []) {
@@ -381,6 +493,13 @@
   window.CodexOverleafComposerPanel = {
     create,
     setState,
-    setModels
+    setModels,
+    resolveSendControls,
+    applySendControls,
+    resolveEnterKey,
+    routeSubmit,
+    createSubmitGate,
+    queueAndSteer,
+    steerShortcutModifier
   };
 })();

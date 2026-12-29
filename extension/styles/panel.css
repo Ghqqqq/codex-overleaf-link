@@ -5647,13 +5647,23 @@
   text-align: center;
 }
 
+/* ＋ | attach | model (fills) | [Stop, only while a run has a typed follow-up] | Send.
+   At the 340px minimum panel width the model column keeps about 169px with Stop. */
 #codex-overleaf-panel .codex-composer-toolbar {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  grid-template-columns: 28px 28px minmax(0, 1fr) 28px;
   align-items: center;
   gap: 6px;
   padding: 6px 8px 8px;
 }
+
+#codex-overleaf-panel .codex-composer-toolbar:has(> [data-stop-run]:not([hidden])) {
+  grid-template-columns: 28px 28px minmax(0, 1fr) 28px 28px;
+}
+
+#codex-overleaf-panel .codex-composer-toolbar > [data-add-context] { grid-column: 1; }
+#codex-overleaf-panel .codex-composer-toolbar > [data-attach-file] { grid-column: 2; }
+#codex-overleaf-panel .codex-composer-toolbar > .codex-model-config { grid-column: 3; }
 
 #codex-overleaf-panel .codex-composer-toolbar button,
 #codex-overleaf-panel .codex-review-toggle,
@@ -5671,7 +5681,7 @@
   min-width: 26px;
 }
 
-#codex-overleaf-panel .codex-composer-toolbar [data-add-context] .codex-glyph { width: 15px; height: 15px; stroke-width: 1.6; }
+#codex-overleaf-panel .codex-composer-toolbar :is([data-add-context], [data-attach-file]) .codex-glyph { width: 15px; height: 15px; stroke-width: 1.6; }
 
 /* Independent native checkbox preferences; the visual check is decorative. */
 #codex-overleaf-panel .codex-write-preferences {
@@ -6139,7 +6149,7 @@
 
 #codex-overleaf-panel .codex-composer-toolbar [data-run] {
   position: relative;
-  grid-column: 3;
+  grid-column: -2;
   width: 28px;
   min-width: 28px;
   padding: 0;
@@ -6164,6 +6174,23 @@
 #codex-overleaf-panel .codex-composer-toolbar [data-run][data-action="send"] [data-run-glyph="send"],
 #codex-overleaf-panel .codex-composer-toolbar [data-run][data-action="cancel"] [data-run-glyph="cancel"] { display: grid; place-items: center; }
 #codex-overleaf-panel .codex-composer-toolbar [data-run] .codex-glyph { width: 14px; height: 14px; stroke-width: 1.9; }
+/* Between Send and the run view the button is disabled and spins ("Sending…"). */
+#codex-overleaf-panel .codex-composer-toolbar [data-run][data-submitting="true"] [data-run-glyph="send"] { display: none; }
+#codex-overleaf-panel .codex-composer-toolbar [data-run][data-submitting="true"] [data-run-glyph="sending"] { display: grid; place-items: center; }
+#codex-overleaf-panel .codex-composer-toolbar [data-run-glyph="sending"] .codex-glyph { animation: tl-spin 900ms linear infinite; }
+
+/* Stop sits beside Send while a run has a typed follow-up; same 28px round family. */
+#codex-overleaf-panel .codex-composer-toolbar [data-stop-run] {
+  grid-column: -3;
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+  border: 1px solid var(--tl-border-strong);
+  border-radius: 999px;
+}
+#codex-overleaf-panel .codex-composer-toolbar [data-stop-run][hidden] { display: none; }
+#codex-overleaf-panel .codex-composer-toolbar [data-stop-run]:hover:not(:disabled) { border-color: var(--tl-fail); color: var(--tl-fail); }
+#codex-overleaf-panel .codex-composer-toolbar [data-stop-run] .codex-glyph { width: 14px; height: 14px; }
 
 /* Queued follow-ups: one card docked on top of the composer (shares its border). */
 #codex-overleaf-panel .codex-pending-inputs {
