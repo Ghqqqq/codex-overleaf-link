@@ -12,6 +12,8 @@ const quota = 'provider_quota_exceeded';
 const rate = 'provider_rate_limited';
 const context = 'codex_context_limit';
 const exhausted = 'Resource has been exhausted (e.g. check quota).';
+const gemini = [{ error: { code: 429, message: exhausted, status: 'RESOURCE_EXHAUSTED' } }];
+const overflow = 'Maximum context length is 8192 tokens. You requested 9101 tokens.';
 const throttled = 'Rate limit reached for requests';
 const tooLong = "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens (…).";
 const missing = 'model "llama3" not found, try pulling it first';
@@ -26,8 +28,21 @@ const sdkError = "Error code: 400 - {'error': {'message': \"" + sdkMessage + "\"
   + "'type': 'invalid_request_error', 'param': 'messages', 'code': 'context_length_exceeded'}}";
 
 const corpus = [
-  { name: 'Gemini array', status: 429, code: quota, reason: exhausted,
-    body: [{ error: { code: 429, message: exhausted, status: 'RESOURCE_EXHAUSTED' } }] },
+  { name: 'Gemini array', status: 429, code: quota, reason: exhausted, body: gemini },
+  { name: 'status-prefixed context message', status: 400, code: context, reason: overflow,
+    body: 'HTTP 400: ' + JSON.stringify({ message: overflow }) },
+  { name: 'status-prefixed quota message', status: 429, code: quota, cliCode: quota, reason: 'Insufficient quota.',
+    body: 'HTTP 429: {"message":"Insufficient quota."}' },
+  { name: 'status-prefixed Python validation', status: 422, cliCode: 'provider_request_rejected', reason: 'Field required',
+    body: "Error code: 422 - {'detail':[{'msg':'Field required'}]}" },
+  { name: 'status-prefixed JSON validation', status: 422, cliCode: 'provider_request_rejected', reason: 'Field required',
+    body: 'HTTP 422: {"detail":[{"loc":["body","model"],"msg":"Field required","type":"missing"}]}' },
+  { name: 'status-prefixed Gemini array', status: 429, code: quota, cliCode: quota, reason: exhausted,
+    body: 'HTTP 429: ' + JSON.stringify(gemini) },
+  { name: 'status-prefixed credential echo', status: 429, code: rate, cliCode: rate, reason: 'Retry later. [redacted]',
+    body: 'HTTP 429: ' + JSON.stringify({ message: 'Retry later. ' + apiKey }) },
+  { name: 'status-prefixed request data', status: 429, code: rate, cliCode: rate, reason: 'HTTP 429:',
+    body: 'HTTP 429: {"message":"private-draft quota","model":"m","input":"x"}' },
   { name: 'FastAPI model detail', status: 400, body: { detail: 'Model not found' }, reason: 'Model not found' },
   { name: 'FastAPI throttling detail', status: 422, body: { detail: throttled }, reason: throttled },
   { name: 'FastAPI validation list', status: 422, body: { detail: [validation] }, reason: validation.msg },
@@ -73,7 +88,7 @@ const corpus = [
   { name: 'request entity too large', status: 413, body: 'Request Entity Too Large' }
 ];
 
-for (const { name, status, body, reason = body, code } of corpus) {
+for (const { name, status, body, reason = body, code, cliCode } of corpus) {
   test('provider corpus: ' + name, async t => {
     const source = typeof body === 'string' ? body : JSON.stringify(body);
     const failure = describeProviderFailure(status, source, [apiKey]);
@@ -93,7 +108,7 @@ for (const { name, status, body, reason = body, code } of corpus) {
           method: 'POST', headers: { authorization: 'Bearer ' + prepared.launch.apiKey },
           body: JSON.stringify({ model: 'test-model', input: 'probe', stream })
         });
-        if (stream) {
+        if (stream && code === context) {
           assert.equal(response.status, 200);
           assert.match(response.headers.get('content-type'), /text\/event-stream/);
           const text = await response.text();
@@ -101,6 +116,7 @@ for (const { name, status, body, reason = body, code } of corpus) {
           return [...text.matchAll(/^data: (.+)$/gm)].map(match => JSON.parse(match[1]))
             .find(event => event.type === 'response.failed').response.error;
         }
+        if (upstream.status !== 200) assert.equal(response.status, status, wireApi);
         const result = await response.json();
         assert.ok(!JSON.stringify(result).includes(apiKey), wireApi);
         return result.error;
@@ -109,15 +125,16 @@ for (const { name, status, body, reason = body, code } of corpus) {
         const error = await exchange(new Response(source, { status }));
         const typed = wireApi === 'chat' && code === context;
         assert.equal(connectionTest.failure.classification?.code, code, wireApi);
+        assert.equal(connectionTest.failure.reason, reason, wireApi);
         assert.equal(error.code, typed ? 'context_length_exceeded' : 'provider_upstream_error', wireApi);
         assert.equal(error.message, code && !typed ? '[' + code + '] ' + reason : reason, wireApi);
-        if (typed) {
+        if (wireApi === 'chat' && (typed || cliCode)) {
           const cli = classifyProviderFailure(source, 1, [apiKey]);
-          assert.equal(cli.code, context);
+          assert.equal(cli.code, cliCode || context);
           assert.equal(cli.message, reason);
           const streamed = await exchange(new Response(source, { status }), true);
-          assert.equal(streamed.code, 'context_length_exceeded');
-          assert.equal(streamed.message, reason);
+          assert.equal(streamed.code, error.code);
+          assert.equal(streamed.message, error.message);
         }
 
         // HTTP 200 requires the native protocol's error wrapper. A proxy can
@@ -149,6 +166,46 @@ test('only the first envelope of a standalone array supplies a diagnostic', () =
   const trailing = describeProviderFailure(429, 'Retry later. ' + JSON.stringify([second]));
   assert.equal(trailing.classification.code, rate);
   assert.equal(trailing.reason, 'Retry later.');
+});
+
+test('only status wording and punctuation can surround a diagnostic array', () => {
+  const array = JSON.stringify(gemini);
+  for (const prefix of ['', '429 Too Many Requests: ', 'HTTP 429 Too Many Requests: ', 'Error: ', '[429] ', 'Error code: 429 - ']) {
+    const failure = describeProviderFailure(429, prefix + array + '.');
+    assert.equal(failure.classification.code, quota, prefix);
+    assert.equal(failure.reason, exhausted, prefix);
+  }
+  for (const source of [
+    'Example HTTP 429: ' + array, 'HTTP 429: ' + array + ' (example)', 'request body: ' + array,
+    JSON.stringify([{ message: exhausted }, { input: 'x' }]),
+    'HTTP 429: ' + JSON.stringify([...gemini, { input: 'x' }]),
+    'HTTP 429: ' + JSON.stringify([{ ...gemini[0], model: 'm' }])
+  ]) {
+    const failure = describeProviderFailure(429, source);
+    assert.equal(failure.classification.code, rate);
+    assert.ok(!failure.reason.includes(exhausted));
+  }
+});
+
+test('untyped diagnostics accept only diagnostic keys in JSON and Python fragments', () => {
+  for (const source of [
+    '{"description":"Insufficient quota.","request_id":"abc"}', "{'message':'Insufficient quota.', 'param':None}",
+    "[{'message':'Insufficient quota.'}]"
+  ]) {
+    const failure = describeProviderFailure(429, 'HTTP 429: ' + source);
+    assert.equal(failure.classification.code, quota);
+    assert.equal(failure.reason, 'Insufficient quota.');
+  }
+  for (const source of [
+    '{"message":"private-draft","model":"m","input":"x"}', "{'message':'private-draft quota','headers':{}}",
+    '{"description":"private-draft quota","billing":false}', "{'detail':[{'msg':'private-draft quota'}],'trace':1}",
+    '{"detail":[{"msg":"private-draft quota"},{"input":"x"}]}', '{"message":"  ","reason":"quota"}',
+    'payload: {"message":"private-draft quota"}', "headers={'message':'private-draft quota'}"
+  ]) {
+    const failure = describeProviderFailure(429, 'HTTP 429: ' + source);
+    assert.equal(failure.classification.code, rate);
+    assert.equal(failure.reason, 'HTTP 429:');
+  }
 });
 
 test('validation msg is evidence only on direct detail-list entries and display uses the first entry', () => {
