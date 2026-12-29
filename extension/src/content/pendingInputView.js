@@ -92,8 +92,10 @@
       const actions = document.createElement('span');
       actions.className = 'codex-pending-input-actions';
       // The Steer path sends this item's own text and removes only it, so every
-      // queued row can steer; one steer at a time (the header leaves 'queued').
-      if (state.running && item.status === 'queued' && headState === 'queued') {
+      // plain-text queued row can steer; one steer at a time (the header leaves
+      // 'queued'). Rows with quotes, a skill or a selection run as the next
+      // message instead, so they offer no Steer.
+      if (state.running && item.status === 'queued' && headState === 'queued' && state.canSteerItem?.(item) !== false) {
         const guide = createButton('', () => options.onGuide?.(item.id));
         guide.className = 'codex-pending-steer';
         guide.dataset.action = 'guide';

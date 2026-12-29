@@ -366,6 +366,14 @@
     return (event.metaKey || event.ctrlKey) && state.runningHere === true ? 'steer' : 'submit';
   }
 
+  // An Enter the composer acts on. Cmd/Ctrl+Enter is also Overleaf's Recompile
+  // shortcut, so a handled one must not bubble to the page. Plain Enter only
+  // loses its default (no newline).
+  function claimEnterKey(event = {}) {
+    event.preventDefault?.();
+    if (event.metaKey || event.ctrlKey) event.stopPropagation?.();
+  }
+
   // What one composer submission does. While the submitted draft is still being
   // handed off (`submitting`) every further submission is ignored, so a second
   // Enter or click can never queue the same draft again.
@@ -399,13 +407,19 @@
   }
 
   // Queue the draft, then steer exactly the item it created into the running
-  // turn. A turn that cannot take a steer yet keeps the item queued.
+  // turn. One steer at a time: while the turn cannot take a steer yet, or
+  // another queued message is still being steered or started, the item stays
+  // queued. The Steer path itself keeps items with quotes, a skill or a
+  // selection queued, so they run as the next message.
+  const ACTIVE_QUEUE_STATUSES = new Set(['claimed', 'steering', 'executing']);
   function queueAndSteer(deps = {}) {
     const before = new Set((deps.readQueue?.() || []).map(item => item?.id));
     deps.queue?.();
-    const item = (deps.readQueue?.() || []).find(entry => entry?.id && !before.has(entry.id));
+    const queue = deps.readQueue?.() || [];
+    const item = queue.find(entry => entry?.id && !before.has(entry.id));
     if (!item) return { queued: false, steered: false };
-    if (deps.canSteer?.() === false) {
+    const busy = queue.some(entry => entry !== item && ACTIVE_QUEUE_STATUSES.has(entry?.status));
+    if (busy || deps.canSteer?.() === false) {
       deps.onNotReady?.(item);
       return { queued: true, steered: false, itemId: item.id };
     }
@@ -497,6 +511,7 @@
     resolveSendControls,
     applySendControls,
     resolveEnterKey,
+    claimEnterKey,
     routeSubmit,
     createSubmitGate,
     queueAndSteer,

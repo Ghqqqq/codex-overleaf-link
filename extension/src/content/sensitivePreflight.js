@@ -95,7 +95,7 @@
         const approved = await showPluginConfirm({
           title: detected.length ? tr('sensitiveConfirmTitle') : tr('runOutcomeCause_sensitive_scan_unavailable'),
           message: formatSensitiveConfirmMessage(detected, scanFailure),
-          confirmLabel: guidance ? tx('Send guidance', '发送指导') : tr('sensitiveConfirmRun'),
+          confirmLabel: guidance ? tx('Steer anyway', '仍然插入') : tr('sensitiveConfirmRun'),
           cancelLabel: tr('confirmDefaultCancel'),
           destructive: true,
           // Stop or a change of owner closes the dialog as a rejection.

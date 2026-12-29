@@ -461,6 +461,13 @@
       const skills = await primeCodexLocalSkillsCatalog({ required: true });
       return skills.filter(skill => Object.hasOwn(choices, skill.id) ? choices[skill.id] !== false : skill.enabled !== false).map(skill => skill.id);
     },
+    // The run path's filter: catalog defaults apply, so Annotated Rewrite stays off unless turned on.
+    captureOverleafSkillIdsForFork: async preferences => {
+      if (preferences.loadCodexOverleafSkills === false) return [];
+      const skills = await primeCodexOverleafSkillsCatalog({ required: true });
+      return skills.map(skill => String(skill?.id || '').trim())
+        .filter(id => id && Modules.SkillCatalog.isSkillEnabled(preferences.codexOverleafSkillEnabled, id));
+    },
     applyStateToPanel,
     showPluginToast,
     // sessionManager is composed below; forks run only after startup.
@@ -3692,9 +3699,8 @@
       // The Steer path reports unsupported providers itself.
       canSteer: () => isAntigravityProvider(currentRunView?.executionSnapshot?.providerId || currentRunView?.providerId || state?.providerId)
         || Boolean(currentRunView?.activeTurn?.turnId),
-      steer: itemId => runInputCoordinator?.guide(itemId)?.catch(error => {
-        showPluginToast(error?.message || tr('queuedInputGuideFailed'), { status: 'warning' });
-      }),
+      // Same path and localized error notices as the per-row Steer button.
+      steer: itemId => runInputCoordinator?.steer(itemId),
       onNotReady: () => showPluginToast(tr('composerSteerNotReady'), { status: 'info' })
     });
   }
@@ -4279,17 +4285,20 @@
     });
   }
 
+  // Enter the composer acts on goes no further: claimEnterKey also stops a
+  // Cmd/Ctrl+Enter, which is Overleaf's Recompile shortcut.
   function handleTaskInputKeydown(event) {
     if (sessionManager.isTransitioning()) {
-      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) ComposerPanel.claimEnterKey(event);
       return;
     }
     if (composerAttachmentController.hasPendingReads() && event.key === 'Enter'
       && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-      event.preventDefault();
+      ComposerPanel.claimEnterKey(event);
       return;
     }
     if (handleSlashMenuKeydown(event)) {
+      if (event.key === 'Enter') ComposerPanel.claimEnterKey(event);
       return;
     }
     const enter = ComposerPanel.resolveEnterKey(event, {
@@ -4298,7 +4307,7 @@
     if (!enter) {
       return;
     }
-    event.preventDefault();
+    ComposerPanel.claimEnterKey(event);
     if (enter === 'steer') {
       safeRunTask({ steer: true });
       return;
@@ -4973,7 +4982,11 @@
     context.hidden = !active;
     const label = context.querySelector('[data-composer-skill-label]');
     if (label) {
-      label.textContent = active?.title || '';
+      // Bundled skills take their name from the catalog in the current panel
+      // language, so a language switch renames the chip too.
+      label.textContent = active?.scope === 'codex-overleaf'
+        ? Modules.SkillCatalog.localizeSkill(active, tx).title.slice(0, 80) || active.title
+        : active?.title || '';
     }
     const clear = context.querySelector('[data-composer-skill-clear]');
     if (clear) {
@@ -4987,8 +5000,9 @@
 
   // Write in My Style chip: shown when the next send (or queued follow-up)
   // carries the style. It reads the same capture() submission uses, so an
-  // unloaded or unfinished setup shows nothing. The settings card re-renders
-  // after every load or toggle; observing it keeps the chip current.
+  // unloaded or unfinished setup shows nothing; { notify: false } keeps a
+  // re-render from raising the "Message not sent" notice. The settings card
+  // re-renders after every load or toggle; observing it keeps the chip current.
   let composerWritingStyleChip = null;
   let composerWritingStyleHost = null;
   let composerWritingStyleObserver = null;
@@ -5008,7 +5022,7 @@
     }
     let style = null;
     try {
-      style = writingStyleSettings.capture();
+      style = writingStyleSettings.capture({ notify: false });
     } catch (_error) {
       // Still loading or not set up: submission reports that itself.
     }
