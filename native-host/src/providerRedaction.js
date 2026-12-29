@@ -56,7 +56,7 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
     }
   }
 
-  // Only dedicated credentials can span whitespace inserted by a diagnostic.
+  // Only credentials can span whitespace inserted by a diagnostic.
   let compact;
   let offsets;
   for (const credential of credentials) {
@@ -64,7 +64,7 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
     const key = credential.trim().replace(/^(?:Bearer|Basic)\s+/i, '');
     if (!key) continue;
     const token = key.replace(/\s/g, '');
-    const fold = token.length >= 12;
+    const fold = token.length >= 4;
     const source = fold ? (compact ??= text.replace(/\s/g, '')) : text;
     const needle = fold ? token : key;
     for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + needle.length)) {

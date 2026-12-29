@@ -287,6 +287,13 @@ test('short authentication headers stay out of RPC, CLI and bridge diagnostics',
   assert.doesNotMatch(invalid.error.message, /q7M4x/);
 });
 
+const vendorAuth = { authMode: 'custom', apiKeyHeaderName: 'X-Vendor-Auth' };
+
+test('folded short keys and authentication headers are redacted before whitespace normalization', async t => {
+  await checkReflection(t, { ...vendorAuth, apiKey: 'q7M4x', customHeaders: { 'X-Session': 'r8Y5' } },
+    'q7M\n4x and r8 Y5', /q7M|4x|r8|Y5/);
+});
+
 for (const status of [403, 429]) {
   test('HTTP ' + status + ' uses nested quota evidence without displaying diagnostic metadata', async t => {
     const body = { error: { message: 'Account disabled', details: [{ reason: 'INSUFFICIENT_QUOTA' }] } };
@@ -352,7 +359,8 @@ test('short settings cannot corrupt diagnostics or hide credential labels', () =
   assert.doesNotMatch(sanitizeProviderMessage('query-marker and header-marker', secrets), /-marker/);
   const auth = providerDiagnosticSecrets({ apiKey: 'short-key ', apiKeyHeaderName: 'X-Vendor' },
     new Headers({ 'X-Vendor': 'Basic vendor-marker ' }));
-  assert.equal(sanitizeProviderMessage('short- key', auth), 'short- key');
+  assert.equal(sanitizeProviderMessage('short- key', auth), '[redacted]');
+  assert.equal(sanitizeProviderMessage('q7 M', ['q7M']), 'q7 M');
   assert.doesNotMatch(sanitizeProviderMessage('short-key vendor-\nmarker', auth), /short|vendor|marker/);
 });
 
