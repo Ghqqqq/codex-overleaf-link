@@ -11,6 +11,16 @@
     return (item?.executionSnapshot || item?.payload?.executionSnapshot || item?.payload)?.chatQuotes || [];
   }
 
+  // A steer delivers only the message text into the running turn. Anything
+  // else the item carries (quoted passages, a skill, selected text) would be
+  // lost, so such items stay queued and run as the next message.
+  function getSteerBlocker(item) {
+    if (getQueuedChatQuotes(item).length) return 'chat_quotes';
+    const snapshot = item?.executionSnapshot || item?.payload?.executionSnapshot || item?.payload;
+    if (item?.payload?.submissionContext?.skillInvocation || snapshot?.selectionContext) return 'context';
+    return '';
+  }
+
   function getQueueOwner(scope, sessionId, itemId, status) {
     return { requestId: 'queue:' + JSON.stringify([scope.accountScopeId, sessionId, itemId, status]),
       projectKey: scope.projectId, sessionId, clientRunId: itemId };
@@ -226,9 +236,11 @@
       codex_steer_too_large: 'queuedInputGuideTooLarge',
       antigravity_unsupported_operation: 'queuedInputGuideUnsupportedAntigravity'
     };
+    // Steer notices are always localized: a known code names the cause, any
+    // other failure uses the generic "could not be delivered" copy.
     function formatGuideError(error) {
       const key = guideErrorKeys[error?.code];
-      return (key && options.tr?.(key)) || error?.message || options.tr?.('queuedInputGuideFailed');
+      return (key && options.tr?.(key)) || options.tr?.('queuedInputGuideFailed') || error?.message || '';
     }
     function getQueueOwners() {
       const owners = [...startingClaims.values()];
@@ -304,8 +316,10 @@
     async function guide(itemId) {
       const session = options.getActiveSession?.();
       const item = (session?.pendingInputs || []).find(entry => entry.id === itemId);
-      if (item?.status === 'queued' && getQueuedChatQuotes(item).length) {
-        options.toast?.(options.tr?.('queuedInputGuideQuotesUnsupported'), 'info');
+      const blocker = item?.status === 'queued' ? getSteerBlocker(item) : '';
+      if (blocker) {
+        options.toast?.(options.tr?.(blocker === 'chat_quotes'
+          ? 'queuedInputGuideQuotesUnsupported' : 'queuedInputGuideContextUnsupported'), 'info');
         return;
       }
       const run = options.getCurrentRun?.();
@@ -462,6 +476,12 @@
       }
     }
 
+    // The per-row Steer button and Cmd/Ctrl+Enter share this entry point, so
+    // both show the same localized notice when a steer fails.
+    function steer(itemId) {
+      return guide(itemId).catch(error => options.toast?.(formatGuideError(error), 'warning'));
+    }
+
     function remove(itemId) {
       const session = options.getActiveSession?.();
       if (!session) {
@@ -497,7 +517,7 @@
         view = options.createView?.({
           container,
           tr: options.tr,
-          onGuide: itemId => guide(itemId).catch(error => options.toast?.(formatGuideError(error), 'warning')),
+          onGuide: steer,
           onRemove: remove,
           onResume: resume,
           onToast: message => options.toast?.(message, 'warning')
@@ -520,6 +540,7 @@
         running: Boolean(run),
         resumeBlocked: Queue.hasActive(session?.pendingInputs),
         canGuide: Boolean(guideSupported && run?.activeTurn?.turnId),
+        canSteerItem: item => !getSteerBlocker(item),
         guideUnsupportedReason: guideSupported ? '' : 'queuedInputGuideUnsupportedAntigravity',
         pullBack: item => pullBack(item, session, scope)
       });
@@ -566,9 +587,10 @@
       remove,
       render,
       resume,
-      scheduler
+      scheduler,
+      steer
     };
   }
 
-  return { create, createCoordinator, getQueueOwner };
+  return { create, createCoordinator, getQueueOwner, getSteerBlocker };
 });

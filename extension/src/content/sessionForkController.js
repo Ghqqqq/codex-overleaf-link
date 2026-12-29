@@ -16,7 +16,8 @@
       const skillPreferences = {
         loadCodexLocalSkills: previousState.loadCodexLocalSkills !== false,
         loadCodexOverleafSkills: previousState.loadCodexOverleafSkills !== false,
-        codexLocalSkillEnabled: { ...previousState.codexLocalSkillEnabled }
+        codexLocalSkillEnabled: { ...previousState.codexLocalSkillEnabled },
+        codexOverleafSkillEnabled: { ...previousState.codexOverleafSkillEnabled }
       };
       const source = findSource(previousState, runId);
       if (!source) return failFork('session_fork_source_missing', tr('forkRunUnavailable'));
@@ -55,10 +56,19 @@
       try {
         const resolveLocalSkills = deps.captureLocalSkillIdsForFork || deps.getEnabledCodexLocalSkillIds;
         const enabledCodexLocalSkillIds = skillPreferences.loadCodexLocalSkills
-          ? captureLocalSkillIds(await resolveLocalSkills?.(skillPreferences)) : [];
+          ? captureSkillIds(await resolveLocalSkills?.(skillPreferences)) : [];
         if (!sameScope() || !currentSource()) return null;
         if (resolveLocalSkills && !Array.isArray(enabledCodexLocalSkillIds)) {
           throw codedError('codex_local_skill_unavailable', tr('forkRunFailed'));
+        }
+        // The same enabled list as a run, so a skill that is off (Annotated
+        // Rewrite by default) never loads into the forked thread.
+        const resolveOverleafSkills = deps.captureOverleafSkillIdsForFork;
+        const enabledCodexOverleafSkillIds = skillPreferences.loadCodexOverleafSkills
+          ? captureSkillIds(await resolveOverleafSkills?.(skillPreferences)) : [];
+        if (!sameScope() || !currentSource()) return null;
+        if (resolveOverleafSkills && !Array.isArray(enabledCodexOverleafSkillIds)) {
+          throw codedError('codex_overleaf_skill_unavailable', tr('forkRunFailed'));
         }
         response = await sendBackgroundNative({
           method: 'codex.thread.fork',
@@ -68,7 +78,8 @@
             speedTier: session.speedTier,
             loadCodexLocalSkills: skillPreferences.loadCodexLocalSkills,
             loadCodexOverleafSkills: skillPreferences.loadCodexOverleafSkills,
-            enabledCodexLocalSkillIds
+            enabledCodexLocalSkillIds,
+            ...(Array.isArray(enabledCodexOverleafSkillIds) ? { enabledCodexOverleafSkillIds } : {})
           }
         });
       } catch (error) {
@@ -166,7 +177,7 @@
     return { forkRunFromNode };
   }
 
-  function captureLocalSkillIds(value) {
+  function captureSkillIds(value) {
     return Array.isArray(value) ? [...value] : undefined;
   }
 

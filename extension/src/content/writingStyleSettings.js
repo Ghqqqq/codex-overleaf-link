@@ -145,25 +145,27 @@
       }).finally(() => { if (generation === epoch) loadPromise = null; });
       return loadPromise;
     }
-    function capture() {
+    // Only a real send may raise the blocked-send notice. Display code such as
+    // the composer chip passes { notify: false }: same answer, no toast.
+    function capture(options = {}) {
       if (!alignScope()) return null;
       if (!meta) throw new Error(tx('Writing-style settings are loading. Try again shortly.', '写作风格设置正在加载，请稍后再试。'));
       if (!desiredEnabled) return null;
-      if (!meta.ready) throw blockedSend(working() ? 'preparing' : 'incomplete');
+      if (!meta.ready) throw blockedSend(working() ? 'preparing' : 'incomplete', options?.notify !== false);
       try { return Shared.normalizeSnapshot(meta.snapshot); }
       catch (error) { throw Object.assign(new Error(errorMessage(error.message, error.code)), { code: error.code }); }
     }
     // Sending stays blocked until the style is ready or turned off. A sticky toast
     // keyed writing-style-blocked says why and opens Settings → Writing; the error
     // (code writing_style_not_ready, notified) tells callers it was already shown.
-    function blockedSend(reason) {
+    function blockedSend(reason, notify = true) {
       const preparing = reason === 'preparing';
       const text = preparing
         ? tx('The writing style is still being prepared. Send again when it is ready, or turn it off in Settings → Writing.',
           '写作风格仍在生成中。生成完成后再发送，或在「设置 → 写作」中将其关闭。')
         : tx('The writing style is not set up yet. Finish it in Settings → Writing, or turn it off there.',
           '写作风格尚未设置完成。请在「设置 → 写作」中完成设置，或在那里将其关闭。');
-      const notified = typeof deps.toast === 'function';
+      const notified = notify && typeof deps.toast === 'function';
       if (notified) {
         blockedNotice = reason;
         deps.toast(text, {
