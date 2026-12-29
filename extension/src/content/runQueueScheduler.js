@@ -150,11 +150,17 @@
       return true;
     }
 
-    async function markExecuting(sessionId, itemId, _runId) {
+    async function markExecuting(sessionId, itemId, runId) {
       const queue = options.getQueue?.(sessionId) || [];
       const item = queue.find(entry => entry?.id === itemId);
       try {
+        // Removal writes its tombstone before the session row. Save the new
+        // run with the claim still intact so a reload cannot lose both.
+        if (runId && await options.persist?.({ requireDurable: true }) !== true) {
+          throw Object.assign(new Error('The promoted run was not durably saved.'), { code: 'queue_promotion_persistence_failed' });
+        }
         await options.persist?.({
+          requireDurable: true,
           queueMutation: { type: 'remove', sessionId, itemId, claimToken: item?.claimToken }
         });
       } catch (error) {
@@ -178,7 +184,7 @@
       const latestQueue = options.getQueue?.(sessionId) || queue;
       options.setQueue?.(
         sessionId,
-        dequeue(latestQueue, itemId, { sessionId, runId: _runId, reason: 'executing' })
+        dequeue(latestQueue, itemId, { sessionId, runId, reason: 'executing' })
       );
       options.onChange?.(sessionId);
     }

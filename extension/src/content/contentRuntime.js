@@ -3119,10 +3119,6 @@
       if (settlement.continueQueue) {
         settlement.continueQueue = await waitForCancelledNativeRun(settledView);
       }
-      if (settledView?.reservedRun && !settlement.requestId) {
-        const session = findSessionById(settledView.sessionId);
-        if (session) preserveUndispatchedHistory(session, settledView);
-      }
       currentRunView = null;
       runCancellationRequested = false;
       runCancellationController = null;
@@ -3132,10 +3128,17 @@
       if (truncated) {
         dismissRunSaveNotice(settledView.recordId);
         showTruncatedAnswer(settledView.recordId);
-      } else if (saveError) Promise.resolve(receipt).then(retained => {
+      } else if (saveError) Promise.resolve(receipt).then(async retained => {
+        const recoverable = retained && !settledView.retryUnverified;
+        const conflict = recoverable && saveError.code === 'shared_session_conflict';
+        const stored = conflict && await Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }).catch(() => null);
         if (pendingTerminalSaves.has(settlement.requestId) && settledView.runProjectId === getCurrentProjectId()
           && settledView.runAccountScopeId === cachedAccountScopeId) {
-          showRunSaveNotice(settledView, saveError, true, retained && !settledView.retryUnverified);
+          if (conflict && (!stored || (stored.runs?.length >= 20 && !stored.runs.some(run => run.id === settledView.recordId)))) {
+            showPluginToast(tx('This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
+              '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'),
+            { status: 'failed', sticky: true, key: 'bgsw-save-conflict:' + settledView.recordId });
+          } else showRunSaveNotice(settledView, saveError, true, recoverable);
         }
       });
       if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
@@ -6587,13 +6590,6 @@
     }
   }
 
-  function preserveUndispatchedHistory(session, owner) {
-    if (!session?.runs?.some(run => run.id === owner.recordId)
-      || session.runs.some(run => run.id === owner.reservedRun.id)) return;
-    session.runs.splice(session.runs.findIndex(run => run.id === owner.recordId), 1);
-    session.runs.unshift(owner.reservedRun);
-  }
-
   async function saveState(options) {
     const endSharedSave = typeof sharedSessionViewSync !== 'undefined'
       ? sharedSessionViewSync?.beginSave() : null;
@@ -6640,10 +6636,6 @@
       const stateSnapshot = typeof structuredClone === 'function'
         ? structuredClone(state)
         : JSON.parse(JSON.stringify(state));
-      if (liveRunView?.reservedRun && !liveRunView.nativeRequestId && liveRunView.runProjectId === projectId
-        && liveRunView.runAccountScopeId === cachedAccountScopeId) {
-        preserveUndispatchedHistory(stateSnapshot.sessions.find(session => session.id === liveRunView.sessionId), liveRunView);
-      }
       const projectPreferenceWrite = Migration.captureProjectPreferenceWrite({
         state: stateSnapshot, baseline: projectPreferenceBaseline,
         accountScopeId: options?.draftScope?.accountScopeId || cachedAccountScopeId, projectId,
@@ -7556,8 +7548,6 @@
       operation, sessionId, sessionContext, codexThreadId, recordId: record.id,
       runProjectId: record.runProjectId, runAccountScopeId: record.runAccountScopeId,
       executionSnapshot: record.executionSnapshot, startedAt: Date.now(), queueItemId,
-      // A preparation snapshot must not evict an answer before Native dispatch.
-      reservedRun: !replaceRunId && active?.runs?.length === 20 ? active.runs[0] : null,
       nativeRequestId: '', activeTurn: null
     };
     updateSessionById(sessionId, {

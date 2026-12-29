@@ -368,7 +368,9 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     if (!binding) return;
     ownerBindings.delete(connection);
     binding.disconnectedAt = Date.now();
-    const timer = setTimeout(() => interruptOwnerlessRun(binding), 150);
+    const timer = setTimeout(() => interruptOwnerlessRun(binding).finally(() => {
+      if (ownerCancelTimers.get(binding.requestId) === timer) ownerCancelTimers.delete(binding.requestId);
+    }), 150);
     ownerCancelTimers.set(binding.requestId, timer);
   }
 
@@ -1545,11 +1547,11 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       .every(key => Boolean(candidate?.[key]) && candidate[key] === binding?.[key]);
     const known = requestIds.filter(id => owners.some(candidate => {
       if (candidate?.requestId !== id) return false;
-      // A memory-only snapshot or an unmarked terminal result cannot be
-      // replayed from the shared inventory. Check for a live owner instead.
+      // Keep the scoped journal known through reconnect grace and the
+      // ownerLost write. The fresh document's startup recheck can then replay it.
       const journal = values?.[RUN_JOURNAL_PREFIX + id];
       return (candidate.accountScopeId && journal?.accountScopeId === candidate.accountScopeId
-        && journal.ownerLost && matches(candidate, journal))
+        && (journal.ownerLost || ownerCancelTimers.has(id)) && matches(candidate, journal))
         || Array.from(ownerBindings.values()).some(binding => matches(candidate, binding));
     }));
     const missing = owners.filter(candidate => requestIds.includes(candidate?.requestId) && !known.includes(candidate.requestId));
@@ -1605,7 +1607,6 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
   }
 
   async function interruptOwnerlessRun(binding, { pendingRecovery = false } = {}) {
-    ownerCancelTimers.delete(binding.requestId);
     if (hasRunOwner(binding)) {
       return;
     }

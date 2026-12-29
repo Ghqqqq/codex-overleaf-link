@@ -96,10 +96,11 @@ function page(options) {
   const window = { ...element('window'), document, location: new URL(url), innerWidth: 1200, navigator: {},
     requestAnimationFrame: () => 1, cancelAnimationFrame() {}, history: { pushState() {}, replaceState() {} },
     postMessage({ id, method }) {
-      const result = method === 'getProjectSnapshot' ? { ok: true, id: projectId, files: [{
+      const result = method !== 'getProjectSnapshot' ? { ok: true }
+        : options.failSnapshot ? { ok: false, error: 'Snapshot unavailable' } : { ok: true, id: projectId, files: [{
         path: 'main.tex', kind: 'text', source: 'overleaf-zip',
         content: 'Introduction. Entropy describes the uncertainty of a random variable. '.repeat(5)
-      }], capabilities: { fullProjectSnapshot: true } } : { ok: true };
+      }], capabilities: { fullProjectSnapshot: true } };
       const deliver = () => window.emit('message', { source: window.window, origin: window.location.origin,
         data: { source: 'codex-overleaf/page', id, result, pageBridgeVersion: manifest.version,
           pageBridgeRevision: window.CodexOverleafPageRpcContract.REVISION } });
@@ -194,6 +195,13 @@ function fixture() {
         const entry = { message: structuredClone(message) };
         messages.push(entry);
         if (message.type.endsWith('/ack') && run) entry.atAck = db.peek('sessions', [accountScopeId, run.params.clientSessionId])?.record;
+        if (message.method === 'meta-write' && Object.keys(message.meta.queueTombstones || {}).length && run)
+          entry.atRemoval = db.peek('sessions', [accountScopeId, run.params.clientSessionId])?.record;
+        if (options.holdTerminal && message.method === 'put' && message.entries.some(({ record }) =>
+          record.runs?.some(item => item.id === run.params.clientRunId && item.status === 'completed'))) {
+          options.terminalHeld = true;
+          return new Promise(() => {}); // The document disappears before this write reaches the worker.
+        }
         if ((options.rejectFirstSave || options.failure) && ['put', 'put-compressed'].includes(message.method)) {
           options.rejectFirstSave = false;
           entry.response = { ok: false, error: options.failure || { code: 'shared_session_conflict', message: 'Concurrent save' } };
@@ -682,8 +690,8 @@ test('a later successful URL save cleans up a quota journal using the stored ans
   assert.deepEqual(owner.toasts(), []);
 });
 
-test('20 saved answers survive preparation and dispatch with more than 20 outstanding journals', async () => {
-  const { h, owner, id } = await startTurn();
+async function fullHistory() {
+  const { h, owner } = await startTurn();
   await complete(h, owner);
   owner.close();
   h.editStored(session => {
@@ -691,7 +699,12 @@ test('20 saved answers survive preparation and dispatch with more than 20 outsta
       ...session.runs[0], id: 'old-' + index, nativeRequestId: 'old-request-' + index
     }));
   });
-  const original = h.stored().runs;
+  return h;
+}
+
+test('full history retains the submitted run during preparation and 24 pending journals do not block dispatch', async () => {
+  const h = await fullHistory();
+  const original = h.stored().runs, { id } = h.run;
   seedPending(h, 24);
   const next = await h.open(1, { holdSnapshot: true });
   next.type('Start another turn');
@@ -701,11 +714,95 @@ test('20 saved answers survive preparation and dispatch with more than 20 outsta
   next.tick(300);
   await h.drain();
   await until(next.idle, 'Pre-dispatch save did not settle');
-  assert.deepEqual(h.stored().runs.map(run => run.id), original.map(run => run.id));
-  assert.ok(h.stored().runs.every(run => answers(run).length === 1));
+  assert.deepEqual(h.stored().runs.slice(0, -1).map(run => run.id), original.slice(1).map(run => run.id));
+  assert.ok(h.stored().runs.slice(0, -1).every(run => answers(run).length === 1));
+  assert.equal(h.stored().runs.at(-1).task, 'Start another turn');
+  assert.equal(h.stored().runs.at(-1).status, 'running');
+  assert.ok(next.toasts().some(item => item.toastKey === 'bgsw-journal-evicted'));
   next.options.resume();
   await until(() => h.run.id !== id, 'New dispatch was blocked');
   assert.equal(h.stored().runs.length, 20);
+});
+
+for (const queued of [false, true]) {
+  test('reload at 20 runs recovers the ' + (queued ? 'promoted follow-up' : 'submitted draft') + ' during preparation', async () => {
+    const h = await fullHistory();
+    const owner = await h.open(1);
+    const prompt = 'Explain the second definition';
+    let itemId;
+    if (queued) {
+      const previous = h.run;
+      owner.type('First question');
+      owner.submit();
+      await until(() => h.run !== previous, 'First question did not start');
+      owner.type(prompt);
+      owner.submit();
+      owner.tick(300);
+      await until(() => owner.idle() && h.stored().pendingInputs?.[0]?.text === prompt, 'Follow-up was not saved');
+      itemId = h.stored().pendingInputs[0].id;
+      owner.options.holdSnapshot = true;
+      await complete(h, owner);
+    } else {
+      await saveDraft(owner, prompt);
+      assert.equal(h.stored().task, prompt);
+      owner.options.holdSnapshot = true;
+      owner.submit();
+    }
+    await until(() => owner.options.resume, 'Project snapshot was not requested');
+    owner.tick(300);
+    await h.drain();
+    await until(owner.idle, 'Preparation save did not settle');
+    assert.equal(h.stored().task, '');
+    assert.equal(h.stored().pendingInputs.length, 0);
+    assert.equal(h.stored().runs.length, 20);
+    owner.close();
+    await h.drain();
+    // Let the startup-owner grace expire without waiting a real minute.
+    h.editStored(session => { session.runs.at(-1).startedAt = '2020-01-01T00:00:00.000Z'; });
+    const reload = await h.open(1);
+    await h.drain();
+    await until(reload.idle, 'Interrupted preparation did not settle');
+    const recovered = h.stored().runs.filter(run => run.task === prompt);
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0].status, 'interrupted');
+    assert.equal(recovered[0].nativeRequestId, '');
+    if (queued) {
+      assert.equal(recovered[0].queueItemId, itemId);
+      const handoff = owner.messages.find(({ message }) => message.meta?.queueTombstones?.[itemId]).atRemoval;
+      assert.equal(handoff.pendingInputs[0].status, 'claimed');
+      assert.equal(handoff.runs.at(-1).queueItemId, itemId, 'The run must already be durable when the claim is removed');
+    }
+  });
+}
+
+test('reload at 20 runs retains a failed project snapshot attempt', async () => {
+  const h = await fullHistory();
+  const owner = await h.open(1, { failSnapshot: true });
+  const prompt = 'Explain the failed snapshot';
+  await saveDraft(owner, prompt);
+  owner.submit();
+  await until(() => owner.released.size && owner.idle(), 'The failed snapshot did not settle');
+  owner.close();
+  const reload = await h.open(1);
+  const saved = await reload.read(h.run.params.clientSessionId);
+  assert.equal(saved.runs.length, 20);
+  assert.equal(saved.runs.at(-1).task, prompt);
+  assert.equal(saved.runs.at(-1).status, 'failed');
+});
+
+test('a terminal conflict with no free history slot does not promise recovery on reload', async () => {
+  const h = await fullHistory();
+  const owner = await h.open(1), previous = h.run;
+  await saveDraft(owner, 'Question without a saved run');
+  owner.submit();
+  await until(() => h.run !== previous, 'The new turn did not dispatch');
+  owner.options.failure = { code: 'shared_session_conflict', message: 'Concurrent save' };
+  await complete(h, owner);
+  await h.drain();
+  assert.ok(h.session[prefix + h.run.id]?.pendingRecovery);
+  assert.ok(!h.stored().runs.some(run => run.id === h.run.params.clientRunId));
+  const notice = owner.toasts().find(item => item.toastKey === 'bgsw-save-conflict:' + h.run.params.clientRunId);
+  assert.ok(notice?.status === 'failed' && notice.baseText !== i18n.t('en', 'terminalSaveConflict'));
 });
 
 async function retryThread({ restart = false, peerThread = '' } = {}) {
@@ -802,6 +899,60 @@ test('a terminal shared record replaces an owner-loss notice without hydrating t
   assert.ok(!peer.messages.slice(start).some(({ message }) => message.method?.startsWith('put') || message.type.endsWith('/ack')));
   deliver();
 });
+
+async function disconnectBeforeTerminalSave() {
+  const turn = await startTurn();
+  const { h, owner, key, id, findRun } = turn;
+  h.editStored(session => { findRun(session).startedAt = '2020-01-01T00:00:00.000Z'; });
+  owner.options.holdTerminal = true;
+  h.native.onMessage.emit({ id, event: { type: 'codex.session.event', detail: { method: 'item/completed',
+    params: { item: { id: 'answer', type: 'agentMessage', text: answer, phase: 'final_answer' } } } } });
+  await h.drain();
+  h.native.onMessage.emit({ id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
+  await until(() => owner.options.terminalHeld, 'The terminal save was not attempted');
+  assert.ok(h.session[key].terminal && !h.session[key].ownerLost);
+  owner.close();
+  return turn;
+}
+
+for (const late of [false, true]) {
+  test(late ? 'a verified late answer replaces an orphan placeholder exactly once'
+    : 'a fresh page during disconnect grace waits for the terminal answer and recovers it once', async () => {
+    const { h, key, id, findRun } = await disconnectBeforeTerminalSave();
+    let delayed;
+    if (late) {
+      await h.drain();
+      delayed = h.session[key];
+      delete h.session[key];
+      h.restart();
+    }
+    const fresh = await h.open(1);
+    await until(fresh.idle, 'Initial inventory did not settle');
+    if (late) {
+      assert.equal(findRun(h.stored()).interruptedDraft.reason, 'extension_reloaded');
+      h.session[key] = delayed;
+    } else {
+      assert.equal(h.session[key].ownerLost, false);
+      assert.equal(findRun(h.stored()).status, 'running');
+      await h.drain();
+    }
+    assert.equal(h.session[key].ownerLost, true);
+    fresh.tick(1000);
+    await h.drain();
+    await until(fresh.idle, 'Recovery recheck did not settle');
+    const acks = fresh.messages.filter(({ message }) => message.type.endsWith('/ack') && message.requestId === id);
+    assert.equal(acks.length, 1);
+    assert.equal(answers(findRun(acks[0].atAck)).length, 1);
+    assert.ok(!h.session[key]);
+    fresh.close();
+    await h.open(1);
+    const record = findRun(h.stored());
+    assert.equal(record.status, 'interrupted');
+    assert.equal(answers(record).length, 1);
+    assert.deepEqual(conclusions(record), [answer]);
+    assert.equal(h.stored().history.filter(row => row.result === summary).length, 1);
+  });
+}
 
 test('withheld legacy bodies cannot pin orphaned runs after live-owner inventory', async () => {
   const { h, owner, key, findRun } = await startTurn();

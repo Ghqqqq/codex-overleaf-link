@@ -532,7 +532,11 @@
         const answer = rawAnswer && (options.projectAnswer?.(rawAnswer) ?? rawAnswer);
         const truncated = journal.final?.answerTruncated === true;
         if (truncated) options.onTruncated?.(record.id);
-        if (options.requireOwnerLost && existing && !['running', 'pending'].includes(record.status)) {
+        // An orphan decision proves only that the owner was absent. A later
+        // scoped terminal answer can still replace the reload placeholder.
+        const orphanAnswer = record.status === 'interrupted' && record.interruptedDraft?.reason === 'extension_reloaded'
+          && journal.terminal && answer && journal.accountScopeId === options.accountScopeId && journal.projectKey === projectKey;
+        if (options.requireOwnerLost && existing && !orphanAnswer && !['running', 'pending'].includes(record.status)) {
           if (answer && !record.events?.some(event => event.detailStructured?.conclusion === answer
             || (event.streamRole === 'assistant' && event.title === answer))) continue;
           if (!truncated) acknowledgeIds.push(journal.requestId);
