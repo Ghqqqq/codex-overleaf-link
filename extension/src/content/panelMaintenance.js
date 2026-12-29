@@ -214,6 +214,7 @@
       ), { status: 'warning', sticky: true });
       return;
     }
+    deps.onHistoryCleared?.(scope.accountScopeId);
     const historyClearedAt = Date.now();
     historyView.invalidate();
     const cleanupErrors = [];

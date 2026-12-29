@@ -16,6 +16,21 @@
     return `startup:${encodeURIComponent(sessionId)}:${encodeURIComponent(runId)}`;
   }
 
+  // Item IDs and journal sequence numbers restart with each Native request.
+  // Keep failed attempts visible without letting a retry upsert their rows.
+  function switchNativeRequest(record, requestId) {
+    if (!requestId || record.nativeRequestId === requestId) return;
+    if (record.nativeRequestId && Array.isArray(record.events)) {
+      for (const event of record.events) {
+        if (event?.kind === 'stream' && event.streamRole === 'assistant' && event.streamKey?.startsWith('agent:')) {
+          event.streamKey = record.nativeRequestId + ':' + event.streamKey;
+        }
+      }
+    }
+    record.nativeRequestId = requestId;
+    record.nativeEventSeq = 0;
+  }
+
   function queueRecoveryDelay(session, item, scope, meta, options, now, checkRuns = true) {
     if (!['claimed', 'steering'].includes(item.status) || !session.id || !item.id
       || meta.sessionTombstones?.[session.id] || meta.queueTombstones?.[item.id]
@@ -552,8 +567,7 @@
           session.runs.push(record);
         }
         if (!record.runProjectId) record.runProjectId = projectKey;
-        if (replaced) record.nativeEventSeq = 0;
-        if (journal.requestId) record.nativeRequestId = journal.requestId;
+        switchNativeRequest(record, journal.requestId);
         if (journal.operation === 'compact') {
           record.operation = 'compact';
           if (!record.codexThreadId) record.codexThreadId = String(journal.threadId || '');
@@ -716,5 +730,5 @@
       appendText: options.sanitizeText(activity.appendText), replaceText: activity.replaceText };
   }
 
-  return { create, createInterruptedRun, mapRecoveredEvent, getStartupRequestId };
+  return { create, createInterruptedRun, mapRecoveredEvent, getStartupRequestId, switchNativeRequest };
 });

@@ -14,6 +14,7 @@
       refreshAccountScopeId,
       showPluginConfirm,
       showPluginToast,
+      onSessionDeleted,
       sendBackgroundNative,
       PANEL_STATE_BASE_KEY,
       PROJECT_EDITOR_RESERVED_IDS,
@@ -23,7 +24,7 @@
     const projectSessionCleanup = ProjectSessionCleanup.create({
       tr, tx, getAccountScopeId: getCachedAccountScopeId, showPluginConfirm, showPluginToast,
       getViewGeneration: () => dashboardRenderGeneration,
-      sendBackgroundNative, mutateProjectPanelState, renderRecentProjectsVariant,
+      sendBackgroundNative, mutateProjectPanelState, renderRecentProjectsVariant, onSessionDeleted,
       SessionState, StorageDb, StorageMigration
     });
 
@@ -787,8 +788,9 @@
         || original.updatedAt !== record.updatedAt || conversationStatus(record) === 'running') continue;
       assertCurrent();
       try {
-        await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope.accountScopeId,
+        const deleted = await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope.accountScopeId,
           projectId: wanted, expectedRevision: original.revision, assertCurrent });
+        if (deleted === true) onSessionDeleted?.({ accountScopeId: scope.accountScopeId, projectId: wanted, sessionId: record.id });
         removed++;
       } catch (error) {
         if (cleanupScopeChanged(error)) throw error;
@@ -881,7 +883,8 @@
       showCleanupFailure({ code: 'history_clear_busy' }, deleteSessionToastKey(id));
       return;
     }
-    await StorageDb.deleteRecord('sessions', id, { accountScopeId: scope.accountScopeId, projectId, expectedRevision, assertCurrent });
+    const deleted = await StorageDb.deleteRecord('sessions', id, { accountScopeId: scope.accountScopeId, projectId, expectedRevision, assertCurrent });
+    if (deleted === true) onSessionDeleted?.({ accountScopeId: scope.accountScopeId, projectId, sessionId: id });
     assertCurrent();
     await SessionPersistence.addTombstones(projectId, [id]);
     assertCurrent();

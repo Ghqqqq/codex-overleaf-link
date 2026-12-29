@@ -482,7 +482,7 @@
     }
 
     if (type === 'codex.session.event' || type === 'codex.session.request') {
-      return mapCodexSessionEvent(event, locale, brand);
+      return mapCodexSessionEvent(event, locale, brand, options.messagePhases);
     }
 
     if (type === 'agent.snapshot.preparing') {
@@ -661,7 +661,16 @@
     return { ...base, status: event.status || 'running', title: label };
   }
 
-  function mapCodexSessionEvent(event, locale, brand = 'codex') {
+  // An empty item/started may be the only event that identifies commentary.
+  // Keep its phase within this Native request without creating a visible row.
+  function agentMessagePhase(phases, itemId, value) {
+    const phase = deps.RunActivityModel.normalizePhase(value);
+    if (!itemId || !phases) return phase;
+    if (phase) phases.set(itemId, phase);
+    return phase || phases.get(itemId) || '';
+  }
+
+  function mapCodexSessionEvent(event, locale, brand = 'codex', messagePhases) {
     const method = String(event.detail?.method || event.title || '');
     const params = event.detail?.params || {};
 
@@ -731,7 +740,7 @@
       };
     }
     if (method === 'item/started' || method === 'item/completed') {
-      return mapThreadItemEvent(params.item, method === 'item/started', event, locale, brand);
+      return mapThreadItemEvent(params.item, method === 'item/started', event, locale, brand, messagePhases);
     }
     if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta') {
       const title = cleanStreamDeltaText(
@@ -748,7 +757,8 @@
         status: 'running',
         streamKey: getCodexStreamKey(method, params),
         streamRole: method === 'item/agentMessage/delta' ? 'assistant' : 'reasoning',
-        streamPhase: params.phase || '',
+        streamPhase: method === 'item/agentMessage/delta'
+          ? agentMessagePhase(messagePhases, params.itemId || params.item?.id, params.phase) : params.phase || '',
         appendText: true
       };
     }
@@ -820,11 +830,12 @@
     };
   }
 
-  function mapThreadItemEvent(item = {}, started, event, locale, brand = 'codex') {
+  function mapThreadItemEvent(item = {}, started, event, locale, brand = 'codex', messagePhases) {
     const declined = !started && item.status === 'declined';
     const failed = !started && item.status === 'failed';
     const status = started ? 'running' : (failed ? 'failed' : declined ? 'blocked' : 'completed');
     if (item.type === 'agentMessage') {
+      const streamPhase = agentMessagePhase(messagePhases, item.id || item.itemId, item.phase);
       const title = cleanVisibleText(item.text || '');
       if (title) {
         return {
@@ -834,7 +845,7 @@
           status,
           streamKey: getItemStreamKey('agent', item),
           streamRole: 'assistant',
-          streamPhase: item.phase || '',
+          streamPhase,
           replaceText: true
         };
       }
