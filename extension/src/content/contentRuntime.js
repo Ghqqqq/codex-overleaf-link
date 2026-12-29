@@ -3362,8 +3362,10 @@
     const run = session.runs.find(item => item?.id === pending.runId);
     if (!run || run.forkSnapshot || run.runProjectId !== pending.projectId
       || (run.runAccountScopeId && run.runAccountScopeId !== pending.accountScopeId)) return;
-    // Match only events a reloaded session keeps, including its title and event-limit checks.
-    const [restored] = Modules.SessionState.normalizeRuns([run]);
+    // A cross-tab merge can leave more runs than reload keeps. Check the
+    // same record after both the session window and event filters apply.
+    const restored = Modules.SessionState.normalizeRuns(session.runs)
+      .find(item => Modules.SessionState.sameRunIdentity(item, run));
     if (containsAnswer(restored, pending.assistant)) return run;
   }
 
@@ -4348,6 +4350,15 @@
       owner.pendingNativeRun = tracked.promise;
       const record = findRunRecord(owner.recordId, owner.sessionId);
       if (record) {
+        // A retry can reuse item IDs. Keep the previous attempt's assistant
+        // rows distinct while leaving the live and replay stream keys aligned.
+        if (record.nativeRequestId) {
+          for (const event of record.events) {
+            if (event.kind === 'stream' && event.streamRole === 'assistant' && event.streamKey?.startsWith('agent:')) {
+              event.streamKey = record.nativeRequestId + ':' + event.streamKey;
+            }
+          }
+        }
         record.nativeRequestId = tracked.id;
       }
       activeTurnControl.bind({

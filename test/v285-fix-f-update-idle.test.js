@@ -7,6 +7,8 @@ const test = require('node:test');
 const vm = require('node:vm');
 const { createNetwork, event } = require('./_helpers/sharedSessionServiceHarness');
 const { createDom } = require('./_helpers/v285FixbRuntime');
+const { mergeValue } = require('../extension/src/backgroundSharedSessions');
+const SessionState = require('../extension/src/shared/sessionState');
 const manifest = require('../extension/manifest.json');
 const Compatibility = require('../extension/src/shared/compatibility');
 const source = file => fs.readFileSync(require.resolve('../extension/' + file), 'utf8');
@@ -114,7 +116,7 @@ function siteDb() {
 // The worker writes real terminal journals to the in-memory session store.
 // Inject a conflict at the shared put boundary and a separate storage failure.
 async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer',
-  nativeError, streamPhase, streamEvents, fullHistory = false, locale = 'en' } = {}) {
+  nativeError, streamPhase, streamEvents, beforeRetry, fullHistory = false, locale = 'en' } = {}) {
   const { db, chromeApi, local } = createNetwork();
   db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
   local.codexOverleafPrefs = { locale, loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
@@ -224,12 +226,23 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
     stored.record.runs = Array.from({ length: 20 }, (_, i) => ({ id: 'other-' + i, status: 'completed', events: [] }));
     db.seed('sessions', stored);
   }
-  const streams = streamEvents || (streamPhase ? [{ method: 'item/completed',
-    params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } }] : []);
-  for (const detail of streams) {
-    native.onMessage.emit({ id: run.id, event: { type: 'codex.session.event', detail } });
-    await tick();
+  const emitStreams = async events => {
+    for (const detail of events) {
+      native.onMessage.emit({ id: run.id, event: { type: 'codex.session.event', detail } });
+      await tick();
+    }
+  };
+  if (beforeRetry) {
+    const first = run;
+    await emitStreams(beforeRetry);
+    native.onMessage.emit({ id: first.id, ok: false, error: { code: 'thread_resume_failed', message: 'Invalid thread' } });
+    await until(() => window.document.dialog?.className === 'codex-plugin-confirm', 'Missing retry prompt');
+    window.document.emit('keydown', { key: 'Enter' });
+    await until(() => run.id !== first.id, 'Missing retry request');
+    assert.equal(run.params.clientRunId, first.params.clientRunId);
   }
+  await emitStreams(streamEvents || (streamPhase ? [{ method: 'item/completed',
+    params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } }] : []));
   finishing = true;
   native.onMessage.emit(nativeError ? { id: run.id, ok: false, error: nativeError }
     : { id: run.id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
@@ -255,6 +268,11 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   const emptyList = () => !list.children.some(row => row.className === 'codex-session-row');
   return {
     record, toasts, probe, retained, fireTimers, session, reads,
+    setStoredRuns(runs) {
+      const stored = db.peek('sessions', [accountScopeId, run.params.clientSessionId]);
+      stored.record.runs = runs;
+      db.seed('sessions', stored);
+    },
     workflow: () => window.querySelector('[data-run-events]').children.map(row => ({
       kind: row.dataset.kind, text: [row, ...children(row)].map(node => node.textContent).join('')
     })),
@@ -500,6 +518,24 @@ test('a matching report dropped by reload normalization cannot retire the copy w
   assert.ok(!h.copyAction());
 });
 
+test('a merged answer outside the last 20 runs cannot release the reload gate', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true });
+  const original = h.record();
+  const recovered = { ...original, status: 'interrupted', events: [
+    { kind: 'report', title: 'Recovered answer', detailStructured: { conclusion: 'Full answer' } }
+  ] };
+  const newer = Array.from({ length: 20 }, (_, i) => ({ id: 'newer-' + i, status: 'completed', events: [] }));
+  const merged = mergeValue([original], [recovered, ...newer.slice(0, 19)], [original, newer[19]], 'runs');
+  assert.equal(merged.length, 21);
+  assert.ok(!SessionState.normalizeRuns(merged).some(run => run.id === original.id));
+  h.setStoredRuns(merged);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+  h.setStoredRuns(merged.slice(0, 20));
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.copyAction());
+});
+
 test('an eviction notice does not inspect a malformed surviving journal or reject asynchronously', async () => {
   const h = await runAnswer({ conflict: true });
   h.journal().final.assistantMessage = 42;
@@ -648,6 +684,32 @@ test('a final stream stays visible beside an error notice unless the report incl
   const success = await runAnswer({ streamPhase: 'final_answer', answer });
   assert.ok(success.record().events.some(event => event.detailStructured?.conclusion === answer));
   assert.ok(!success.workflow().some(row => row.kind === 'message'));
+});
+
+test('a final Markdown delta without an item snapshot appears only in the successful report', async () => {
+  const answer = 'Summary  of changes:\n\n    first    line\n    second  line';
+  const h = await runAnswer({ answer, streamEvents: [
+    { method: 'item/agentMessage/delta', params: { itemId: 'answer', phase: 'final_answer', delta: answer } },
+    { method: 'turn/completed', params: {} }
+  ] });
+  const report = h.record().events.find(event => event.kind === 'report');
+  assert.equal(report.detailStructured.conclusion.replace(/\s+/g, ' '), answer.replace(/\s+/g, ' '));
+  assert.ok(!h.workflow().some(row => row.kind === 'message'));
+});
+
+test('a retry reusing a commentary item ID protects its unphased answer after a Native failure', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true,
+    nativeError: { code: 'provider_auth_rejected', message: 'Access rejected' },
+    beforeRetry: [
+      { method: 'item/started', params: { item: { type: 'agentMessage', id: 'same', phase: 'commentary', text: '' } } },
+      { method: 'item/agentMessage/delta', params: { itemId: 'same', delta: 'Checking files' } }
+    ],
+    streamEvents: [
+      { method: 'item/completed', params: { item: { type: 'agentMessage', id: 'same', text: 'Answer from retry' } } }
+    ] });
+  assert.ok(h.workflow().some(row => row.kind === 'message' && row.text === 'Answer from retry'));
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
 });
 
 test('an empty commentary snapshot keeps its phase across unphased deltas on the same item', async () => {

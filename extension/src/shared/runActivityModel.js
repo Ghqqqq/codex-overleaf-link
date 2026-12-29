@@ -420,11 +420,12 @@
       if (event.kind === 'stream' && event.streamRole !== 'assistant') { diagnostics.push({ key, event }); return; }
       if (isAssistantMessage(event)) {
         const body = text(event.title).trim();
-        // A failure report can omit the final answer. Completed agentMessage
-        // snapshots collapse whitespace, while the report preserves Markdown.
+        // A failure report can omit the answer. Deltas, completed snapshots
+        // and reports can each preserve different amounts of whitespace.
         const explicitFinal = phase(event.streamPhase || event.activity?.messagePhase) === 'final_answer';
         const alreadyFinal = body && finalText && (index === lastAssistant || explicitFinal)
-          && (startsWithAnswer(finalText, body) || (explicitFinal && startsWithAnswer(finalText.replace(/\s+/g, ' '), body)));
+          && (startsWithAnswer(finalText, body)
+            || (explicitFinal && startsWithAnswer(finalText.replace(/\s+/g, ' '), body.replace(/\s+/g, ' '))));
         if (!body || alreadyFinal) return;
         startWork(event);
         ordered.push({ key: 'message:' + key, kind: 'message', event });
