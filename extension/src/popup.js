@@ -125,7 +125,8 @@
   async function initPopupState() {
     try {
       const stored = await chrome.storage.local.get(['codexOverleafGlobalPrefsV1', 'codexOverleafPrefs']);
-      applyPopupPreferences(stored.codexOverleafGlobalPrefsV1?.values || stored.codexOverleafPrefs || {});
+      applyPopupPreferences(stored.codexOverleafGlobalPrefsV1?.values
+        || (stored.codexOverleafPrefs !== undefined ? stored.codexOverleafPrefs || {} : seedNewProfilePreferences()));
     } catch (_error) { applyPopupPreferences({}); }
     chrome.storage.onChanged?.addListener((changes, area) => {
       if (area === 'local' && changes.codexOverleafGlobalPrefsV1?.newValue?.values) {
@@ -170,6 +171,17 @@
     newSiteCopyNodes = [title, detail, button];
     section.append(title, detail, button);
     document.getElementById('popup-shell')?.append(section);
+  }
+
+  // A profile without stored or legacy preferences starts the way the
+  // background store seeds it (globalPreferences.js): in the browser's
+  // language and matching Overleaf, which the popup shows as the system theme.
+  function seedNewProfilePreferences() {
+    let language = '';
+    try {
+      language = String(chrome.i18n?.getUILanguage?.() || '');
+    } catch (_error) { /* fall back to English */ }
+    return { theme: 'overleaf', locale: /^zh(?:[-_]|$)/i.test(language) ? 'zh' : 'en' };
   }
 
   function applyPopupPreferences(preferences) {

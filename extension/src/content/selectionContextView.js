@@ -189,7 +189,10 @@
       const panel = deps.getPanel();
       const computed = panel ? window.getComputedStyle(panel) : null;
       const theme = deps.getState()?.theme;
-      const dark = theme === 'dark' || (theme !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      // Match Overleaf: the panel already carries the theme detected from the
+      // editor (or the system's when none can be read), like auto does.
+      const resolved = theme === 'overleaf' ? panel?.getAttribute?.('data-theme') : theme;
+      const dark = resolved === 'dark' || (resolved !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       const colors = dark
         ? ['#26282b', '#f1f2f4', '#adb4be', '#454b53', '#353a41', '#91b7e1']
         : ['#ffffff', '#24292f', '#67717e', '#d8dde3', '#f0f3f6', '#2f73b8'];

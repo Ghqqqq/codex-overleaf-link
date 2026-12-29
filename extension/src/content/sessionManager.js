@@ -24,7 +24,7 @@
       deriveSessionTitle,
       SESSION_LIMIT = 20,
       getSessionActivityTime,
-      pickSessionToEvict,
+      pickSessionsToEvict,
       isAntigravitySession
     } = SessionState;
     const {
@@ -48,7 +48,8 @@
       getState,
       setState,
       getSessionPanelInstance,
-      formatSessionTime
+      formatSessionTime,
+      loadPrefs
     } = deps;
 
     const sessionMenuView = SessionMenuView.create({
@@ -98,10 +99,16 @@
   }
 
   async function startNewSession() {
-    const evicted = await withSessionTransition(createNewSession);
-    // Native cleanup of a session deleted to make room runs after the new
+    const room = await withSessionTransition(createNewSession);
+    // Native cleanup of sessions deleted to make room runs after the new
     // composer is released, exactly like a manual delete.
-    if (evicted?.inScope()) await clearDeletedHistory(evicted.sessionId, evicted);
+    await clearEvictedHistory(room);
+  }
+
+  async function clearEvictedHistory(room) {
+    for (const { sessionId, cleanup } of room?.deleted || []) {
+      if (cleanup?.inScope()) await clearDeletedHistory(sessionId, cleanup, { quiet: room.deleted.length > 1 });
+    }
   }
 
   async function createNewSession(draftScope) {
@@ -121,8 +128,7 @@
       return;
     }
     const room = await makeRoomForSession(draftScope);
-    if (!room) return;
-    const evicted = room.cleanup ? { ...room.cleanup, sessionId: room.sessionId } : undefined;
+    if (!room.ready) return room;
     const session = createSession({
       mode: getState().mode,
       providerId: getState().providerId || 'builtin',
@@ -140,11 +146,11 @@
     if (leavingRunning) notifyRunContinues();
     const destinationScope = getDraftScope?.();
     await syncSessionProvider?.();
-    if (getDraftScope?.() !== destinationScope) return evicted;
+    if (getDraftScope?.() !== destinationScope) return room;
     await saveState();
-    if (getDraftScope?.() !== destinationScope) return evicted;
+    if (getDraftScope?.() !== destinationScope) return room;
     getPanel().querySelector('[data-task]')?.focus();
-    return evicted;
+    return room;
   }
 
   function countDisplayableSessions() {
@@ -152,28 +158,48 @@
   }
 
   // The session cap is enforced here and never by normalization: one more
-  // session first deletes one the user agreed to delete, named in the dialog,
-  // through the same path as a manual delete (shared deletion, tombstone via
-  // deletedSessionIds, then Native history cleanup by the caller).
-  // Resolves to { sessionId?, cleanup? } when there is room, or null.
+  // session first deletes sessions the user agreed to delete, named in the
+  // dialog, through the same path as a manual delete (shared deletion,
+  // tombstone via deletedSessionIds, then Native history cleanup by the caller).
+  // A store already over the limit (older versions hid the extra sessions)
+  // gets one cleanup that states the real count and lists every session it
+  // deletes, so the next session fits and later ones meet the plain cap.
+  // Resolves to { ready, deleted: [{ sessionId, cleanup }] }; deleted sessions
+  // still need their Native cleanup when there is no room after all.
   async function makeRoomForSession(draftScope, options = {}) {
-    if (countDisplayableSessions() < SESSION_LIMIT) return {};
+    const room = { ready: false, deleted: [] };
+    if (countDisplayableSessions() < SESSION_LIMIT) return { ...room, ready: true };
+    const exclusions = await readEvictionExclusions();
+    if (getDraftScope?.() !== draftScope) return room;
+    const count = countDisplayableSessions();
+    if (count < SESSION_LIMIT) return { ...room, ready: true };
     const state = getState();
-    const victim = pickSessionToEvict?.(state.sessions, {
+    const needed = count - SESSION_LIMIT + 1;
+    const victims = pickSessionsToEvict(state.sessions, needed, {
+      ...exclusions,
       excludeIds: [state.activeSessionId, ...(options.excludeIds || [])],
       isBusy: session => isSessionRunning(session) || isSessionBusy?.(session) === true
     });
-    if (!victim) {
-      showPluginToast(tr('sessionEvictNoCandidateToast', { limit: SESSION_LIMIT }), { status: 'warning', key: 'session-limit' });
-      return null;
+    if (victims.length < needed) {
+      showPluginToast(needed > 1
+        ? tr('sessionEvictExcessNoCandidateToast', { count, limit: SESSION_LIMIT })
+        : tr('sessionEvictNoCandidateToast', { limit: SESSION_LIMIT }), { status: 'warning', key: 'session-limit' });
+      return room;
     }
-    const title = String(getSessionDisplayTitle(victim) || '').trim();
-    const choice = await showPluginConfirm({
+    const titles = victims.map(evictionTitle);
+    const choice = await showPluginConfirm(needed > 1 ? {
+      title: tr('sessionEvictExcessTitle'),
+      message: [tr('sessionEvictExcessMessage', { count, limit: SESSION_LIMIT, excess: needed }), '',
+        ...titles.map(title => `• ${title}`)].join('\n'),
+      destructive: true,
+      choices: [
+        { value: 'cancel', label: tr('confirmDefaultCancel') },
+        { value: 'choose', label: tr('sessionEvictExcessChoose'), secondary: true },
+        { value: 'delete', label: tr('sessionEvictExcessConfirm', { excess: needed }) }
+      ]
+    } : {
       title: tr('sessionEvictTitle'),
-      message: tr('sessionEvictMessage', {
-        limit: SESSION_LIMIT,
-        title: title.length > 60 ? `${title.slice(0, 59)}…` : (title || '…')
-      }),
+      message: tr('sessionEvictMessage', { limit: SESSION_LIMIT, title: titles[0] }),
       destructive: true,
       choices: [
         { value: 'cancel', label: tr('confirmDefaultCancel') },
@@ -181,26 +207,57 @@
         { value: 'delete', label: tr('sessionEvictConfirm') }
       ]
     });
-    if (getDraftScope?.() !== draftScope) return null;
+    if (getDraftScope?.() !== draftScope) return room;
     if (choice === 'choose') {
       sessionMenuView.openSessionMenu?.();
-      return null;
+      return room;
     }
-    if (choice !== 'delete') return null;
+    if (choice !== 'delete') return room;
     const shared = StorageDb?.sharedSessionsEnabled?.() === true;
-    const cleanup = await deleteFromView(victim.id, shared, { approved: true });
-    if (getDraftScope?.() !== draftScope) return null;
-    // deleteFromView already explained a refusal; without room, stop here.
-    if ((getState().sessions || []).some(session => session.id === victim.id)) return null;
-    return { sessionId: victim.id, cleanup };
+    const quiet = needed > 1;
+    for (const victim of victims) {
+      const cleanup = await deleteFromView(victim.id, shared, { approved: true, quiet });
+      // deleteFromView already explained a refusal; without room, stop here.
+      if ((getState().sessions || []).some(session => session.id === victim.id)) break;
+      room.deleted.push({ sessionId: victim.id, cleanup });
+      if (getDraftScope?.() !== draftScope) break;
+    }
+    if (quiet && room.deleted.length) {
+      showPluginToast(tr('sessionEvictExcessDoneToast', { count: room.deleted.length }), { status: 'success', key: 'session-limit' });
+    }
+    room.ready = room.deleted.length === needed && getDraftScope?.() === draftScope;
+    return room;
+  }
+
+  function evictionTitle(session) {
+    const title = String(getSessionDisplayTitle(session) || '').trim();
+    return title.length > 60 ? `${title.slice(0, 59)}…` : (title || '…');
+  }
+
+  // Another tab's open session (the project's last saved active session) and,
+  // with shared sessions, records changed in the last ten minutes are never
+  // offered. An unreadable preference never blocks the cap.
+  async function readEvictionExclusions() {
+    const scope = getScope?.() || {};
+    let activeSessionByProject = {};
+    if (typeof loadPrefs === 'function' && scope.accountScopeId && scope.projectId) {
+      try {
+        const prefs = await loadPrefs(scope.accountScopeId, scope.projectId);
+        if (prefs?.activeSessionByProject && typeof prefs.activeSessionByProject === 'object') {
+          activeSessionByProject = prefs.activeSessionByProject;
+        }
+      } catch (_error) { /* keep the other exclusions */ }
+    }
+    return { projectId: scope.projectId || '', activeSessionByProject,
+      shared: StorageDb?.sharedSessionsEnabled?.() === true };
   }
 
   // Fork gate: same cap and dialog as a new session. Never evicts the source.
   async function ensureSessionRoom(options = {}) {
     if (countDisplayableSessions() < SESSION_LIMIT) return true;
     const room = await withSessionTransition(scope => makeRoomForSession(scope, options));
-    if (room?.cleanup?.inScope()) await clearDeletedHistory(room.sessionId, room.cleanup);
-    return Boolean(room);
+    await clearEvictedHistory(room);
+    return room?.ready === true;
   }
 
   function notifyRunContinues() {
@@ -349,13 +406,14 @@
     if (!inScope()) return;
     applyStateToPanel();
     if (empty || localOnly) {
-      showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: toastKey });
+      if (!options.quiet) showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: toastKey });
       return;
     }
     return { threadId, assertScope, inScope };
   }
 
-  async function clearDeletedHistory(sessionId, { threadId, assertScope, inScope }) {
+  // quiet: a cleanup of several sessions reports its success once, not per session.
+  async function clearDeletedHistory(sessionId, { threadId, assertScope, inScope }, { quiet = false } = {}) {
     const key = deleteToastKey(sessionId);
     try {
       const response = await sendBackgroundNative({
@@ -367,7 +425,7 @@
         showPluginToast(tr('deleteSessionHistoryFailedToast', { message: response?.error?.message || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true, key });
       } else if (response.result?.skipped && response.result?.reason === 'external_agent_history') {
         showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'success', key });
-      } else {
+      } else if (!quiet) {
         // missing_thread_id (a brand-new or draft-only session) is a plain success.
         showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key });
       }

@@ -493,8 +493,8 @@ test('agy: thread deletion returns skipped external_agent_history and UI surface
     await manager.deleteSessionWithConfirm('s-cdx');
 
     assert.equal(toasts[0], I18n.t(locale, 'deleteSessionExternalAgentHistoryToast'));
-    assert.equal(toasts[1], I18n.t(locale, 'deleteSessionNoThreadToast'));
-    assert.equal(toasts[2], I18n.t(locale, 'deleteSessionDoneToast'));
+    assert.equal(toasts[1], I18n.t(locale, 'deleteSessionDeletedToast'));
+    assert.equal(toasts[2], I18n.t(locale, 'deleteSessionDeletedToast'));
   }
   assert.equal(
     I18n.t('en', 'deleteSessionExternalAgentHistoryToast'),

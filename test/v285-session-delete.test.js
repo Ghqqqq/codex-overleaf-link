@@ -93,8 +93,8 @@ test('the dashboard delete dialog follows the record too', async context => {
 
 test('every delete outcome uses one success message and one replaceable key per session', async () => {
   for (const locale of ['en', 'zh']) {
-    assert.equal(t('deleteSessionDoneToast', locale), t('deleteSessionDeletedToast', locale));
-    assert.equal(t('deleteSessionNoThreadToast', locale), t('deleteSessionDeletedToast', locale));
+    // The dashboard uses deleteSessionDeletedToast too, so the old aliases are gone.
+    for (const alias of ['deleteSessionDoneToast', 'deleteSessionNoThreadToast']) assert.equal(t(alias, locale), alias);
   }
   const responses = {
     fresh: { ok: true, result: { skipped: true, reason: 'missing_thread_id' } },

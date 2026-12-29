@@ -487,7 +487,7 @@
       speedTier: typeof state.speedTier === 'string' ? state.speedTier : '',
       mode: normalizeCurrentMode(state.mode),
       locale: typeof state.locale === 'string' ? state.locale : '',
-      theme: state.theme === 'light' || state.theme === 'auto' ? state.theme : 'dark',
+      theme: ['light', 'auto', 'overleaf'].indexOf(state.theme) !== -1 ? state.theme : 'dark',
       requireReviewing: state.requireReviewing !== false,
       autoRecompile: state.autoRecompile !== false,
       loadCodexLocalSkills: state.loadCodexLocalSkills !== false,

@@ -265,12 +265,12 @@
           markCompatible(renderer);
           return;
         }
-        options.setDiagnosticsHealth?.(classification === 'update-available' ? 'warn' : 'fail');
+        const updateAvailable = classification === 'update-available';
+        options.setDiagnosticsHealth?.(updateAvailable ? 'warn' : 'fail');
         options.setBadge?.(renderer.headerEl, {
           type: 'update',
-          tooltip: compatibility.status === 'native_unhealthy'
-            ? tx('Codex Unavailable', 'Codex 不可用')
-            : tx('Native host update available', 'Native host 可更新'),
+          tone: updateAvailable ? 'warn' : 'fail',
+          tooltip: tr(badgeTooltipKey(compatibility, classification)),
           onClick: () => showUpdateGuidance(compatibility)
         });
         if (!compatibility?.native?.version) maybePromptFirstRunSetup();
@@ -278,14 +278,22 @@
         options.setDiagnosticsHealth?.('fail');
         options.setBadge?.(renderer.headerEl, {
           type: 'update',
-          tooltip: tx(
-            'Native host is not responding — click for setup steps',
-            'Native host 未响应——点击查看安装步骤'
-          ),
+          tone: 'fail',
+          tooltip: tr('nativeBadgeNotResponding'),
           onClick: () => showUpdateGuidance(options.fallbackNativeCompatibility({ ok: false }))
         });
         maybePromptFirstRunSetup();
       }
+    }
+
+    // The badge names what is wrong; only an optional update is not a failure.
+    function badgeTooltipKey(compatibility, classification) {
+      if (classification === 'update-available') return 'nativeBadgeUpdateAvailable';
+      if (compatibility?.status === 'native_missing') {
+        return compatibility.native?.error?.code === 'native_request_timeout' ? 'nativeBadgeNotResponding' : 'nativeBadgeMissing';
+      }
+      if (compatibility?.status === 'native_unhealthy') return 'nativeBadgeUnhealthy';
+      return 'nativeBadgeIncompatible';
     }
 
     function maybePromptFirstRunSetup() {

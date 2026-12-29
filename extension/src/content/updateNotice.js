@@ -38,6 +38,8 @@
   const ACTIVE_UPDATE_STATES = new Set([...UpdateProjection.activePhases('update_page'), 'rolling_back']);
   const RESTART_WATCHDOG_MS = 30 * 1000;
   const LAST_SEEN_VERSION_KEY = 'codex-overleaf-last-seen-version-v1';
+  // The tab whose token is still stored after its own write owns the notice.
+  const LAST_SEEN_CLAIM_KEY = 'codex-overleaf-last-seen-claim-v1';
 
   function mount(panelLike, options = {}) {
     if (typeof options.getLocale === 'function') {
@@ -141,7 +143,14 @@
       previous = String(stored?.[LAST_SEEN_VERSION_KEY] || '').replace(/^v/i, '');
     } catch (_) { return; }
     if (previous === version) return;
-    try { await storage.set({ [LAST_SEEN_VERSION_KEY]: version }); } catch (_) { return; }
+    // Two tabs can both read the old version before either writes. Each writes
+    // its own token and re-reads it; only the tab whose token survived shows.
+    const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    try {
+      await storage.set({ [LAST_SEEN_VERSION_KEY]: version, [LAST_SEEN_CLAIM_KEY]: { version, token } });
+      const claim = (await storage.get(LAST_SEEN_CLAIM_KEY))?.[LAST_SEEN_CLAIM_KEY];
+      if (claim?.token !== token || claim?.version !== version) return;
+    } catch (_) { return; }
     if (previous) {
       if (isNewerStableVersion(version, previous)) showUpdatedOnce(version);
       return;
@@ -156,6 +165,17 @@
     const state = view?.state || {};
     return Boolean(version) && !state.recoveryPending && !state.cancelRequested
       && ['awaiting_health', 'committed'].includes(state.state) && state.latestVersion === version;
+  }
+
+  // "Updated to vX" needs the coordinator's word that the update has settled:
+  // never before the first view, during an update, health check or rollback,
+  // or while recovery is pending. Committed must name this version; idle may
+  // still carry the previous version after an update outside the coordinator.
+  function settledOn(view, version) {
+    const state = view?.state;
+    if (!state || !version || state.recoveryPending || state.cancelRequested) return false;
+    if (state.state === 'committed') return state.latestVersion === version || state.currentVersion === version;
+    return state.state === 'idle';
   }
 
   function showUpdatedOnce(version) {
@@ -457,8 +477,7 @@
 
   function render() {
     if (!currentView) {
-      if (updatedVersion) renderUpdatedNotice();
-      else if (notice?.dataset?.state === 'updated') {
+      if (notice?.dataset?.state === 'updated') {
         notice.hidden = true;
         notice.replaceChildren();
       }
@@ -472,8 +491,9 @@
     } else if (!restartWatchdog) scheduleRestartWatchdog();
     notice.setAttribute('aria-label', tx('Stable update', '稳定版更新'));
     if (!currentView.showPanel) {
-      // An active update notice always wins; the one-time result waits behind it.
-      if (updatedVersion) {
+      // An active update notice always wins; the one-time result waits behind
+      // it until the coordinator reports the update settled on this version.
+      if (updatedVersion && settledOn(currentView, updatedVersion)) {
         renderUpdatedNotice();
         return;
       }

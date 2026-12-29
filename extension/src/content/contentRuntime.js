@@ -616,6 +616,7 @@
       state = next;
     },
     getSessionPanelInstance: () => sessionPanelInstance,
+    loadPrefs: (accountScopeId, projectId) => Modules.StorageMigration.loadPrefs(accountScopeId, projectId),
     formatSessionTime
   });
   const {
@@ -1364,7 +1365,8 @@
     providerSettingsCoordinator.syncSessionProvider().catch(() => {});
     syncOtWarmMirrorController().catch(error => {
       updateOtStatusDisplay('unavailable');
-      appendPlainLog(tx(`Failed to sync OT warm mirror: ${error.message}`, `同步 OT 预热镜像失败：${error.message}`));
+      const detail = describeFailureForToast(error, tx('Unknown error.', '未知错误。'));
+      appendPlainLog(tx(`Failed to sync OT warm mirror: ${detail}`, `同步 OT 预热镜像失败：${detail}`), 'warning');
     });
     await refreshProbe({ quiet: true });
   }
@@ -1535,10 +1537,12 @@
           onHistoryFilter: () => applyAuditHistoryFilter(),
           // Experimental OT mirror: a single visible switch whose click is
           // intercepted so the confirm-before-enable flow still runs.
-          onOtToggleClick: handleExperimentalOtToggleClick
+          onOtToggleClick: handleExperimentalOtToggleClick,
+          // Toasts the Settings dialog carries in or hands back keep the region limit.
+          onToastsMoved: region => trimToastRegion(region, region.lastElementChild),
+          resolveThemePreview: preference => Modules.Theme?.resolveTheme?.(preference)
         }
       });
-      Modules.Theme?.ensureOverleafThemeChoice?.(panelRendererInstance.settingsSlot, tr);
       writingStyleSettings.mount(panel);
       providerSettingsCoordinator.refreshSummary().catch(() => {});
 
@@ -7507,7 +7511,7 @@
     } catch (error) {
       if (error?.code === 'stale_hydration' || error?.code === 'account_scope_unavailable') throw error;
       appendPlainLog(tx('Saved attachments could not be restored. Reattach the files before sending.',
-        '已保存的附件无法恢复，请在发送前重新添加文件。'));
+        '已保存的附件无法恢复，请在发送前重新添加文件。'), 'warning');
       return [];
     }
   }
@@ -8759,7 +8763,10 @@
         await finishRunView(tx('Cancelled', '已取消'), 'cancelled');
         finished = true;
       }
-      showPluginToast(error.message || String(error));
+      const cancelled = runCancellationRequested || isRunCancellationError(error);
+      const message = cancelled ? tx('Sync was cancelled.', '同步已取消。')
+        : describeFailureForToast(error, tx('Sync failed. Try again.', '同步失败，请重试。'));
+      showPluginToast(message, { status: cancelled ? 'info' : 'failed', key: `retry-sync:${runId}` });
     } finally {
       // Only finishRunView settles a new terminal status; every other exit
       // returns the card to the status it had before the retry.
@@ -8862,7 +8869,8 @@
           needs_review: tx('Tracked changes could not be safely attributed. Review them in Overleaf; Undo is preserved.', '留痕归属尚未确认，请在 Overleaf 审阅；原有撤销能力已保留。')
         }[kind], status: 'info', detail
       }),
-      onError: error => appendPlainLog(tx('Tracked-change confirmation unavailable: ', '留痕确认暂不可用：') + error.message)
+      onError: error => appendPlainLog(tx('Tracked-change confirmation unavailable: ', '留痕确认暂不可用：')
+        + describeFailureForToast(error, tx('Unknown error.', '未知错误。')), 'warning')
     });
   }
 
@@ -9215,7 +9223,7 @@
     if (record.sessionId && record.sessionId !== state.activeSessionId) {
       const target = (state.sessions || []).find(session => session.id === record.sessionId);
       if (!target) {
-        showPluginToast(tx('That session is no longer stored (history keeps the last 20).', '该会话已不在存储中（历史仅保留最近 20 个会话）。'));
+        showPluginToast(tx('That session is no longer stored. It may have been deleted.', '该会话已不在存储中，可能已被删除。'), { status: 'warning' });
         return;
       }
       await switchSession(record.sessionId);
@@ -9501,6 +9509,15 @@
   }
 
 
+  // Failure toasts read in the panel language: catalog codes and known product
+  // messages are localized; any other detail keeps its own text.
+  function describeFailureForToast(error, fallback = '') {
+    const message = String(error?.message || (typeof error === 'string' ? error : '')).trim();
+    const display = FailureReasons.formatFailureReasonForDisplay?.({ code: String(error?.code || ''), userMessage: message },
+      getLocale(), failureReasonI18nLookup);
+    return String(display?.message || message || fallback).trim();
+  }
+
   function appendLog(text) {
     if (currentRunView) {
       appendRunEvent({ title: text, status: 'info' });
@@ -9544,10 +9561,16 @@
       return;
     }
     if (keyed) {
+      // Rendering rebuilds the group list; the same group keeps what it gathered.
+      const keptItems = groupKey && keyed.dataset.groupKey === groupKey
+        ? Array.from(keyed.querySelector('[data-toast-group-items]')?.children || []) : [];
       if (groupKey) keyed.dataset.groupKey = groupKey;
       else delete keyed.dataset.groupKey;
       renderToast(keyed, value, status, options);
-      if (groupKey) updateToastGroup(keyed);
+      if (groupKey) {
+        keyed.querySelector('[data-toast-group-items]')?.append(...keptItems);
+        updateToastGroup(keyed);
+      }
       if (keyed.parentElement !== region) {
         region.append(keyed);
         trimToastRegion(region, keyed);
