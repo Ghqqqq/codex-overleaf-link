@@ -13,8 +13,9 @@ const {
 const { writeConvertedResponseAsSse } = require('./chatBridgeResponse');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
-const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
+const {
+  fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson, sanitizeBridgeDiagnostic
+} = require('./providerHttp');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -32,14 +33,15 @@ const REASONING_CONTINUATION_MARKER = '[codex-overleaf-provider-reasoning-contin
 async function startAnthropicMessagesBridge({ launch, signal } = {}) {
   if (!launch?.baseUrl) throw providerError('provider_base_url_invalid', 'Anthropic routing requires a provider Base URL.');
   const clientToken = crypto.randomBytes(32).toString('base64url');
+  const { headers, secrets } = prepareProviderHeaders(launch, buildAnthropicHeaders(launch));
   const activeRequests = new Set();
   const history = new Map();
   const continuationState = { anchorMessages: [], attempts: 0, responseId: '' };
   const server = http.createServer((req, res) => {
-    handleRequest({ req, res, launch, clientToken, activeRequests, history, continuationState }).catch(error => {
+    handleRequest({ req, res, launch, headers, clientToken, activeRequests, history, continuationState }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || 'The Anthropic provider bridge failed.';
+      const message = sanitizeBridgeDiagnostic(error?.message, secrets) || 'The Anthropic provider bridge failed.';
       if (res.headersSent) {
         res.end(`event: response.failed\ndata: ${JSON.stringify({
           type: 'response.failed',
@@ -75,7 +77,7 @@ async function startAnthropicMessagesBridge({ launch, signal } = {}) {
   return { baseUrl: `http://127.0.0.1:${address.port}/v1`, clientToken, close };
 }
 
-async function handleRequest({ req, res, launch, clientToken, activeRequests, history, continuationState }) {
+async function handleRequest({ req, res, launch, headers, clientToken, activeRequests, history, continuationState }) {
   if (!isAuthorized(req, clientToken)) {
     sendJsonError(res, 401, 'unauthorized', 'Local bridge authorization failed.');
     return;
@@ -135,10 +137,10 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
   res.on('close', onClientClose);
   lifecycle.start();
   try {
-    const upstream = await fetchWithRectification(launch, translated.body, controller.signal, lifecycle.touch);
+    const upstream = await fetchWithRectification(launch, headers, translated.body, controller.signal, lifecycle.touch);
     lifecycle.touch();
     if (!upstream.response.ok) {
-      forwardUpstreamError(upstream.response, upstream.errorText, res, providerDiagnosticSecrets(launch));
+      forwardUpstreamError(upstream.response, res);
       return;
     }
     const context = {
@@ -230,32 +232,33 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
   }
 }
 
-async function fetchWithRectification(launch, body, signal, onActivity) {
+async function fetchWithRectification(launch, headers, body, signal, onActivity) {
   let requestBody = body;
   let response = await fetchProvider(buildAnthropicMessagesUrl(launch.baseUrl, launch), {
     method: 'POST',
-    headers: buildAnthropicHeaders(launch),
+    headers,
     body: JSON.stringify(body),
     signal
   }, launch);
   onActivity();
-  if (response.ok) return { response, errorText: '', requestBody };
-  let errorText = (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
+  if (response.ok) return { response, requestBody };
+  // Only the corrective retry consumes raw text. Display uses the shared diagnostic.
+  const errorText = (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
   if (response.status === 400) {
     const retryBody = JSON.parse(JSON.stringify(body));
     if (rectifyAnthropicRequestForRetry(retryBody, errorText)) {
       requestBody = retryBody;
       response = await fetchProvider(buildAnthropicMessagesUrl(launch.baseUrl, launch), {
         method: 'POST',
-        headers: buildAnthropicHeaders(launch),
+        headers,
         body: JSON.stringify(retryBody),
         signal
       }, launch);
       onActivity();
-      errorText = response.ok ? '' : (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
+      if (!response.ok) await readProviderText(response, onActivity);
     }
   }
-  return { response, errorText, requestBody };
+  return { response, requestBody };
 }
 
 function buildAnthropicMessagesUrl(baseUrl, launch = {}) {
@@ -289,13 +292,9 @@ function buildAnthropicHeaders(launch = {}) {
   return headers;
 }
 
-function forwardUpstreamError(response, errorText, res, secrets) {
-  let message = `Provider returned HTTP ${response.status}.`;
-  try {
-    const parsed = JSON.parse(errorText || '{}');
-    message = parsed?.error?.message || parsed?.message || message;
-  } catch (_error) {}
-  sendJsonError(res, response.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
+function forwardUpstreamError(response, res) {
+  const failure = providerBridgeMessage(response);
+  sendJsonError(res, response.status, 'provider_upstream_error', failure.message);
 }
 
 function rememberHistory(history, responseId, messages, metadata = {}) {

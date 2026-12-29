@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { buildChatRequest } = require('./chatBridgeRequest');
 const {
+  chatErrorMessage,
   convertChatResponse,
   streamChatResponse,
   writeConvertedResponseAsSse
@@ -11,9 +12,9 @@ const {
 const { requiresReasoningContentReplay } = require('./providerReasoning');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
-const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
-const { isContextLimitError } = require('./providerContextError');
+const {
+  fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson
+} = require('./providerHttp');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -22,7 +23,6 @@ const {
 } = require('./providerStreamLifecycle');
 
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-const MAX_ERROR_BYTES = 64 * 1024;
 const MAX_HISTORY_ENTRIES = 64;
 const MAX_REASONING_CONTINUATIONS = 2;
 const REASONING_CONTINUATION_MARKER = '[codex-overleaf-provider-reasoning-continuation]';
@@ -32,6 +32,7 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     throw providerError('provider_base_url_invalid', 'Chat routing requires a provider Base URL.');
   }
   const clientToken = crypto.randomBytes(32).toString('base64url');
+  const { headers, secrets } = prepareProviderHeaders(launch, buildUpstreamHeaders(launch));
   const activeRequests = new Set();
   const history = new Map();
   const continuationState = {
@@ -44,6 +45,8 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
       req,
       res,
       launch,
+      headers,
+      secrets,
       clientToken,
       activeRequests,
       history,
@@ -51,7 +54,7 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || bridgeErrorMessage(code);
+      const message = chatErrorMessage(error, secrets) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -93,6 +96,8 @@ async function handleRequest({
   req,
   res,
   launch,
+  headers,
+  secrets,
   clientToken,
   activeRequests,
   history,
@@ -169,17 +174,18 @@ async function handleRequest({
   try {
     const upstream = await fetchProvider(buildChatCompletionsUrl(launch.baseUrl, launch), {
       method: 'POST',
-      headers: buildUpstreamHeaders(launch),
+      headers,
       body: JSON.stringify(translated.body),
       signal: controller.signal
     }, launch);
     lifecycle.touch();
     if (!upstream.ok) {
-      await forwardUpstreamError(upstream, res, providerDiagnosticSecrets(launch), lifecycle.touch, requestBody.stream !== false);
+      await forwardUpstreamError(upstream, res, lifecycle.touch, requestBody.stream !== false);
       return;
     }
     const context = {
       launch,
+      secrets,
       requestBody,
       model: translated.body.model,
       toolKinds: translated.toolKinds
@@ -257,7 +263,7 @@ async function handleRequest({
       throw providerError('provider_connection_timeout', 'The provider request was cancelled or timed out.');
     }
     if (error?.code === 'context_length_exceeded' && !res.headersSent) {
-      sendContextLimitError(res, sanitizeProviderMessage(error.message, providerDiagnosticSecrets(launch)), requestBody.stream !== false);
+      sendContextLimitError(res, chatErrorMessage(error, secrets), requestBody.stream !== false);
       return;
     }
     throw error;
@@ -398,20 +404,15 @@ function bridgeErrorMessage(code) {
     : 'The local provider bridge failed.';
 }
 
-async function forwardUpstreamError(upstream, res, secrets, onActivity, clientStream) {
-  const text = (await readProviderText(upstream, onActivity)).slice(0, MAX_ERROR_BYTES);
-  let message = `Provider returned HTTP ${upstream.status}.`;
-  let error;
-  try {
-    const parsed = JSON.parse(text);
-    error = parsed?.error || parsed;
-    message = parsed?.error?.message || parsed?.message || message;
-  } catch (_error) {}
-  if ([400, 413, 422].includes(upstream.status) && isContextLimitError(error || text)) {
-    sendContextLimitError(res, sanitizeProviderMessage(error ? message : text, secrets), clientStream);
+async function forwardUpstreamError(upstream, res, onActivity, clientStream) {
+  await readProviderText(upstream, onActivity);
+  const typedContext = [400, 413, 422].includes(upstream.status);
+  const failure = providerBridgeMessage(upstream, typedContext);
+  if (typedContext && failure.code === 'codex_context_limit') {
+    sendContextLimitError(res, failure.message, clientStream);
     return;
   }
-  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', failure.message);
 }
 
 function sendContextLimitError(res, message, stream) {

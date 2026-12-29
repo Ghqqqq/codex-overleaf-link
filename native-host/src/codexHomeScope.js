@@ -115,7 +115,7 @@ function isReady(directory, key) {
   try {
     const marker = JSON.parse(fs.readFileSync(path.join(directory, SCOPE_MARKER), 'utf8'));
     if (marker.version === 1 && marker.key === key && !fs.lstatSync(directory).isSymbolicLink()) return true;
-    throw new Error('The plugin Codex scope has invalid ownership metadata.');
+    throw new Error('The extension Codex scope has invalid ownership metadata.');
   } catch (error) {
     if (isMissingPathError(error) && !pathExists(directory, { followSymlinks: false })) return false;
     throw error;
