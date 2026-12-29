@@ -6559,6 +6559,12 @@
   border-radius: 6px;
 }
 #codex-overleaf-panel .recent-projects-session-copy { display: grid; gap: 4px; min-width: 0; }
+/* v2.8.5 D12: a history row's copy is a real link stretched over the row, so
+   Cmd/Ctrl/middle-click opens a new tab; its text stays above the stretch for
+   tooltips, and the actions menu follows it in the row and stays on top. */
+#codex-overleaf-panel .recent-projects-session-link { color: inherit; text-decoration: none; }
+#codex-overleaf-panel .recent-projects-session-link::after { content: ""; position: absolute; inset: 0; border-radius: 6px; }
+#codex-overleaf-panel .recent-projects-session-link > * { position: relative; z-index: 1; }
 #codex-overleaf-panel .recent-projects-session-title {
   display: block;
   min-width: 0;
@@ -6576,7 +6582,8 @@
 #codex-overleaf-panel .recent-projects-session-time { flex: 0 0 auto; margin-inline-start: auto; color: var(--tl-fg-3); font-size: var(--tl-text-xs, 11px); white-space: nowrap; }
 #codex-overleaf-panel .recent-projects-session-attention { flex: 0 0 auto; color: var(--tl-review); font-size: var(--tl-text-xs, 11px); }
 #codex-overleaf-panel .recent-projects-session-attention::before { content: "\00b7"; margin-inline-end: 4px; }
-#codex-overleaf-panel .recent-projects-session-row[aria-busy="true"] { cursor: progress; }
+#codex-overleaf-panel .recent-projects-session-row[aria-busy="true"],
+#codex-overleaf-panel .recent-projects-session-row[aria-busy="true"] a { cursor: progress; }
 #codex-overleaf-panel .recent-projects-session-row[data-running="true"]:not(.recent-projects-focus) .recent-projects-session-title::before {
   content: "";
   display: inline-block;
@@ -6625,6 +6632,7 @@
   gap: 8px;
   min-height: 28px;
   padding: 5px 10px;
+  box-sizing: border-box;
   border: 0;
   border-radius: 6px;
   background: #357347;
@@ -6632,11 +6640,12 @@
   font-size: var(--tl-text-sm, 12px);
   font-weight: 400;
   line-height: 1.4;
+  text-decoration: none;
   cursor: pointer;
 }
 #codex-overleaf-panel .recent-projects-continue::after { content: "\2192"; }
-#codex-overleaf-panel .recent-projects-continue:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
-#codex-overleaf-panel .recent-projects-continue:disabled { opacity: 0.55; cursor: progress; }
+#codex-overleaf-panel .recent-projects-continue:hover:not([aria-disabled="true"]) { text-decoration: underline; text-underline-offset: 3px; }
+#codex-overleaf-panel .recent-projects-continue[aria-disabled="true"] { opacity: 0.55; cursor: progress; }
 #codex-overleaf-panel .recent-projects-row-badge {
   display: inline-flex;
   align-items: baseline;
@@ -6668,7 +6677,7 @@
 #codex-overleaf-panel .recent-projects-drafts[open] > summary::before { transform: rotate(90deg); }
 #codex-overleaf-panel .recent-projects-drafts-hint { display: block; margin: 3px 0 7px; color: var(--tl-fg-3); font-size: var(--tl-text-xs, 11px); line-height: 1.6; }
 #codex-overleaf-panel .recent-projects-unavailable-row { display: grid; grid-template-columns: minmax(0, 1fr) 24px; align-items: center; gap: 8px; margin: 10px 5px 0; }
-#codex-overleaf-panel .recent-projects-unavailable-row .recent-projects-row { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--tl-fg-3); font-size: var(--tl-text-sm, 12px); text-align: start; }
+#codex-overleaf-panel .recent-projects-unavailable-row .recent-projects-row { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--tl-fg-3); font-size: var(--tl-text-sm, 12px); text-align: start; text-decoration: none; }
 #codex-overleaf-panel .recent-projects-menu { position: relative; justify-self: end; flex: 0 0 auto; }
 #codex-overleaf-panel .recent-projects-menu > summary {
   display: flex;
@@ -6701,7 +6710,8 @@
   box-shadow: 0 7px 24px rgba(0, 0, 0, 0.18);
 }
 #codex-overleaf-panel .recent-projects-menu:not([open]) > [data-recent-menu-actions] { display: none; }
-#codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > button {
+#codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > :is(button, a) {
+  box-sizing: border-box;
   display: block;
   width: 100%;
   min-height: 32px;
@@ -6715,9 +6725,10 @@
   text-align: start;
   white-space: normal;
   overflow-wrap: anywhere;
+  text-decoration: none;
   cursor: pointer;
 }
-#codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > button:hover:not(:disabled) { background: var(--tl-hover); }
+#codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > :is(button, a):hover:not(:disabled) { background: var(--tl-hover); }
 #codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > :is([data-project-clear], [data-row-cleanup], [data-session-delete-dash]) { color: var(--tl-fail); }
 #codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > [data-project-conversations] { margin-top: 4px; border-top: 1px solid var(--tl-border); border-radius: 0 0 4px 4px; }
 #codex-overleaf-panel .recent-projects-menu [data-recent-menu-actions] > button:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -6747,6 +6758,9 @@
 #codex-overleaf-panel .recent-projects-settings-entry:hover { color: var(--tl-fg-1); }
 #codex-overleaf-panel .recent-projects-settings-entry-label::after { content: "\203a"; margin-inline-start: 8px; }
 #codex-overleaf-panel .recent-projects-root :is(button, summary, [role="button"]):focus-visible { outline: 2px solid var(--tl-accent); outline-offset: 3px; }
+#codex-overleaf-panel .recent-projects-root a[href]:not(.recent-projects-session-link):focus-visible { outline: 2px solid var(--tl-accent); outline-offset: 3px; }
+#codex-overleaf-panel .recent-projects-session-link:focus-visible { outline: none; }
+#codex-overleaf-panel .recent-projects-session-link:focus-visible::after { outline: 2px solid var(--tl-accent); outline-offset: 3px; }
 
 /* Spec §5.9 — when the panel opens settings in account scope, hide the
    project-only sections so only locale / display / global skills + the
