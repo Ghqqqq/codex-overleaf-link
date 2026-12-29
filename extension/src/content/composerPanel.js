@@ -41,9 +41,7 @@
           <div class="codex-write-preferences">
             <label class="codex-review-toggle" title="When enabled, Codex checks or switches Overleaf Reviewing/Track Changes before writing. Deletes still require confirmation.">
               <input type="checkbox" data-require-reviewing>
-              <svg class="codex-composer-option-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="m9 11 8-8 4 4-8 8M9 11l4 4-3 3H6v-4l3-3ZM3 21h7"></path>
-              </svg>
+              ${options.icons?.svg('track', 'codex-composer-option-icon') || ''}
               <span class="codex-review-label" data-i18n="requireReviewing">Track</span>
               <svg class="codex-composer-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
                 <path d="m3.5 8 3 3 6-6"></path>
@@ -51,9 +49,7 @@
             </label>
             <label class="codex-recompile-toggle" title="Automatically recompile in Overleaf after Codex writes and record the result. Toggling this setting does not compile immediately. Ask mode does not trigger compilation.">
               <input type="checkbox" data-auto-recompile>
-              <svg class="codex-composer-option-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6m-11 7 2 2 4-4"></path>
-              </svg>
+              ${options.icons?.svg('compile', 'codex-composer-option-icon') || ''}
               <span class="codex-recompile-label" data-i18n="autoCompile">Auto compile</span>
               <svg class="codex-composer-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
                 <path d="m3.5 8 3 3 6-6"></path>

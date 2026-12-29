@@ -1,10 +1,10 @@
 (function initCodexOverleafDiffReviewPanel(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./reviewHunks'), require('./writtenChangesView'));
+    module.exports = factory(require('./reviewHunks'), require('./writtenChangesView'), require('../shared/panelIcons'));
   } else {
-    root.CodexOverleafModuleRegistry.define('DiffReviewPanel', ['ReviewHunks', 'WrittenChangesView'], factory);
+    root.CodexOverleafModuleRegistry.define('DiffReviewPanel', ['ReviewHunks', 'WrittenChangesView', 'PanelIcons'], factory);
   }
-})(typeof window !== 'undefined' ? window : globalThis, function diffReviewPanelFactory(ReviewHunks, WrittenChangesView) {
+})(typeof window !== 'undefined' ? window : globalThis, function diffReviewPanelFactory(ReviewHunks, WrittenChangesView, PanelIcons) {
   'use strict';
 
   const MAX_INITIAL_REVIEW_HUNKS = 20;
@@ -115,7 +115,7 @@
         const jumpHunkBtn = document.createElement('button');
         jumpHunkBtn.type = 'button';
         jumpHunkBtn.setAttribute('data-diff-hunk-jump', '');
-        jumpHunkBtn.textContent = '↗';
+        jumpHunkBtn.innerHTML = PanelIcons.svg('jump');
         jumpHunkBtn.title = tr('diffHunkJump');
         jumpHunkBtn.setAttribute('aria-label', tr('diffHunkJump'));
         acceptHunkBtn.addEventListener('click', () => decideHunkChange(reviewHunk, true));
