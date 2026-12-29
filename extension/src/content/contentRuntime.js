@@ -3338,16 +3338,28 @@
     } catch (_error) { /* A failed notice cannot affect the release receipt or the reload gate. */ }
   }
 
-  function isAnswerStream(event, finalOnly = true) {
+  function isAnswerStream(event, finalOnly = true, attempt = 'current') {
     // switchNativeRequest prefixes earlier attempts' agent keys with their request ID.
+    const earlier = typeof event?.streamKey === 'string' && /^[^:]+:agent:/.test(event.streamKey);
     return event?.kind === 'stream' && event.streamRole === 'assistant'
-      && (!event.streamKey || event.streamKey.startsWith('agent:'))
+      && (attempt === 'any' ? !event.streamKey || event.streamKey.startsWith('agent:') || earlier
+        : attempt === 'earlier' ? earlier : !event.streamKey || event.streamKey.startsWith('agent:'))
       && (!finalOnly || (!event.subagent && event.streamPhase !== 'commentary' && event.activity?.messagePhase !== 'commentary'));
+  }
+
+  // A retry that ends without an answer can leave an earlier attempt's answer
+  // as the only one on screen. It is not part of the retry's report, but it
+  // still needs the same protection until the run is saved.
+  function getEarlierAttemptAnswer(record) {
+    const events = Array.isArray(record?.events) ? record.events : [];
+    const answers = events.filter(event => isAnswerStream(event, true, 'earlier'))
+      .map(event => cleanFinalAnswer(event.title)).filter(Boolean);
+    return answers[answers.length - 1] || '';
   }
 
   function containsAnswer(run, assistant) {
     return Array.isArray(run?.events) && run.events.some(event => {
-      if (isAnswerStream(event)) return typeof event.title === 'string' && event.title.trim() === assistant;
+      if (isAnswerStream(event, true, 'any')) return typeof event.title === 'string' && event.title.trim() === assistant;
       if (event?.kind !== 'report') return false;
       const { conclusion, conclusionSource } = event.detailStructured || {};
       if (typeof conclusion !== 'string') return false;
@@ -3429,7 +3441,8 @@
   function trackTerminalSave(owner, record) {
     const report = Array.isArray(record?.events) && record.events.findLast(event => event?.kind === 'report');
     const truncated = owner.answerTruncated === true;
-    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun({ finalOnly: true })).trim();
+    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun({ finalOnly: true })
+      || getEarlierAttemptAnswer(record)).trim();
     if (!assistant) return null;
     const pending = {
       accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId, requestId: owner.nativeRequestId,

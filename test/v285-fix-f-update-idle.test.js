@@ -750,6 +750,21 @@ test('only the retry answer is tracked for a later composer save and used for an
   assert.ok(!success.workflow().some(row => row.kind === 'message' && row.text === 'Answer from retry'));
 });
 
+test('an earlier attempt\'s visible final answer stays protected when the retry ends without one', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true, nativeError: retryError, streamEvents: [],
+    beforeRetry: [{ method: 'item/completed', params: { item: {
+      type: 'agentMessage', id: 'same', phase: 'final_answer', text: 'Earlier distinct final answer'
+    } } }] });
+  assert.ok(h.workflow().some(row => row.text.includes('Earlier distinct final answer')));
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+  h.saveComposer();
+  await until(() => h.record()?.status === 'failed', 'Failed run was not saved with the new draft');
+  assert.deepEqual(assistantRows(h).map(event => event.title), ['Earlier distinct final answer']);
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.copyAction());
+});
+
 test('peer replay switches from the failed request without appending to or replacing its commentary', async () => {
   const delta = { method: 'item/agentMessage/delta', params: { itemId: 'same', delta: 'Answer from retry' } };
   for (const event of [delta, retryAnswer]) {
