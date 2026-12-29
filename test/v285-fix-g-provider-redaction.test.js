@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { performance } = require('node:perf_hooks');
 const { translateRawError } = require('../extension/src/shared/agentTranscript');
 const { prepareProviderLaunch } = require('../native-host/src/codexProviderLaunch');
 const { classifyProviderFailure } = require('../native-host/src/codexProviderTest');
@@ -77,31 +80,68 @@ test('passphrases and labeled or encoded multiword headers are masked without hi
   }
 });
 
-test('short credentials match exact tokens and the quota marker survives longer matching secrets', () => {
+test('an overlapping 8192-character key is masked throughout a 1 MiB diagnostic without a long pause', () => {
+  const message = 'x'.repeat(1024 * 1024);
+  const secrets = providerDiagnosticSecrets({ apiKey: 'x'.repeat(8192) });
+  const start = performance.now();
+  const safe = sanitizeProviderMessage(message, secrets, Infinity);
+  const elapsed = performance.now() - start;
+  assert.equal(safe, '[redacted]');
+  assert.ok(elapsed < 200, 'Redaction took ' + elapsed.toFixed(1) + ' ms');
+});
+
+test('dedicated, configured and wire credentials are masked under their own header labels', () => {
+  const secrets = providerDiagnosticSecrets({
+    authMode: 'custom', apiKeyHeaderName: 'X-Vendor', apiKey: 'Q7M', customHeaders: { 'X-Auth': 'A B C' }
+  }, new Headers({ 'X-Session': 'R8Y' }));
+  const input = 'X-Vendor: q7m, "x-vendor":"q7m", X-Auth: a b c, X-Session=r8y';
+  assert.equal(sanitizeProviderMessage(input, secrets),
+    'X-Vendor: [redacted], "x-vendor":"[redacted]", X-Auth: [redacted], X-Session=[redacted]');
+});
+
+test('ordinary cache settings preserve rate-limit words and upstream code-shaped secrets are masked', () => {
+  const secrets = providerDiagnosticSecrets({
+    apiKey: '[provider_rate_limited]', customHeaders: { 'Cache-Key': 'rate', 'X-Cache-Bypass': 'limit' }
+  });
+  assert.equal(sanitizeProviderMessage('[provider_rate_limited] Rate limit was reached.', secrets),
+    '[redacted] Rate limit was reached.');
+});
+
+test('short credentials match exact tokens and upstream text cannot exempt a credential from masking', () => {
   const secrets = providerDiagnosticSecrets({
     customHeaders: { 'X-Auth': 'ID', 'X-Session': 'exceeded' }, queryParams: { reason: 'quota' }
   });
   assert.equal(sanitizeProviderMessage('PAID provider id ID', secrets), 'PAID provider id [redacted]');
   assert.equal(sanitizeProviderMessage('Reason: quota, X-Auth: id', secrets), 'Reason: quota, X-Auth: [redacted]');
-  assert.equal(sanitizeProviderMessage('[provider_quota_exceeded] Account exceeded its limit', secrets),
-    '[provider_quota_exceeded] Account [redacted] its limit');
+  assert.doesNotMatch(sanitizeProviderMessage('[provider_quota_exceeded] Account exceeded its limit', secrets), /exceeded/);
 });
 
-test('quota and rate limits reach the panel through each bridge with a short auth header', async t => {
+test('quota and throttling survive redaction through all bridges without exposing codes in the panel', async t => {
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/providerSettingsCoordinator'), 'utf8'), { window });
+  const { formatProviderError } = window.CodexOverleafProviderSettingsCoordinator;
   const send = global.fetch;
   let reply;
   t.mock.method(global, 'fetch', async () => reply);
   const cases = [
     ...[402, 403, 429].map(status => [status, 'Account balance is zero.', 'provider_quota_exceeded']),
-    [429, 'Rate limit was reached.', 'provider_rate_limited']
+    [429, 'Rate limit was reached.', 'provider_rate_limited'],
+    [429, 'Too many requests. Retry in 60 seconds.', 'provider_rate_limited'],
+    [429, 'Rate limit, retry in 10 seconds.', 'provider_rate_limited'],
+    [429, 'Slow down', 'provider_rate_limited', '[redacted]'],
+    [400, '[provider_rate_limited] X-Vendor: q7m', null, '[redacted] X-Vendor: [redacted]']
   ];
   for (const wireApi of ['responses', 'chat', 'anthropic']) {
     const prepared = await prepareProviderLaunch({
       wireApi, modelId: 'test-model', baseUrl: 'https://provider.invalid/v1',
-      customHeaders: { 'X-Auth': 'ID' }
+      authMode: 'custom', apiKeyHeaderName: 'X-Vendor', apiKey: 'Q7M',
+      customHeaders: {
+        'X-Auth': 'ID', 'X-Session': 'exceeded', 'X-App-Passphrase': 'Slow down',
+        'X-Token': '[provider_rate_limited]', 'Cache-Key': 'rate', 'X-Cache-Bypass': 'limit'
+      }
     });
     try {
-      for (const [status, message, expected] of cases) {
+      for (const [status, message, expected, reason = message] of cases) {
         reply = Response.json({ error: { message } }, { status });
         const response = await send(prepared.launch.baseUrl + '/responses', {
           method: 'POST', headers: { authorization: 'Bearer ' + prepared.launch.apiKey },
@@ -109,7 +149,23 @@ test('quota and rate limits reach the panel through each bridge with a short aut
         });
         assert.equal(response.status, status);
         const { error } = await response.json();
-        assert.equal(translateRawError(error.message).failureCode, expected, wireApi + ' HTTP ' + status);
+        assert.equal(error.message, (expected ? '[' + expected + '] ' : '') + reason);
+        if (!expected) {
+          assert.notEqual(translateRawError(error.message).failureCode, 'provider_rate_limited');
+          continue;
+        }
+        for (const locale of ['en', 'zh']) {
+          const translated = translateRawError(error.message, { locale });
+          assert.equal(translated.failureCode, expected, wireApi + ' HTTP ' + status);
+          assert.doesNotMatch(translated.conclusion + translated.nextStep, /\[provider_/);
+          if (locale === 'zh') assert.match(translated.conclusion, /\p{Script=Han}/u);
+          if (expected === 'provider_rate_limited' && reason === message) {
+            const shown = formatProviderError({ details: { code: translated.failureCode, message: error.message } },
+              (en, zh) => locale === 'zh' ? zh : en);
+            assert.doesNotMatch(shown, /\[provider_/);
+            assert.ok(shown.endsWith(message));
+          }
+        }
       }
     } finally {
       await prepared.close();

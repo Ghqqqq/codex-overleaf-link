@@ -19,15 +19,20 @@ function providerDiagnosticSecrets(launch, headers) {
   const shortQuery = [];
   const auth = String(launch.apiKeyHeaderName || '').trim().toLowerCase();
   const isAuth = name => (auth && name.trim().toLowerCase() === auth)
-    || /auth|key|token|secret|signature|passphrase|password|cookie|session|credential|(?:pass|sig)(?:$|[-_.])/i.test(name);
-  const credentials = [launch.apiKey];
+    || /auth|api[-_]?key|token|secret|signature|passphrase|password|cookie|session|credential/i.test(name);
+  const credentials = [];
+  function addCredential(header, value) {
+    if (typeof value !== 'string' || !value.trim()) return;
+    credentials.push(value);
+    if (header) labeledHeaders.push({ header, value });
+  }
+  addCredential(auth, launch.apiKey);
   for (const [name, value] of Object.entries(custom)) {
     if (typeof value !== 'string' || !value.trim()) continue;
     const trimmed = value.trim();
     const header = name.trim();
     if (isAuth(header)) {
-      credentials.push(value);
-      if (header && trimmed.length < 4) labeledHeaders.push({ header, value });
+      addCredential(header, value);
     } else if (header && /^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed)) {
       // Keep ordinary phrases available for labeled and encoded matches.
       labeledHeaders.push({ header, value, prose: true });
@@ -36,7 +41,7 @@ function providerDiagnosticSecrets(launch, headers) {
     }
   }
   for (const [name, value] of headers || []) {
-    if (isAuth(name)) credentials.push(value);
+    if (isAuth(name)) addCredential(name.trim(), value);
   }
   for (const [name, value] of Object.entries(configuredRecord(launch.queryParams))) {
     if (typeof value !== 'string' || !name.trim()) continue;
@@ -92,6 +97,35 @@ function foldCase(value) {
   return value.toLowerCase().toUpperCase();
 }
 
+// Keep the native search for absent or isolated values. Once matches overlap,
+// use a KMP prefix table to avoid comparing the same long prefix at every start.
+function* matchStarts(source, needle) {
+  if (!needle) return;
+  let at = source.indexOf(needle);
+  while (at !== -1) {
+    yield at;
+    const next = source.indexOf(needle, at + 1);
+    if (next !== -1 && next < at + needle.length) break;
+    at = next;
+  }
+  if (at === -1) return;
+
+  const prefix = new Uint32Array(needle.length);
+  for (let i = 1, j = 0; i < needle.length; i++) {
+    while (j && needle[i] !== needle[j]) j = prefix[j - 1];
+    if (needle[i] === needle[j]) j++;
+    prefix[i] = j;
+  }
+  for (let i = at + needle.length, j = prefix[needle.length - 1]; i < source.length; i++) {
+    while (j && source[i] !== needle[j]) j = prefix[j - 1];
+    if (source[i] === needle[j]) j++;
+    if (j === needle.length) {
+      yield i + 1 - j;
+      j = prefix[j - 1];
+    }
+  }
+}
+
 // Map matches back to the original text before combining them with label
 // and whitespace spans. Only allocate offsets when positions actually change.
 function secretMatcher(text, folded, mark, compact = false) {
@@ -114,9 +148,10 @@ function secretMatcher(text, folded, mark, compact = false) {
     const needle = foldCase(value);
     const prefix = query ? foldCase(query) + '=' : '';
     const anchor = header ? foldCase(header) : prefix + needle;
-    // A folded match may start before and overlap a real copy of the secret.
-    // Visit every start and let the original-text bitmap merge their spans.
-    for (let at = source.indexOf(anchor); at !== -1; at = source.indexOf(anchor, at + 1)) {
+    // Merge overlapping spans before filling the original-text bitmap.
+    let pending = -1;
+    let coveredEnd = 0;
+    for (const at of matchStarts(source, anchor)) {
       let start = at + prefix.length;
       if (header) {
         const after = at + anchor.length;
@@ -130,8 +165,14 @@ function secretMatcher(text, folded, mark, compact = false) {
       if (whole && /[A-Za-z0-9_-]/.test(source.charAt(at - 1) + source.charAt(end))) continue;
       const from = original(start);
       const to = original(end - 1) + 1;
-      if (!exact || text.slice(from, to) === value) mark(from, to);
+      if (exact && text.slice(from, to) !== value) continue;
+      if (pending === -1 || from > coveredEnd) {
+        if (pending !== -1) mark(pending, coveredEnd);
+        pending = from;
+      }
+      coveredEnd = Math.max(coveredEnd, to);
     }
+    if (pending !== -1) mark(pending, coveredEnd);
   };
 }
 
@@ -176,10 +217,8 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
     } else match(key, { whole: true, exact: true });
   }
   if (!hidden) return text.slice(0, maxLength);
-  // The bridges sanitize the HTTP reason again after classification. Preserve
-  // the fixed failure marker, never an arbitrary provider-supplied code.
-  let safe = text.match(/^\[provider_(?:quota_exceeded|rate_limited)\](?=\s|$)/)?.[0] || '';
-  let from = safe.length;
+  let safe = '';
+  let from = 0;
   while (from >= 0 && safe.length < maxLength) {
     const start = hidden.indexOf(1, from);
     if (start === -1) return safe + text.slice(from, from + maxLength - safe.length);

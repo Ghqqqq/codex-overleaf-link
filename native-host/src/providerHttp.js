@@ -12,6 +12,7 @@ const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has 
 // RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
 const PLAN_EXHAUSTED = /\b(?:plan(?: (?:hard )?limit)?(?: is| has been)? exhausted|exhausted (?:your |the )?plan)\b/i;
 const errorContexts = new WeakMap();
+const classifiedMessages = new WeakMap();
 
 function isProviderQuotaError(status, evidence) {
   if (status === 402) return true;
@@ -124,7 +125,8 @@ async function fetchProvider(url, options, launch = {}) {
 
 // The bridges forward only error.message, and the CLI can discard even that.
 // Retain the sanitized failure for this probe only, using the same body read
-// and idle deadline as the bridge. Preserve a quota marker for ordinary runs.
+// and idle deadline as the bridge. Keep the trusted classification tied to
+// the actual response, independent of the provider's message text.
 function providerResponseText(response, text) {
   const context = errorContexts.get(response);
   if (!context) return text;
@@ -138,10 +140,18 @@ function providerResponseText(response, text) {
   } else {
     Object.assign(failure, describeProviderFailure(response.status, text, secrets, classify));
   }
-  // Context recovery and Anthropic correction consume the original error.
-  if (!failure.quota) return text;
-  const reason = failure.reason || 'The provider quota or billing limit was reached.';
-  return JSON.stringify({ error: { message: '[provider_quota_exceeded] ' + reason } });
+  if (!failure.quota && response.status !== 429) return text;
+  const message = failure.quota
+    ? '[provider_quota_exceeded] ' + (failure.reason || 'The provider quota or billing limit was reached.')
+    : '[provider_rate_limited] ' + (failure.reason || 'The provider rate limit was reached.');
+  classifiedMessages.set(response, message);
+  // Keep non-quota inputs intact for context recovery and Anthropic correction.
+  return failure.quota ? JSON.stringify({ error: { message } }) : text;
+}
+
+function providerBridgeMessage(response, message, secrets) {
+  // Only the HTTP reader can supply an already sanitized, classified reason.
+  return classifiedMessages.get(response) || sanitizeProviderMessage(message, secrets);
 }
 
 // Preserve ordinary Response.text()/json() capacity and UTF-8 semantics while
@@ -175,4 +185,4 @@ async function readProviderJson(response, onActivity) {
   catch (_) { throw providerError('provider_response_invalid', 'The provider returned an invalid JSON response.'); }
 }
 
-module.exports = { describeProviderFailure, fetchProvider, readProviderText, readProviderJson };
+module.exports = { describeProviderFailure, fetchProvider, providerBridgeMessage, readProviderText, readProviderJson };

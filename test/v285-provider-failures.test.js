@@ -339,7 +339,7 @@ test('RESOURCE_EXHAUSTED with explicit throttling leaves the HTTP 429 body intac
   const response = await fetchProvider(draft.baseUrl, {}, { connectionTest: {} });
   assert.equal(await readProviderText(response), body);
   for (const wireApi of ['responses', 'chat', 'anthropic']) {
-    assert.equal((await bridgeFailure({ wireApi }, 429)).message, message);
+    assert.equal((await bridgeFailure({ wireApi }, 429)).message, '[provider_rate_limited] ' + message);
   }
   const rpc = await handleProviderRequest({
     id: 'probe', method: 'codex.providers.test', params: { draft, operationId: 'throttle' }

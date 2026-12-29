@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, readProviderText } = require('./providerHttp');
+const { fetchProvider, providerBridgeMessage, readProviderText } = require('./providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
@@ -740,7 +740,7 @@ async function forwardUpstreamError(upstream, res, secrets, onActivity) {
     const parsed = JSON.parse(text);
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', providerBridgeMessage(upstream, message, secrets));
 }
 
 function pruneHistory(history) {

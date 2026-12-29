@@ -11,7 +11,7 @@ const {
 const { requiresReasoningContentReplay } = require('./providerReasoning');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
+const { fetchProvider, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { isContextLimitError } = require('./providerContextError');
 const { logDebug } = require('./debugLog');
@@ -411,7 +411,7 @@ async function forwardUpstreamError(upstream, res, secrets, onActivity, clientSt
     sendContextLimitError(res, sanitizeProviderMessage(error ? message : text, secrets), clientStream);
     return;
   }
-  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', providerBridgeMessage(upstream, message, secrets));
 }
 
 function sendContextLimitError(res, message, stream) {

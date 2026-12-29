@@ -13,7 +13,7 @@ const {
 const { writeConvertedResponseAsSse } = require('./chatBridgeResponse');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
+const { fetchProvider, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
@@ -295,7 +295,7 @@ function forwardUpstreamError(response, errorText, res, secrets) {
     const parsed = JSON.parse(errorText || '{}');
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, response.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
+  sendJsonError(res, response.status, 'provider_upstream_error', providerBridgeMessage(response, message, secrets));
 }
 
 function rememberHistory(history, responseId, messages, metadata = {}) {
