@@ -97,6 +97,15 @@
           : (response?.error?.message || tr('forkRunFailed'));
         return failFork(errorCode, errorMessage);
       }
+      // Room was checked before Native answered. Another fork or a new session
+      // may have taken the last place since: ask again (the same cap dialog),
+      // then append without yielding. Without room the fork's thread goes.
+      if (deps.ensureSessionRoom && !hasSessionRoom(getState())
+        && (!await deps.ensureSessionRoom({ excludeIds: [session.id] }) || !sameScope() || !currentSource()
+          || !hasSessionRoom(getState()))) {
+        await clearFork(response.result.threadId);
+        return null;
+      }
       const copiedRuns = session.runs.slice(0, runIndex + 1).map(copyRunSnapshot);
       const titleBase = String(session.title || copiedRuns[0]?.task || tr('newSessionFallback')).trim();
       const mergeBase = getState();
@@ -161,6 +170,11 @@
       if (!sameScope() || !getState().sessions?.some(item => item.id === forked.id)) return null;
       showPluginToast(tr('forkRunDone'), { status: 'completed' });
       return forked;
+    }
+
+    function hasSessionRoom(state) {
+      const sessions = (state?.sessions || []).filter(item => SessionState.isDisplayableSession?.(item) !== false);
+      return sessions.length < (SessionState.SESSION_LIMIT || 20);
     }
 
     async function clearFork(threadId, sessionId) {

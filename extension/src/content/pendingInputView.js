@@ -93,15 +93,16 @@
       actions.className = 'codex-pending-input-actions';
       // The Steer path sends this item's own text and removes only it, so every
       // plain-text queued row can steer; one steer at a time (the header leaves
-      // 'queued'). Rows with quotes, a skill or a selection run as the next
-      // message instead, so they offer no Steer.
+      // 'queued', and state.steering disables Steer while the in-flight row is
+      // hidden behind its preview). Rows with quotes, a skill, a selection or
+      // another writing style run as the next message instead, so they offer no Steer.
       if (state.running && item.status === 'queued' && headState === 'queued' && state.canSteerItem?.(item) !== false) {
         const guide = createButton('', () => options.onGuide?.(item.id));
         guide.className = 'codex-pending-steer';
         guide.dataset.action = 'guide';
         guide.append(createIcon('guide'), Object.assign(document.createElement('span'), { textContent: tr('queuedInputGuide') }));
-        guide.disabled = !state.canGuide;
-        guide.title = state.canGuide
+        guide.disabled = !state.canGuide || state.steering === true;
+        guide.title = state.canGuide && state.steering !== true
           ? tr('queuedInputGuideTitle')
           : tr(state.guideUnsupportedReason || 'queuedInputGuideUnavailable');
         actions.append(guide);
