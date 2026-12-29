@@ -1282,7 +1282,7 @@
 
   function translateRawErrorCopy(message, context = {}) {
     const locale = normalizeLocale(context);
-    const text = String(message || '');
+    let text = String(message || '');
     const contextLimit = () => ({
       conclusion: textFor(locale, '本轮已停止：上下文超出模型的容量限制。', 'This run stopped because the model context limit was exceeded.'),
       nextStep: textFor(locale, '请重试任务；如果再次超限，可使用 /compact，或新建会话并减少上下文。', 'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'),
@@ -1301,13 +1301,28 @@
         const copy = reasons.localizeFailureReason({ code }, locale, failureI18nLookup(locale));
         return { conclusion: copy.userMessage, nextStep: copy.nextAction, failureCode: code };
       }
-      // Native can report a more specific code than this panel has copy for.
+      // These remaining Native providerContextError codes have no dedicated
+      // panel copy. Skip unknown bracketed text and look for the next marker.
+      if (![
+        'provider_agent_tools_incompatible', 'provider_stream_tool_parse_failed', 'provider_configuration_invalid',
+        'provider_base_url_invalid', 'provider_base_url_insecure', 'provider_disclosure_required',
+        'provider_secret_invalid', 'provider_selection_unavailable', 'provider_model_catalog_unavailable',
+        'provider_name_invalid', 'provider_operation_failed', 'provider_request_invalid', 'provider_request_failed',
+        'provider_bridge_failed', 'provider_protocol_negotiation_required', 'provider_not_editable',
+        'provider_test_cancelled', 'provider_test_spawn_failed', 'provider_store_busy', 'provider_store_too_large',
+        'provider_response_too_large', 'provider_request_too_large', 'provider_resource_exhausted',
+        'provider_continuation_history_limit', 'provider_reasoning_continuation_exhausted',
+        'provider_responses_continuation_repeated', 'provider_responses_continuation_unrecoverable',
+        'provider_stream_frame_too_large'
+      ].includes(code)) continue;
       return {
         conclusion: textFor(locale, '模型服务未能完成此请求。', 'The provider could not complete this request.'),
         nextStep: textFor(locale, '请打开技术详情并检查模型服务设置。', 'Open Technical Details and check the provider settings.'),
         failureCode: code
       };
     }
+    // Unknown marker names are not evidence for the wording heuristics.
+    text = text.replace(/\[provider_[a-z0-9_]+\]/gi, '');
     // Each branch returns the user-visible {conclusion, nextStep} pair and,
     // when the error maps to a structured FailureReason code in the v1.3.8
     // catalog, the `failureCode`. Callers that emit a content-side failure

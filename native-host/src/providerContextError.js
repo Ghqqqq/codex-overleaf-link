@@ -21,6 +21,17 @@ const FAILURE_CODES = new Set([
   'provider_stream_frame_too_large'
 ]);
 
+// Bare identifiers participate in redaction only. Classification requires
+// both brackets before granting a marker precedence over the diagnostic.
+function* providerMarkers(text, includeBare = false) {
+  const pattern = includeBare ? /\[?(provider_[a-z0-9_]{1,64}|codex_context_limit)\]?/gi
+    : /\[(provider_[a-z0-9_]{1,64}|codex_context_limit)\]/gi;
+  for (const match of text.matchAll(pattern)) {
+    const code = match[1].toLowerCase();
+    if (FAILURE_CODES.has(code)) yield { code, start: match.index, end: match.index + match[0].length };
+  }
+}
+
 function explicitProviderCode(value, depth = 0) {
   if (depth > 3 || !value) return '';
   if (typeof value === 'object') {
@@ -29,10 +40,7 @@ function explicitProviderCode(value, depth = 0) {
       if (code) return code;
     }
   } else if (typeof value === 'string') {
-    for (const [, name] of value.matchAll(/\[(provider_[a-z0-9_]{1,64}|codex_context_limit)\]/gi)) {
-      const code = name.toLowerCase();
-      if (FAILURE_CODES.has(code)) return code;
-    }
+    for (const { code } of providerMarkers(value)) return code;
   }
   return '';
 }
@@ -51,12 +59,15 @@ function isContextLimitError(value, depth = 0) {
   const text = value.trim();
   if (text.length <= 64 && ['contextlengthexceeded', 'contextwindowexceeded', 'modelcontextwindowexceeded', 'codexcontextlimit']
     .includes(text.replace(/[_-]/g, '').toLowerCase())) return true;
-  // Only the first prefix matters. Searching the suffix once avoids rescanning
-  // the rest of the body for every unmatched maximum-context declaration.
-  const maximum = /maximum context length is\s+\d+\s+tokens/i.exec(text);
-  if (maximum && /(?:requested|resulted in)\s+\d+\s+tokens/i.test(text.slice(maximum.index + maximum[0].length))) return true;
-  return /Codex ran out of room in the model['’]s context window/i.test(text)
+  return hasContextTokenCounts(text) || /Codex ran out of room in the model['’]s context window/i.test(text)
     || /(?:context (?:length|window|limit) (?:has been |is )?exceeded|exceeds? (?:the |this model['’]s )?(?:maximum )?context (?:length|window|limit))/i.test(text);
 }
 
-module.exports = { explicitProviderCode, isContextLimitError };
+// Only the first prefix matters. Searching the suffix once avoids rescanning
+// the rest of the body for every unmatched maximum-context declaration.
+function hasContextTokenCounts(text) {
+  const maximum = /maximum context length is\s+\d+\s+tokens/i.exec(text);
+  return !!maximum && /(?:requested|resulted in)\s+\d+\s+tokens/i.test(text.slice(maximum.index + maximum[0].length));
+}
+
+module.exports = { providerMarkers, explicitProviderCode, isContextLimitError, hasContextTokenCounts };

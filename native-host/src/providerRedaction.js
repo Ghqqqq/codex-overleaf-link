@@ -1,5 +1,7 @@
 'use strict';
 
+const { providerMarkers } = require('./providerContextError');
+
 // Short settings often coincide with diagnostic words (quota, billing) or
 // locale codes. Only match them in context, never as unlabeled free text.
 const MIN_SETTING_LENGTH = 8;
@@ -71,7 +73,12 @@ function credentialVariants(credentials, stripScheme = true) {
     variants.add(new URLSearchParams([['', value]]).toString().slice(1));
     variants.add(json);
     variants.add(json.replaceAll('/', '\\/'));
-    variants.add(Buffer.from(value).toString('base64'));
+    const base64 = Buffer.from(value).toString('base64');
+    const url = base64.replaceAll('+', '-').replaceAll('/', '_');
+    variants.add(base64);
+    variants.add(base64.replace(/=+$/, ''));
+    variants.add(url);
+    variants.add(url.replace(/=+$/, ''));
   }
   return variants;
 }
@@ -155,9 +162,10 @@ function secretMatcher(text, folded, mark, compact = false) {
         // JSON wrappers and padding can occur in any order. Require a
         // separator, then scan each run of separators at most once.
         const after = at + anchor.length;
-        // A query needs punctuation to distinguish e.g. retry=in from
-        // "retry in 10 seconds". Header labels may use whitespace alone.
-        const minimum = query || original(after) === original(after - 1) + 1 ? after + 1 : after;
+        // Single-word settings can also be prose ("Rate limit", "Retry
+        // in"). Only an unambiguous X-header can use whitespace alone.
+        const spaceOnly = !query && /^x-/i.test(label) && original(after) > original(after - 1) + 1;
+        const minimum = spaceOnly ? after : after + 1;
         while (!nextValue || (!nextValue.done && nextValue.value < minimum)) nextValue = values.next();
         if (nextValue.done) break;
         start = nextValue.value;
@@ -188,9 +196,9 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   return safe.length === maxLength ? maskProviderText(safe, secrets, maxLength) : safe;
 }
 
-function collectMasks(text, secrets, mark) {
+function collectMasks(text, secrets, mark, configuredOnly) {
   const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
-  for (const pattern of CREDENTIAL_PATTERNS) {
+  for (const pattern of configuredOnly ? [] : CREDENTIAL_PATTERNS) {
     for (const match of text.matchAll(pattern)) {
       mark(match.index + (match[1]?.length || 0), match.index + match[0].length);
     }
@@ -225,7 +233,7 @@ function collectMasks(text, secrets, mark) {
 // A decoded message may itself quote a JSON diagnostic. Decode one escape
 // layer for matching only. Map each decoded boundary back to the original
 // before joining spans, so neither literal backslashes nor escapes are lost.
-function collectEscapedMasks(text, secrets, mark) {
+function collectEscapedMasks(text, secrets, mark, configuredOnly) {
   if (!text.includes('\\')) return;
   const offsets = new Uint32Array(text.length + 1);
   let original = 0;
@@ -238,17 +246,56 @@ function collectEscapedMasks(text, secrets, mark) {
   });
   if (decoded === text) return;
   while (original <= text.length) offsets[next++] = original++;
-  collectMasks(decoded, secrets, (start, end) => mark(offsets[start], offsets[end]));
+  collectMasks(decoded, secrets, (start, end) => mark(offsets[start], offsets[end]), configuredOnly);
 }
 
-function maskProviderText(text, secrets, maxLength) {
+// A word shared with a protocol identifier is not the identifier. Conversely
+// a configured key can contain the entire code, including in encoded form.
+function providerCodeIsCredential(code, secrets) {
+  const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
+  const values = [...credentials, ...(secrets?.configured || [])];
+  if (!values.length) return false;
+  const forms = credentialVariants([code, '[' + code + ']'], false);
+  const needles = [...forms].map(foldCase);
+  for (const value of credentialVariants(values)) {
+    const folded = foldCase(value.replace(/\s/g, ''));
+    if (needles.some(needle => folded.includes(needle))) return true;
+  }
+  return false;
+}
+
+// Keep raw diagnostic evidence such as ?error=insufficient_quota, excluding
+// configured reflections with the very same spans used for display.
+function sanitizeProviderEvidence(text, secrets = [], end = text.length) {
+  if (!end || (Array.isArray(secrets) && !secrets.length)) return text.slice(0, end);
+  return maskProviderText(text, secrets, Infinity, true, end);
+}
+
+function maskProviderText(text, secrets, maxLength, configuredOnly = false, sourceEnd = text.length) {
   let hidden;
   function mark(start, end) {
     hidden ||= new Uint8Array(text.length);
     hidden.fill(1, start, end);
   }
-  collectMasks(text, secrets, mark);
-  collectEscapedMasks(text, secrets, mark);
+  collectMasks(text, secrets, mark, configuredOnly);
+  collectEscapedMasks(text, secrets, mark, configuredOnly);
+  if (/provider_|codex_context_limit/i.test(text)) {
+    const collisions = new Map();
+    for (const { code, start, end } of providerMarkers(text, true)) {
+      if (!collisions.has(code)) collisions.set(code, providerCodeIsCredential(code, secrets));
+      if (collisions.get(code)) mark(start, end);
+      // An incidental word overlap ("limited") must not destroy a fixed
+      // marker. Never restore a match that crosses a marker boundary.
+      else if (configuredOnly && hidden && text[start] === '[' && text[end - 1] === ']'
+        && !hidden[start] && !hidden[end - 1]) hidden.fill(0, start, end);
+    }
+  }
+  // A credential may straddle an embedded JSON boundary. Cut the original
+  // text and the mask together, after finding complete credential spans.
+  if (sourceEnd < text.length) {
+    text = text.slice(0, sourceEnd);
+    hidden = hidden?.subarray(0, sourceEnd);
+  }
   if (!hidden) return text.slice(0, maxLength);
   let safe = '';
   let from = 0;
@@ -270,4 +317,6 @@ function sanitizeProviderReason(value, secrets = []) {
   return normalized && sanitizeProviderMessage(normalized, secrets, 300);
 }
 
-module.exports = { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason };
+module.exports = {
+  providerDiagnosticSecrets, providerCodeIsCredential, sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
+};

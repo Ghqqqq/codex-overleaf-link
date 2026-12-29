@@ -29,13 +29,15 @@ async function startResponsesPassthroughBridge({ launch, signal } = {}) {
     throw providerError('provider_base_url_invalid', 'Responses routing requires a provider Base URL.');
   }
   const clientToken = crypto.randomBytes(32).toString('base64url');
+  const headers = new Headers(buildUpstreamHeaders(launch));
+  const secrets = providerDiagnosticSecrets(launch, headers);
   const activeRequests = new Set();
   const history = new Map();
   const server = http.createServer((req, res) => {
-    handleRequest({ req, res, launch, clientToken, activeRequests, history }).catch(error => {
+    handleRequest({ req, res, launch, headers, secrets, clientToken, activeRequests, history }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || bridgeErrorMessage(code);
+      const message = sanitizeProviderMessage(error?.message, secrets) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -70,7 +72,7 @@ async function startResponsesPassthroughBridge({ launch, signal } = {}) {
   return { baseUrl, clientToken, close };
 }
 
-async function handleRequest({ req, res, launch, clientToken, activeRequests, history }) {
+async function handleRequest({ req, res, launch, headers, secrets, clientToken, activeRequests, history }) {
   if (!isAuthorized(req, clientToken)) {
     sendJsonError(res, 401, 'unauthorized', 'Local bridge authorization failed.');
     return;
@@ -144,7 +146,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
   try {
     const upstream = await fetchProvider(buildResponsesUrl(launch.baseUrl, launch, route), {
       method: 'POST',
-      headers: buildUpstreamHeaders(launch),
+      headers,
       body: JSON.stringify(prepared.body),
       signal: controller.signal
     }, launch);
@@ -154,7 +156,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
       return;
     }
     if (route === 'compact') {
-      await forwardCompactResponse(upstream, res, lifecycle.touch, providerDiagnosticSecrets(launch));
+      await forwardCompactResponse(upstream, res, lifecycle.touch, secrets);
       return;
     }
 
@@ -167,7 +169,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
           'The provider returned a non-streaming payload for a streaming Responses request.'
         );
       }
-      response = await forwardResponsesSse(upstream, res, lifecycle.touch, providerDiagnosticSecrets(launch));
+      response = await forwardResponsesSse(upstream, res, lifecycle.touch, secrets);
     } else {
       const text = await readProviderText(upstream, lifecycle.touch);
       try {
@@ -176,7 +178,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
         throw providerError('provider_response_invalid', 'The provider returned an invalid Responses JSON response.');
       }
       lifecycle.touch();
-      sanitizeProtocolErrors(response, providerDiagnosticSecrets(launch), hasDuplicateJsonKeys(text));
+      sanitizeProtocolErrors(response, secrets, hasDuplicateJsonKeys(text));
       if (requestBody.stream !== false) writeBufferedResponseAsSse(res, response);
       else sendJson(res, 200, response);
     }

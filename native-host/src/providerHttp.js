@@ -1,8 +1,10 @@
 'use strict';
 
 const { providerError } = require('./providerProfile');
-const { explicitProviderCode, isContextLimitError } = require('./providerContextError');
-const { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
+const { explicitProviderCode, isContextLimitError, hasContextTokenCounts } = require('./providerContextError');
+const {
+  providerDiagnosticSecrets, providerCodeIsCredential, sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
+} = require('./providerRedaction');
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'];
 // Keep the existing display budget separate from the bounded diagnostic
@@ -10,7 +12,8 @@ const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location'
 const MAX_ERROR_BYTES = 256 * 1024;
 const MAX_DIAGNOSTIC_CHARS = 2 * 1024 * 1024;
 const OVERSIZED_ERROR = 'The provider returned an oversized error response.';
-const JSON_START = /\{|\[(?=\s*(?:["[{\d\]-]|true|false|null))/;
+// A bracketed HTTP status is part of the diagnostic, not a JSON array.
+const JSON_START = /\{|\[(?!\s*\d{3}\s*\])(?=\s*(?:["[{\d\]-]|true|false|null))/;
 const FAILURE_MARKERS = /\[(?:provider_[a-z0-9_]+|codex_context_limit)\]/gi;
 // A credential such as "limited" can also occur inside the echoed marker.
 const MASKED_MARKERS = /\[[a-z0-9_]*\[redacted\](?:[a-z0-9_]|\[redacted\])*\]/gi;
@@ -34,14 +37,21 @@ function isProviderQuotaError(status, evidence) {
 function completeFields(prefix) {
   const closing = [];
   let quoted = false;
+  let valueString = false;
+  let previous = '';
   let end = 0;
   for (let i = 0; i < prefix.length; i++) {
     const ch = prefix[i];
     if (quoted && ch === '\\') i++;
-    else if (ch === '"') quoted = !quoted;
-    else if (!quoted) {
+    else if (ch === '"') {
+      if (!quoted) valueString = previous === ':' || closing.at(-1) === ']' || !closing.length;
+      else if (valueString) end = i + 1;
+      quoted = !quoted;
+    } else if (!quoted) {
+      if (/\s/.test(ch)) continue;
+      previous = ch;
       if (ch === '{' || ch === '[') {
-        if (closing.length >= 64) return '';
+        if (closing.length >= 64) break;
         closing.push(ch === '{' ? '}' : ']');
         end = i + 1;
       } else if (ch === '}' || ch === ']') {
@@ -55,10 +65,11 @@ function completeFields(prefix) {
 
 // Embedded JSON can occur in a decoded message as well as in plain text.
 // It is not another diagnostic envelope to search for status or codes.
-function diagnosticLead(text) {
+function diagnosticLead(text, secrets) {
   const start = text.search(JSON_START);
   if (start < 0) return text;
-  return text.slice(0, start).trimEnd().replace(/\b\w+[ \t]*[:=]$/, '').trimEnd();
+  const lead = text.slice(0, start).trimEnd().replace(/\b\w+[ \t]*[:=]$/, '').trimEnd();
+  return secrets ? sanitizeProviderEvidence(text, secrets, lead.length) : lead;
 }
 
 // A CLI may prefix a real error envelope with a status line. A diagnostic
@@ -68,7 +79,7 @@ function diagnosticParts(source, truncated) {
   const start = text.startsWith('"') ? 0 : text.search(JSON_START);
   if (start < 0) return { plain: text };
   const prefix = text.slice(0, start).trimEnd();
-  if (prefix && !/\b\d{3}(?:[ \t][a-z \t]*)?:?$/i.test(prefix)) return { plain: text };
+  if (prefix && !/(?:\b\d{3}|\[\d{3}\])(?:[ \t][a-z \t]*)?:?$/i.test(prefix)) return { plain: text };
   try {
     const json = text.slice(start);
     const body = JSON.parse(truncated ? completeFields(json) : json);
@@ -80,16 +91,17 @@ function diagnosticParts(source, truncated) {
   }
 }
 
-// Traverse only documented diagnostic fields, including details[].reason.
+// Traverse only documented diagnostic fields. Reason and description are
+// evidence at any level, never substitutes for the display message.
 // Arbitrary metadata keys, request echoes and boolean flags are never evidence.
-function diagnosticEvidence(value, depth = 0, detail = false) {
+function diagnosticEvidence(value, secrets, depth = 0) {
   if (!value || depth > 5) return '';
-  if (typeof value === 'string') return diagnosticLead(value);
-  if (Array.isArray(value)) return value.map(item => diagnosticEvidence(item, depth + 1, detail)).join('\n');
+  if (typeof value === 'string') return diagnosticLead(value, secrets);
+  if (Array.isArray(value)) return value.map(item => diagnosticEvidence(item, secrets, depth + 1)).join('\n');
   const fields = [value.code, value.error_code, value.type, value.status, value.message,
-    detail && value.reason].filter(item => typeof item === 'string').map(diagnosticLead);
+    value.reason, value.description].filter(item => typeof item === 'string').map(item => diagnosticLead(item, secrets));
   for (const name of ['error', 'errors', 'detail', 'details']) {
-    if (value[name]) fields.push(diagnosticEvidence(value[name], depth + 1, name.startsWith('detail')));
+    if (value[name]) fields.push(diagnosticEvidence(value[name], secrets, depth + 1));
   }
   return fields.join('\n');
 }
@@ -100,28 +112,29 @@ function diagnosticMessage(body) {
     .find(item => typeof item === 'string' && item.trim());
 }
 
-// A configured credential may itself contain a code-shaped string. It is
-// still untrusted input and must be masked before any bridge marker is added.
-function markerIsCredential(code, secrets) {
-  const values = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
-  const collision = value => typeof value === 'string'
-    && value.toLowerCase().replace(/\s/g, '').includes('[' + code + ']');
-  return values.some(collision) || secrets?.configured?.some(collision);
-}
-
-function classifyUpstreamFailure(status, evidence, marker) {
+// Both HTTP failures and HTTP 200 protocol errors start with decoded fields.
+// Match markers only after redaction. Heuristics retain the unabridged
+// diagnostic, excluding configured credentials in all their encodings.
+function classifyProviderDiagnostic(status, diagnostic, secrets, classify) {
+  const raw = diagnosticEvidence(diagnostic, secrets);
+  let evidence = sanitizeProviderEvidence(raw, secrets);
+  const marker = evidence.includes('[') && explicitProviderCode(sanitizeProviderMessage(evidence, [], Infinity));
   if (marker) return { code: marker, explicit: true, fallback: 'Provider operation failed.' };
+  if (evidence.includes('[')) evidence = evidence.replace(FAILURE_MARKERS, '');
   if (isProviderQuotaError(status, evidence)) {
     return { code: 'provider_quota_exceeded', fallback: 'The provider quota or billing limit was reached.' };
   }
   if (isContextLimitError(evidence)
+    // A word such as "requested" may also be a key. A visible maximum
+    // and the two token counts still establish a real context failure.
+    || (raw !== evidence && /maximum context length is\s+\d+\s+tokens/i.test(evidence) && hasContextTokenCounts(raw))
     || /\b(?:codex[_-]?context[_-]?limit|(?:model[_-]?)?context[_-]?(?:length|window)[_-]?exceeded)\b/i.test(evidence)) {
     return { code: 'codex_context_limit', fallback: 'The model context limit was exceeded.' };
   }
   if (status === 429) {
     return { code: 'provider_rate_limited', fallback: 'The provider rate limit was reached.' };
   }
-  return null;
+  return classify?.(status, evidence);
 }
 
 function displayReason(text, structured, marker, secrets) {
@@ -152,25 +165,17 @@ function describeProviderFailure(status, value, secrets = [], classify) {
   const diagnosticStatus = body?.error?.status ?? body?.status;
   if (!status && (typeof diagnosticStatus === 'number' || typeof diagnosticStatus === 'string')
     && /^[45]\d\d$/.test(diagnosticStatus)) status = Number(diagnosticStatus);
-  let evidence = body ? diagnosticEvidence(body) : diagnosticLead(plain);
-  let marker = explicitProviderCode(evidence);
-  if (marker && markerIsCredential(marker, secrets)) {
-    // Do not rediscover a reflected key as a context or quota heuristic.
-    evidence = evidence.replace(FAILURE_MARKERS, '');
-    marker = '';
-  }
-  const upstream = classifyUpstreamFailure(status, evidence, marker);
-  const classification = upstream || classify?.(status, evidence);
+  const classification = classifyProviderDiagnostic(status, body || plain, secrets, classify);
   const reason = body ? diagnosticMessage(body) : plain;
   // Keep a small, completely decoded context reason for typed recovery even
   // if unrelated padding made the envelope too large for normal display.
-  const smallContext = upstream?.code === 'codex_context_limit' && reason && Buffer.byteLength(reason) <= MAX_ERROR_BYTES;
+  const smallContext = classification?.code === 'codex_context_limit' && reason && Buffer.byteLength(reason) <= MAX_ERROR_BYTES;
   const oversized = truncated || (!smallContext && Buffer.byteLength(text) > MAX_ERROR_BYTES);
   return {
     status,
-    quota: upstream?.code === 'provider_quota_exceeded',
+    quota: classification?.code === 'provider_quota_exceeded',
     classification,
-    reason: oversized ? sanitizeProviderReason(OVERSIZED_ERROR, secrets) : displayReason(reason, !!body, marker, secrets)
+    reason: oversized ? sanitizeProviderReason(OVERSIZED_ERROR, secrets) : displayReason(reason, !!body, classification?.explicit, secrets)
   };
 }
 
@@ -235,26 +240,27 @@ function providerResponseText(response, text) {
   Object.assign(failure, describeProviderFailure(response.status, text, secrets, classify));
   // Preserve the quota-only rewrite. Protocol recovery and Anthropic
   // correction still consume the original bytes for every other status.
-  return failure.quota ? JSON.stringify({ error: { message: classifiedMessage(failure) } }) : text;
+  return failure.quota ? JSON.stringify({ error: { message: classifiedMessage(failure, secrets) } }) : text;
 }
 
 // Only the HTTP reader supplies these codes. Never exempt marker-shaped
 // upstream text from masking, or pass a trusted marker to the sanitizer.
-function classifiedMessage({ classification, reason }) {
+function classifiedMessage({ classification, reason }, secrets) {
+  if (providerCodeIsCredential(classification.code, secrets)) return reason || classification.fallback;
   return `[${classification.code}] ${reason || classification.fallback}`;
 }
 
 // No bridge accepts serialized input for display. The shared reader already
 // selected and sanitized the decoded diagnostic with the actual wire headers.
 function providerBridgeMessage(response, typedContext = false) {
-  const failure = errorContexts.get(response)?.failure;
+  const { failure, secrets } = errorContexts.get(response) || {};
   errorContexts.delete(response);
   const code = failure?.classification?.code;
   if (typedContext && code === 'codex_context_limit') {
     return { code, message: failure.reason || failure.classification.fallback };
   }
   if (code && (failure.classification.explicit || failure.quota || failure.status === 429 || code === 'codex_context_limit')) {
-    return { code, message: classifiedMessage(failure) };
+    return { code, message: classifiedMessage(failure, secrets) };
   }
   return { message: failure?.reason || 'Provider returned HTTP ' + response.status + '.' };
 }
@@ -290,4 +296,6 @@ async function readProviderJson(response, onActivity) {
   catch (_) { throw providerError('provider_response_invalid', 'The provider returned an invalid JSON response.'); }
 }
 
-module.exports = { describeProviderFailure, fetchProvider, providerBridgeMessage, readProviderText, readProviderJson };
+module.exports = {
+  classifyProviderDiagnostic, describeProviderFailure, fetchProvider, providerBridgeMessage, readProviderText, readProviderJson
+};

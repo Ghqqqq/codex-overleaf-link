@@ -32,14 +32,16 @@ const REASONING_CONTINUATION_MARKER = '[codex-overleaf-provider-reasoning-contin
 async function startAnthropicMessagesBridge({ launch, signal } = {}) {
   if (!launch?.baseUrl) throw providerError('provider_base_url_invalid', 'Anthropic routing requires a provider Base URL.');
   const clientToken = crypto.randomBytes(32).toString('base64url');
+  const headers = new Headers(buildAnthropicHeaders(launch));
+  const secrets = providerDiagnosticSecrets(launch, headers);
   const activeRequests = new Set();
   const history = new Map();
   const continuationState = { anchorMessages: [], attempts: 0, responseId: '' };
   const server = http.createServer((req, res) => {
-    handleRequest({ req, res, launch, clientToken, activeRequests, history, continuationState }).catch(error => {
+    handleRequest({ req, res, launch, headers, clientToken, activeRequests, history, continuationState }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || 'The Anthropic provider bridge failed.';
+      const message = sanitizeProviderMessage(error?.message, secrets) || 'The Anthropic provider bridge failed.';
       if (res.headersSent) {
         res.end(`event: response.failed\ndata: ${JSON.stringify({
           type: 'response.failed',
@@ -75,7 +77,7 @@ async function startAnthropicMessagesBridge({ launch, signal } = {}) {
   return { baseUrl: `http://127.0.0.1:${address.port}/v1`, clientToken, close };
 }
 
-async function handleRequest({ req, res, launch, clientToken, activeRequests, history, continuationState }) {
+async function handleRequest({ req, res, launch, headers, clientToken, activeRequests, history, continuationState }) {
   if (!isAuthorized(req, clientToken)) {
     sendJsonError(res, 401, 'unauthorized', 'Local bridge authorization failed.');
     return;
@@ -135,7 +137,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
   res.on('close', onClientClose);
   lifecycle.start();
   try {
-    const upstream = await fetchWithRectification(launch, translated.body, controller.signal, lifecycle.touch);
+    const upstream = await fetchWithRectification(launch, headers, translated.body, controller.signal, lifecycle.touch);
     lifecycle.touch();
     if (!upstream.response.ok) {
       forwardUpstreamError(upstream.response, res);
@@ -230,11 +232,11 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
   }
 }
 
-async function fetchWithRectification(launch, body, signal, onActivity) {
+async function fetchWithRectification(launch, headers, body, signal, onActivity) {
   let requestBody = body;
   let response = await fetchProvider(buildAnthropicMessagesUrl(launch.baseUrl, launch), {
     method: 'POST',
-    headers: buildAnthropicHeaders(launch),
+    headers,
     body: JSON.stringify(body),
     signal
   }, launch);
@@ -248,7 +250,7 @@ async function fetchWithRectification(launch, body, signal, onActivity) {
       requestBody = retryBody;
       response = await fetchProvider(buildAnthropicMessagesUrl(launch.baseUrl, launch), {
         method: 'POST',
-        headers: buildAnthropicHeaders(launch),
+        headers,
         body: JSON.stringify(retryBody),
         signal
       }, launch);

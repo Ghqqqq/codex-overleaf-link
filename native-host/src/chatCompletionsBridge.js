@@ -30,6 +30,8 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     throw providerError('provider_base_url_invalid', 'Chat routing requires a provider Base URL.');
   }
   const clientToken = crypto.randomBytes(32).toString('base64url');
+  const headers = new Headers(buildUpstreamHeaders(launch));
+  const secrets = providerDiagnosticSecrets(launch, headers);
   const activeRequests = new Set();
   const history = new Map();
   const continuationState = {
@@ -42,6 +44,8 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
       req,
       res,
       launch,
+      headers,
+      secrets,
       clientToken,
       activeRequests,
       history,
@@ -49,7 +53,7 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || bridgeErrorMessage(code);
+      const message = sanitizeProviderMessage(error?.message, secrets) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -91,6 +95,8 @@ async function handleRequest({
   req,
   res,
   launch,
+  headers,
+  secrets,
   clientToken,
   activeRequests,
   history,
@@ -167,7 +173,7 @@ async function handleRequest({
   try {
     const upstream = await fetchProvider(buildChatCompletionsUrl(launch.baseUrl, launch), {
       method: 'POST',
-      headers: buildUpstreamHeaders(launch),
+      headers,
       body: JSON.stringify(translated.body),
       signal: controller.signal
     }, launch);
@@ -178,6 +184,7 @@ async function handleRequest({
     }
     const context = {
       launch,
+      secrets,
       requestBody,
       model: translated.body.model,
       toolKinds: translated.toolKinds
@@ -255,7 +262,7 @@ async function handleRequest({
       throw providerError('provider_connection_timeout', 'The provider request was cancelled or timed out.');
     }
     if (error?.code === 'context_length_exceeded' && !res.headersSent) {
-      sendContextLimitError(res, sanitizeProviderMessage(error.message, providerDiagnosticSecrets(launch)), requestBody.stream !== false);
+      sendContextLimitError(res, sanitizeProviderMessage(error.message, secrets), requestBody.stream !== false);
       return;
     }
     throw error;

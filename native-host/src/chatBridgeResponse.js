@@ -3,14 +3,14 @@
 const crypto = require('node:crypto');
 const { resolveChatStreaming } = require('./chatBridgeRequest');
 const { requiresReasoningContentReplay } = require('./providerReasoning');
-const { isContextLimitError } = require('./providerContextError');
+const { classifyProviderDiagnostic } = require('./providerHttp');
 const MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024;
 // Allow a separate network flush for usage without waiting for the normal
 // idle timeout on gateways that leave the connection open after finish_reason.
 const CHAT_USAGE_GRACE_MS = 1500;
 
 function convertChatResponse(chat = {}, context = {}) {
-  if (chat.error) throwUpstreamError(chat.error);
+  if (chat.error) throwUpstreamError(chat.error, context.secrets);
   const choice = Array.isArray(chat.choices) ? chat.choices[0] || {} : {};
   const message = choice.message || {};
   assertNoLeakedToolControlTokens(message);
@@ -157,7 +157,7 @@ function processChatChunk(state, res, data) {
   if (chunk.usage) state.usage = normalizeUsage(chunk.usage);
   // Only accounting may change after the first terminal choice.
   if (state.finishReason) return;
-  if (chunk.error) throwUpstreamError(chunk.error);
+  if (chunk.error) throwUpstreamError(chunk.error, state.context.secrets);
   if (chunk.id && !state.upstreamId) {
     state.upstreamId = chunk.id;
   }
@@ -516,10 +516,11 @@ function mapChatFinishReason(value) {
   return { status: 'completed', incompleteReason: null };
 }
 
-function throwUpstreamError(detail) {
+function throwUpstreamError(detail, secrets) {
+  const classification = classifyProviderDiagnostic(200, detail, secrets);
   throw responseError(
     normalizeText(detail?.message) || normalizeText(detail) || 'Upstream provider returned an error.',
-    isContextLimitError(detail) ? 'context_length_exceeded' : 'provider_upstream_error'
+    classification?.code === 'codex_context_limit' ? 'context_length_exceeded' : 'provider_upstream_error'
   );
 }
 
