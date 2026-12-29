@@ -129,9 +129,11 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
   const runJournals = new Map();
   const journalWrites = new Map();
   const journalLoads = new Map();
+  const journalListOffsets = new Map();
   const ownerBindings = new Map();
   const ownerCancelTimers = new Map();
   const RUN_JOURNAL_PREFIX = 'codex-overleaf:run-journal:';
+  const RUN_JOURNAL_LIMIT = 16;
   const RUN_JOURNAL_MAX_EVENTS = 300;
   const RUN_JOURNAL_MAX_BYTES = 512 * 1024;
   const managedBootstrapRuntime = isManagedBootstrapRuntime();
@@ -206,7 +208,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         return undefined;
       }
       listRunJournals(String(message.projectKey || ''), String(message.accountScopeId || ''))
-        .then(journals => sendResponse({ ok: true, journals }))
+        .then(inventory => sendResponse({ ok: true, ...inventory }))
         .catch(error => sendResponse({ ok: false, journals: [], error: getErrorMessage(error, 'Journal read failed.') }));
       return true;
     }
@@ -328,6 +330,10 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         }
         ownerBindings.set(portConnection, binding);
         if (binding.browserOnly) {
+          if (binding.accountScopeId && requestId.startsWith('startup:')) {
+            confirmJournalCapacity(portConnection, binding);
+            return;
+          }
           try { portConnection.postMessage?.({ type: 'bound', ...binding }); } catch (_error) { /* port disconnected */ }
           return;
         }
@@ -337,6 +343,8 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
           ownerCancelTimers.delete(requestId);
           if (!journal.ownerLost) return;
           journal.ownerLost = false;
+          delete journal.ownerLostAt;
+          notifyRunOwnerChange(binding, true).catch(() => {});
           journal.updatedAt = new Date().toISOString();
           return queueJournalWrite(requestId);
         }).catch(() => {});
@@ -349,6 +357,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     const binding = ownerBindings.get(connection);
     if (!binding) return;
     ownerBindings.delete(connection);
+    binding.disconnectedAt = Date.now();
     const timer = setTimeout(() => interruptOwnerlessRun(binding), 150);
     ownerCancelTimers.set(binding.requestId, timer);
   }
@@ -365,15 +374,18 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       if (binding.tabId !== tabId) continue;
       // A detached page still owns its original writeback and cancellation.
       // Only its observers lose the live project view.
-      if (project === binding.projectKey) binding.leftProject = false;
-      else if (!binding.leftProject) {
+      if (project === binding.projectKey) {
+        if (!binding.leftProject) continue;
+        binding.leftProject = false;
+        notifyRunOwnerChange(binding, true).catch(() => {});
+      } else if (!binding.leftProject) {
         binding.leftProject = true;
-        notifyRunOwnerLost(binding).catch(() => {});
+        notifyRunOwnerChange(binding).catch(() => {});
       }
     }
   });
 
-  async function notifyRunOwnerLost(binding) {
+  async function notifyRunOwnerChange(binding, returned = false) {
     const { projectKey: projectId, sessionId, clientRunId: runId } = binding;
     const journal = !binding.browserOnly && runJournals.get(binding.requestId);
     if (journal && !journalMatchesBinding(journal, binding)) return;
@@ -385,14 +397,16 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         chrome.tabs.query({ url: MANAGED_OVERLEAF_MATCHES }),
         new Promise(resolve => { timer = setTimeout(() => resolve([]), 1500); })
       ]);
-      if (Array.from(ownerBindings.values()).some(owner => !owner.leftProject
+      const live = Array.from(ownerBindings.values()).some(owner => !owner.leftProject
         && owner.accountScopeId === accountScopeId && owner.projectKey === projectId
-        && owner.sessionId === sessionId && owner.clientRunId === runId)) return;
+        && owner.sessionId === sessionId && owner.clientRunId === runId);
+      if (live !== returned) return;
       for (const tab of tabs) {
         if (tab.id === binding.tabId || !isManagedEditorTab(tab) || tab.discarded || tab.status === 'unloaded'
           || new URL(tab.url).pathname.split('/')[2] !== projectId) continue;
         chrome.tabs.sendMessage(tab.id, {
-          type: 'codex-overleaf/run-journal/owner-lost', accountScopeId, projectId, sessionId, runId
+          type: returned ? 'codex-overleaf/run-journal/owner-returned' : 'codex-overleaf/run-journal/owner-lost',
+          accountScopeId, projectId, sessionId, runId
         }, { frameId: 0 }).catch(() => {});
       }
     } finally { clearTimeout(timer); }
@@ -1286,10 +1300,21 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       nextSequence: 1,
       events: []
     };
+    // Only a failed, retryable RPC from this document and logical turn can
+    // authenticate a predecessor. Never take predecessor IDs from the page.
+    const previous = Array.from(runJournals.values()).findLast(entry =>
+      entry.terminal && !entry.ownerLost && entry.final?.ok === false
+      && ['thread_resume_failed', 'mirror_stale', 'document_identity_mismatch'].includes(entry.final.code)
+      && Number.isInteger(journal.ownerTabId) && entry.ownerTabId === journal.ownerTabId
+      && ['accountScopeId', 'projectKey', 'sessionId', 'clientRunId', 'ownerDocumentId']
+        .every(key => journal[key] && entry[key] === journal[key]));
+    if (previous) journal.supersedes = [...(previous.supersedes || []), previous.requestId].slice(-2);
     invalidateJournalLoad(id);
     runJournals.set(id, journal);
     pruneInMemoryRunJournals();
-    return queueJournalWrite(id);
+    queueJournalWrite(id).then(() => {
+      if (previous) return removeRunJournal(previous.requestId);
+    }).catch(() => {});
   }
 
   function appendRunJournalEvent(id, event) {
@@ -1446,23 +1471,69 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       ? chrome.storage?.session?.remove?.(RUN_JOURNAL_PREFIX + id) : undefined);
   }
 
+  // Reserve a slot before authorizing startup, including other tabs whose
+  // startup has not yet dispatched. Never evict an unsaved answer for space.
+  async function confirmJournalCapacity(connection, binding) {
+    let timer, ok = false;
+    try {
+      const values = await Promise.race([
+        chrome.storage.session.get(null),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })
+      ]);
+      if (values) {
+        const turns = new Set();
+        const count = entry => {
+          if (entry.accountScopeId === binding.accountScopeId && entry.projectKey === binding.projectKey) {
+            turns.add(JSON.stringify([entry.sessionId, entry.clientRunId]));
+          }
+        };
+        for (const [key, entry] of Object.entries(values)) {
+          if (key.startsWith(RUN_JOURNAL_PREFIX) && entry?.ownerLost) count(entry);
+        }
+        for (const entry of runJournals.values()) if (entry.ownerLost || !entry.terminal
+          || ownerCancelTimers.has(entry.requestId)) count(entry);
+        for (const owner of ownerBindings.values()) count(owner);
+        ok = turns.size <= RUN_JOURNAL_LIMIT;
+      }
+    } catch (_error) { /* Unknown capacity cannot authorize dispatch. */ }
+    finally { clearTimeout(timer); }
+    if (ownerBindings.get(connection) !== binding) return;
+    if (!ok || managedUpdateExecutionLocked) ownerBindings.delete(connection);
+    try { connection.postMessage({ type: 'bound', ...binding, ok: ok && !managedUpdateExecutionLocked, journalUnavailable: !ok }); }
+    catch (_error) { /* port disconnected */ }
+  }
+
   async function listRunJournals(projectKey, accountScopeId) {
+    if (!projectKey || !accountScopeId) return { journals: [] };
     await Promise.allSettled(Array.from(journalLoads.values(), load => load.promise));
     await Promise.allSettled(Array.from(journalWrites.values()));
     const storage = chrome.storage?.session;
     if (!storage) {
-      return [];
+      return { journals: [] };
     }
     const values = await storage.get(null);
+    const owners = Array.from(ownerBindings.values())
+      .filter(owner => owner.projectKey === projectKey && owner.accountScopeId === accountScopeId)
+      .map(({ sessionId, clientRunId }) => ({ sessionId, clientRunId }));
     const entries = Object.entries(values || {})
       .filter(([key, value]) => key.startsWith(RUN_JOURNAL_PREFIX)
-        && (!projectKey || value?.projectKey === projectKey)
-        && (!value?.accountScopeId || value.accountScopeId === accountScopeId)
+        && value?.projectKey === projectKey && value.accountScopeId === accountScopeId
         && (value?.terminal || value?.ownerLost)
-        && !Array.from(ownerBindings.values()).some(binding => journalMatchesBinding(value, binding)))
-      .sort((a, b) => Number(Boolean(a[1].pendingRecovery)) - Number(Boolean(b[1].pendingRecovery))
+        && !owners.some(owner => owner.sessionId === value.sessionId && owner.clientRunId === value.clientRunId))
+      .sort((a, b) => Number(Boolean(b[1].ownerLost)) - Number(Boolean(a[1].ownerLost))
         || String(a[1]?.createdAt || '').localeCompare(String(b[1]?.createdAt || '')));
-    return entries.slice(-16).map(([_key, value]) => value);
+    // A previous worker may already have left more than the admission
+    // limit. Keep the oldest visible and page through the rest on rechecks.
+    const scope = JSON.stringify([accountScopeId, projectKey]);
+    let page = entries;
+    if (entries.length > RUN_JOURNAL_LIMIT) {
+      const start = Math.min(journalListOffsets.get(scope) || 1, entries.length - 1);
+      const end = start + RUN_JOURNAL_LIMIT - 1;
+      page = [entries[0], ...entries.slice(start, end)];
+      if (end > entries.length) page.push(...entries.slice(1, 1 + end - entries.length));
+      journalListOffsets.set(scope, end < entries.length ? end : 1);
+    } else journalListOffsets.delete(scope);
+    return { owners, journals: page.map(([_key, value]) => value) };
   }
 
   // Browser-only retries outlive their original Native journal. Protect only
@@ -1511,14 +1582,15 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
   }
 
   function pruneInMemoryRunJournals() {
-    if (runJournals.size <= 16) {
+    if (runJournals.size <= RUN_JOURNAL_LIMIT) {
       return;
     }
     const oldest = Array.from(runJournals.values())
-      .filter(journal => !journal.pendingRecovery && (journal.terminal || journal.ownerLost)
+      .filter(journal => !journal.ownerLost && !journal.pendingRecovery && journal.terminal
+        && !ownerCancelTimers.has(journal.requestId)
         && !Array.from(ownerBindings.values()).some(binding => journalMatchesBinding(journal, binding)))
       .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')))
-      .slice(0, runJournals.size - 16);
+      .slice(0, runJournals.size - RUN_JOURNAL_LIMIT);
     for (const journal of oldest) {
       removeRunJournal(journal.requestId).catch(() => {});
     }
@@ -1536,13 +1608,14 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
     if (hasRunOwner(binding)) {
       return;
     }
-    if (!pendingRecovery && !binding.leftProject) notifyRunOwnerLost(binding).catch(() => {});
+    if (!pendingRecovery && !binding.leftProject) notifyRunOwnerChange(binding).catch(() => {});
     if (binding.browserOnly) return;
     const journal = await restoreRunJournal(binding).catch(() => null);
     if (hasRunOwner(binding)) return;
     if (journal && runJournals.get(binding.requestId) !== journal) return;
     if (journal) {
       journal.ownerLost = true;
+      journal.ownerLostAt = binding.disconnectedAt || Date.now();
       if (pendingRecovery) journal.pendingRecovery = true;
       journal.updatedAt = new Date().toISOString();
       await queueJournalWrite(binding.requestId).catch(() => {});

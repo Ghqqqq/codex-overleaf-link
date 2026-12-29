@@ -39,7 +39,6 @@
   function install(options) {
     const { Bridge, StorageDb, getScope, getState, isBusy, notice } = options;
     const apply = options.apply || (sessions => applySnapshot(options, sessions));
-    const ownerLossNotices = new Map();
     let saving = 0, version = 0, pending = false, timer = null, refreshing = false, stopped = false;
     let retryCount = 0;
     const signature = state => JSON.stringify([state.activeSessionId,
@@ -78,9 +77,6 @@
         // Keep the prior merge base until the complete view accepts the data.
         apply([...records, ...newLocal]);
         if (stopped || !sameScope(scope, getScope())) return;
-        // A refresh queued before the owner closed can still contain its
-        // last running snapshot. Keep the notice until a newer change.
-        for (const render of ownerLossNotices.values()) render();
         if (saving || version !== capturedVersion) { pending = true; return; }
         StorageDb.adoptSharedSessionBaseline(records);
         retryCount = 0;
@@ -104,14 +100,10 @@
         return;
       }
       if (!change.projectId || change.projectId === scope.projectId) {
-        ownerLossNotices.clear();
         retryCount = 0; pending = true; schedule();
       }
     });
     return {
-      showOwnerLoss(runId, render) {
-        if (render() && (pending || refreshing)) ownerLossNotices.set(runId, render);
-      },
       beginSave() {
         saving += 1; version += 1;
         let ended = false;

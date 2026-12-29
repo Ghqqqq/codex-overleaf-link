@@ -122,6 +122,8 @@
       var stored = storedSession?.runs?.find(run => run.id === target.runId);
       var retained = expected && stored
         && expected.runProjectId === target.projectId && stored.runProjectId === target.projectId
+        && (!target.answer || (stored.nativeRequestId === target.requestId && stored.events?.some(event =>
+          event.kind === 'report' && event.detailStructured?.conclusion === target.answer)))
         && Number(stored.nativeEventSeq || 0) >= Number(expected.nativeEventSeq || 0)
         && stored.codexThreadId === expected.codexThreadId
         && stored.codexTurnId === expected.codexTurnId

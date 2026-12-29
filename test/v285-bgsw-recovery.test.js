@@ -34,7 +34,7 @@ async function until(predicate, reason) {
 
 // Keep the composer controls stable across panel renders. The bundle installs
 // the actual listeners. Only the read-only Page RPC boundary supplies a project.
-function page() {
+function page(options) {
   const controls = new Map(), document = {};
   function querySelector(selector) {
     if (selector === '[data-writing-style-settings]') return null;
@@ -46,9 +46,9 @@ function page() {
   function element(tag, selector) {
     const listeners = new Map();
     const status = tag === 'section' && element('span');
-    return {
+    const node = {
       ownerDocument: document, tagName: tag.toUpperCase(), dataset: {}, style: { setProperty() {}, removeProperty() {} },
-      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      classList: { add() {}, remove() {}, toggle() {}, contains: key => node.className?.split(' ').includes(key) },
       value: '', hidden: true, textContent: '', children: [], options: [], isConnected: true,
       setAttribute() {}, removeAttribute() {}, getAttribute: () => null, matches: value => value === selector,
       querySelector: key => status && key === '[data-run-status]' ? status : querySelector(key),
@@ -85,6 +85,7 @@ function page() {
         for (const fn of listeners.get(type) || []) fn({ type, target: this, preventDefault() {}, ...data });
       }
     };
+    return node;
   }
   Object.assign(document, element('document'), {
     compatMode: 'CSS1Compat', dispatchEvent() {}, documentElement: element('html'), body: element('body'),
@@ -99,9 +100,11 @@ function page() {
         path: 'main.tex', kind: 'text', source: 'overleaf-zip',
         content: 'Introduction. Entropy describes the uncertainty of a random variable. '.repeat(5)
       }], capabilities: { fullProjectSnapshot: true } } : { ok: true };
-      queueMicrotask(() => window.emit('message', { source: window.window, origin: window.location.origin,
+      const deliver = () => window.emit('message', { source: window.window, origin: window.location.origin,
         data: { source: 'codex-overleaf/page', id, result, pageBridgeVersion: manifest.version,
-          pageBridgeRevision: window.CodexOverleafPageRpcContract.REVISION } }));
+          pageBridgeRevision: window.CodexOverleafPageRpcContract.REVISION } });
+      if (method === 'getProjectSnapshot' && options.holdSnapshot) options.resume = deliver;
+      else queueMicrotask(deliver);
     }
   };
   document.defaultView = window;
@@ -155,7 +158,7 @@ function fixture() {
     onMessage: event(), onConnect: event(), connectNative: () => native };
   const chrome = { storage, runtime, tabs: {
     onRemoved: event(), onUpdated: event(),
-    query: async () => [...tabs.keys()].map(id => ({ id, url })).concat({ id: 3, url: url + 'f' }),
+    query: async () => [...tabs.keys()].map(id => ({ id, url })).concat({ id: 30, url: url + 'f' }),
     sendMessage: (id, message) => new Promise(resolve => {
       if (message.type.endsWith('/owner-lost')) notices.push({ id, message: structuredClone(message) });
       tabs.get(id)?.emit(structuredClone(message), { id: runtime.id }, resolve);
@@ -167,7 +170,7 @@ function fixture() {
     importScripts: file => script(file.replace(extensionUrl + 'src/', '')).runInContext(background) });
   script('background.js').runInContext(background);
 
-  async function open(tabId, { rejectFirstSave = false } = {}) {
+  async function open(tabId, options = {}) {
     const sender = { id: runtime.id, tab: { id: tabId, url }, url, frameId: 0, documentId: crypto.randomUUID() };
     const messages = [], ports = new Set(), released = new Set(), timers = new Map();
     const tab = { ...runtime, onMessage: event(),
@@ -187,10 +190,10 @@ function fixture() {
       sendMessage(message) {
         const entry = { message: structuredClone(message) };
         messages.push(entry);
-        if (message.type.endsWith('/ack')) entry.atAck = db.peek('sessions', [accountScopeId, run.params.clientSessionId])?.record;
-        if (rejectFirstSave && message.method === 'put') {
-          rejectFirstSave = false;
-          entry.response = { ok: false, error: { code: 'shared_session_conflict', message: 'Concurrent save' } };
+        if (message.type.endsWith('/ack') && run) entry.atAck = db.peek('sessions', [accountScopeId, run.params.clientSessionId])?.record;
+        if ((options.rejectFirstSave || options.failure) && ['put', 'put-compressed'].includes(message.method)) {
+          options.rejectFirstSave = false;
+          entry.response = { ok: false, error: options.failure || { code: 'shared_session_conflict', message: 'Concurrent save' } };
           return Promise.resolve(entry.response);
         }
         return new Promise(resolve => runtime.onMessage.emit(entry.message, sender, response => {
@@ -200,7 +203,7 @@ function fixture() {
       }
     };
     tabs.set(tabId, tab.onMessage);
-    const window = page();
+    const window = page(options);
     const context = vm.createContext(Object.assign(window, globals, { indexedDB, chrome: { storage, runtime: tab },
       setTimeout(fn, delay) { timers.set(fn, delay); return fn; }, clearTimeout(fn) { timers.delete(fn); } }));
     window.window = vm.runInContext('globalThis', context);
@@ -215,13 +218,15 @@ function fixture() {
     const task = window.querySelector('[data-task]');
     return {
       messages, idle, released, get draft() { return task.value; },
+      options, send: tab.sendMessage,
+      confirm: () => window.document.emit('keydown', { key: 'Enter' }),
       type(value) { task.value = value; task.emit('input'); },
       submit() { window.querySelector('[data-composer-form]').emit('submit'); },
       blur() { task.emit('change'); },
       toasts: () => window.querySelector('[data-toast-region]').children
         .filter(item => ['failed', 'warning'].includes(item.dataset.status)).map(item => item.dataset),
       receive: (message, source = { id: runtime.id }) => tab.onMessage.emit(message, source, () => {}),
-      card: () => window.querySelector('[data-log]').children.find(item => item.dataset.runId === run.params.clientRunId),
+      card: () => window.querySelector('[data-log]').children.find(item => item.dataset.runId === run?.params.clientRunId),
       tick(ms) { for (const [fn, delay] of [...timers]) if (delay <= ms) { timers.delete(fn); fn(); } },
       close() { tabs.delete(tabId); for (const port of ports) port.disconnect(); timers.clear(); },
       read: id => window.CodexOverleafStorageDb.getRecord('sessions', id, { adopt: false })
@@ -381,4 +386,246 @@ test('port disconnection also notifies observers after the existing reconnect gr
   owner.close();
   await h.drain();
   assert.equal(h.notices.length, 1);
+});
+
+async function saveDraft(tab, text) {
+  tab.type(text);
+  tab.blur();
+  await new Promise(resolve => setImmediate(resolve));
+  await until(tab.idle, 'Draft save did not drain');
+}
+
+async function complete(h, owner, text = answer, threadId = '') {
+  const { id } = h.run;
+  h.native.onMessage.emit({ id, ok: true, result: { assistantMessage: text, threadId, syncChanges: [] } });
+  await until(() => owner.released.has(id) && owner.idle(), 'Native completion did not settle');
+}
+
+async function collide(h, owner) {
+  const peer = await h.open(2);
+  await saveDraft(peer, 'Peer follow-up');
+  await until(() => h.stored().task === 'Peer follow-up', 'Peer draft not durable');
+  owner.type('Different owner draft');
+  return peer;
+}
+
+const prefix = 'codex-overleaf:run-journal:';
+const journalList = tab => tab.send({ type: 'codex-overleaf/run-journal/list', projectKey: projectId, accountScopeId });
+
+test('reload follows a verified new-thread retry when the durable run still names the failed request', async () => {
+  const { h, owner, id } = await startTurn();
+  await complete(h, owner, 'Initial answer', 'old-thread');
+  owner.type('Resume this task');
+  owner.submit();
+  await until(() => h.run.id !== id, 'Resume request missing');
+  const first = h.run;
+  assert.equal(first.params.threadId, 'old-thread');
+  const current = () => h.stored().runs.find(item => item.id === first.params.clientRunId);
+  owner.tick(200);
+  await until(() => current()?.nativeRequestId === first.id && owner.idle(), 'Resume request not durable');
+  await collide(h, owner);
+  h.native.onMessage.emit({ id: first.id, ok: false, error: { code: 'thread_resume_failed', message: 'Unavailable' } });
+  await new Promise(resolve => setImmediate(resolve));
+  owner.confirm();
+  await until(() => h.run.id !== first.id, 'New thread was not dispatched');
+  assert.equal(h.run.params.clientRunId, first.params.clientRunId);
+  await complete(h, owner);
+  assert.equal(current().nativeRequestId, first.id);
+  assert.ok(h.session[prefix + h.run.id]?.pendingRecovery);
+  owner.close();
+  // A different request with the same four IDs has no retry provenance.
+  h.session[prefix + 'unrelated'] = { ...h.session[prefix + h.run.id], requestId: 'unrelated',
+    createdAt: '2000-01-01', supersedes: undefined, final: { ok: true, assistantMessage: 'Unrelated' } };
+  const reload = await h.open(1);
+  await h.drain();
+  await until(reload.idle, 'Retry recovery did not drain');
+  assert.equal(current().nativeRequestId, h.run.id);
+  assert.notEqual(current().status, 'running');
+  assert.equal(answers(current()).length, 1);
+  assert.equal(h.stored().task, 'Peer follow-up');
+  assert.ok(!h.session[prefix + h.run.id]);
+  assert.ok(h.session[prefix + 'unrelated']);
+  assert.ok(!current().events.some(event => event.detailStructured?.conclusion === 'Unrelated'));
+  reload.close();
+  await h.open(1);
+  assert.equal(answers(current()).length, 1);
+  assert.equal(h.stored().history.filter(item => item.result === summary).length, 1);
+});
+
+test('recovery keeps a long completed stream lossless before acknowledging its journal', async () => {
+  const { h, owner, id, findRun, key } = await startTurn();
+  const long = 'text '.repeat(12880) + 'END';
+  h.native.onMessage.emit({ id, event: { type: 'codex.session.event', detail: { method: 'item/completed',
+    params: { item: { id: 'long', type: 'agentMessage', text: long, phase: 'final_answer' } } } } });
+  await h.drain();
+  owner.tick(1000);
+  await until(() => owner.idle() && findRun(h.stored()).events.some(event => event.title === long), 'Missing full stream');
+  await collide(h, owner);
+  await complete(h, owner, long);
+  assert.ok(h.session[key]?.pendingRecovery);
+  owner.close();
+  const reload = await h.open(1);
+  await until(() => !h.session[key] && reload.idle(), 'Long answer was not recovered');
+  const ack = reload.messages.find(entry => entry.message.type.endsWith('/ack'));
+  reload.close();
+  const next = await h.open(1);
+  await saveDraft(next, 'Continue after recovery');
+  for (const record of [ack.atAck, h.stored()]) {
+    const texts = findRun(record).events.map(event => event.detailStructured?.conclusion || event.title);
+    assert.equal(texts.filter(text => text === long).length, 1, 'A compacted receipt must not replace a longer answer');
+  }
+});
+
+test('an observer startup recheck cannot recover ahead of a delayed loss notice', async () => {
+  const { h, owner, key, findRun } = await startTurn();
+  const peer = await h.open(2);
+  owner.close();
+  // An actual new document can start up during the disconnect grace.
+  const fresh = await h.open(3);
+  const query = h.events.query;
+  let deliver;
+  h.events.query = () => new Promise(resolve => { deliver = () => resolve(query()); });
+  await h.drain();
+  assert.ok(h.session[key].ownerLost);
+  const start = peer.messages.length;
+  peer.tick(1000);
+  await h.drain();
+  await until(peer.idle, 'Observer recheck did not drain');
+  assert.deepEqual(peer.messages.slice(start).filter(({ message }) => message.method?.startsWith('put')
+    || message.type.endsWith('/ack')).map(({ message }) => message.method || message.type), []);
+  assert.equal(findRun(h.stored()).status, 'running');
+  assert.ok(h.session[key]);
+  assert.notEqual(peer.card().dataset.status, 'running');
+  deliver();
+  await h.drain();
+  assert.notEqual(peer.card().dataset.status, 'running');
+  h.events.query = query;
+  fresh.tick(1000);
+  await until(() => fresh.idle() && !h.session[key], 'A fresh view could not recover the abandoned turn');
+  assert.equal(findRun(h.stored()).status, 'interrupted');
+  peer.tick(1000);
+  await h.drain();
+  await until(peer.idle, 'Terminal snapshot did not arrive');
+  assert.notEqual(peer.card().querySelector('[data-run-status]').textContent, i18n.t('en', 'runOwnerLost'));
+});
+
+test('an owner-loss notice arriving before the running snapshot survives hydration', async () => {
+  const h = fixture(), owner = await h.open(1);
+  await saveDraft(owner, question);
+  const peer = await h.open(2);
+  owner.submit();
+  await until(() => h.run, 'Native request missing');
+  owner.tick(200);
+  await until(() => h.stored()?.runs.some(run => run.nativeRequestId === h.run.id) && owner.idle(), 'No running snapshot');
+  assert.ok(!peer.card());
+  owner.close();
+  await h.drain();
+  assert.equal(h.notices.length, 1);
+  const start = peer.messages.length;
+  peer.tick(1000);
+  await h.drain();
+  await until(peer.idle, 'Observer did not finish its first recheck');
+  assert.ok(!peer.messages.slice(start).some(({ message }) => message.method?.startsWith('put') || message.type.endsWith('/ack')));
+  peer.tick(1500);
+  await until(() => peer.card() && peer.idle(), 'Observer did not hydrate the shared record');
+  assert.equal(peer.card().querySelector('[data-run-status]').textContent, i18n.t('en', 'runOwnerLost'));
+  assert.ok(!peer.messages.slice(start).some(({ message }) => message.method?.startsWith('put') || message.type.endsWith('/ack')));
+});
+
+test('an unrelated third-tab draft cannot revive a lost running indicator', async () => {
+  const { h, owner } = await startTurn();
+  const peer = await h.open(2), third = await h.open(3);
+  owner.close();
+  await h.drain();
+  assert.notEqual(peer.card().dataset.status, 'running');
+  await saveDraft(third, 'Other tab draft');
+  peer.tick(400);
+  await until(() => peer.draft === 'Other tab draft' && peer.idle(), 'Third-tab change did not arrive');
+  assert.notEqual(peer.card().dataset.status, 'running');
+  assert.equal(peer.card().querySelector('[data-run-status]').textContent, i18n.t('en', 'runOwnerLost'));
+});
+
+test('later verified saves release every quota failure journal across 18 turns', async () => {
+  const { h, owner } = await startTurn();
+  for (let index = 0; index < 18; index++) {
+    if (index) {
+      const previous = h.run;
+      owner.type('Next question ' + index);
+      owner.submit();
+      await until(() => h.run !== previous, 'The next turn could not start');
+    }
+    const { id, params } = h.run;
+    owner.options.failure = { code: 'storage_quota_exceeded', message: 'Quota exceeded' };
+    await complete(h, owner);
+    assert.ok(h.session[prefix + id]?.pendingRecovery);
+    owner.options.failure = null;
+    await saveDraft(owner, 'Save after freeing space ' + index);
+    await h.drain();
+    assert.equal(answers(h.stored().runs.find(run => run.id === params.clientRunId))?.length, 1);
+    assert.equal(Boolean(h.session[prefix + id]), false);
+    assert.deepEqual(owner.toasts(), []);
+  }
+});
+
+function seedPending(h, count) {
+  for (let i = 0; i < count; i++) {
+    const at = new Date(1700000000000 + i).toISOString();
+    h.session[prefix + i] = { accountScopeId, projectKey: projectId, sessionId: 'absent', clientRunId: 'run-' + i,
+      requestId: String(i), createdAt: at, updatedAt: at, ownerLost: true, pendingRecovery: true, terminal: true,
+      events: [], final: { ok: true, assistantMessage: 'Saved answer ' + i } };
+  }
+}
+
+test('a full recovery inventory keeps the oldest answer visible and reports capacity before dispatch', async () => {
+  const h = fixture();
+  seedPending(h, 18);
+  const owner = await h.open(1);
+  const { journals } = await journalList(owner);
+  assert.ok(journals.some(row => row.requestId === '0'));
+  assert.ok(journals.length <= 16);
+  const next = await journalList(owner);
+  assert.equal(new Set([...journals, ...next.journals].map(row => row.requestId)).size, 18);
+  owner.type(question);
+  owner.submit();
+  await until(() => h.run || owner.toasts().length, 'No capacity notice');
+  assert.equal(Boolean(h.run), false);
+  assert.ok(owner.toasts().some(item => item.sticky === 'true' && item.toastKey === 'bgsw-journal-capacity'));
+  assert.ok(h.session[prefix + '0']);
+});
+
+test('a scoped journal list never exposes an account-less legacy answer', async () => {
+  const h = fixture();
+  seedPending(h, 18);
+  delete h.session[prefix + '0'].accountScopeId;
+  for (let i = 1; i <= 16; i++) h.session[prefix + i].accountScopeId = 'different-account';
+  h.session[prefix + '17'].projectKey = 'different-project';
+  const owner = await h.open(1);
+  const response = await journalList(owner);
+  assert.deepEqual(response.journals, []);
+  owner.type(question);
+  owner.submit();
+  await until(() => h.run, 'Unrelated identities consumed this project’s capacity');
+});
+
+test('a pre-dispatch conflict and terminal conflict share one dismissible run notice', async () => {
+  const h = fixture();
+  const owner = await h.open(1, { holdSnapshot: true });
+  await saveDraft(owner, question);
+  owner.submit();
+  await until(() => owner.options.resume, 'Project snapshot was not requested');
+  owner.tick(200);
+  await until(owner.idle, 'Initial save did not drain');
+  const peer = await h.open(2);
+  await saveDraft(peer, 'Peer follow-up');
+  await saveDraft(owner, 'Different draft');
+  await until(() => owner.messages.some(entry => entry.response?.error?.code === 'shared_session_conflict'),
+    'Expected an early conflict');
+  owner.options.resume();
+  await until(() => h.run, 'Native request missing');
+  await complete(h, owner);
+  const keys = owner.toasts().map(item => item.toastKey);
+  assert.deepEqual(keys, ['bgsw-save-conflict:' + h.run.params.clientRunId]);
+  await saveDraft(owner, 'Peer follow-up');
+  await until(() => !h.session[prefix + h.run.id], 'Journal still pending after save');
+  assert.deepEqual(owner.toasts(), []);
 });

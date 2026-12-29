@@ -797,6 +797,12 @@
         // block — and the recovery action button disappears.
         if (event.detailStructured) {
           compact.detailStructured = compactStructuredEventValueForStorage(event.detailStructured, 0);
+          // A report may be the only copy of a recovered assistant stream.
+          // Give its conclusion the same budget as the original stream.
+          if (event.kind === 'report' && typeof compact.detailStructured?.conclusion === 'string') {
+            compact.detailStructured.conclusion = normalizeDisplayTextForStorage(
+              event.detailStructured.conclusion, SESSION_STORAGE_LIMITS.eventTitleChars);
+          }
         }
         if (event.failure) {
           compact.failure = compactStructuredEventValueForStorage(event.failure, 0);
