@@ -1011,7 +1011,7 @@
 
   function formatPlanUpdateTitle(params = {}, locale = 'en', brand = 'codex') {
     const steps = Array.isArray(params.plan) ? params.plan : [];
-    const active = steps.find(step => step.status === 'in_progress') || steps.find(step => step.status === 'pending');
+    const active = steps.find(step => ['in_progress', 'inProgress'].includes(step.status)) || steps.find(step => step.status === 'pending');
     const text = cleanVisibleText(active?.step || params.explanation || '');
     return text
       ? brandCopy(textFor(locale, 'Codex 计划更新：', 'Codex plan update: '), brand) + text
@@ -1023,13 +1023,10 @@
     if (!steps.length) {
       return undefined;
     }
-    const labels = locale === 'en'
-      ? { pending: 'pending', in_progress: 'in progress', completed: 'completed' }
-      : { pending: '待处理', in_progress: '进行中', completed: '已完成' };
+    // The run card localizes stored plan rows with the same step labels.
     return {
       [textFor(locale, '计划', 'Plan')]: steps
-        .map(step => `${labels[step.status] || step.status || '状态'}：${cleanVisibleText(step.step || '')}`)
-        .filter(Boolean)
+        .map(step => deps.RunActivityModel.formatPlanStep({ status: step.status, step: cleanVisibleText(step.step || '') }, locale))
         .join('\n')
     };
   }

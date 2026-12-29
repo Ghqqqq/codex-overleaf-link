@@ -110,9 +110,18 @@
       tr,
       forkRunFromNode,
       getActiveProviderId,
+      PanelIcons,
+      showPluginToast,
       document: documentRef = globalThis.document,
-      navigator: navigatorRef = globalThis.navigator
+      navigator: navigatorRef = globalThis.navigator,
+      setTimeout: setTimer = globalThis.setTimeout,
+      clearTimeout: clearTimer = globalThis.clearTimeout
     } = deps;
+    const COPY_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true"><g transform="translate(.75 .75)"><rect x="6.5" y="6.5" width="9" height="9" rx="2"/><path d="M13.5 6.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h1.5"/></g></svg>';
+    const COPIED_ICON = () => PanelIcons?.svg?.('check')
+      || '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
+    const COPIED_MS = 1500;
+    const copiedTimers = new WeakMap();
 
     function configureResultActions(root, run) {
       const actions = root.querySelector('.run-result-actions');
@@ -181,9 +190,7 @@
       const available = Boolean(readConclusionText(root).trim());
       button.hidden = false;
       button.disabled = !available;
-      button.title = tr('copyConclusionTitle');
-      button.setAttribute('aria-label', button.title);
-      button.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><g transform="translate(.75 .75)"><rect x="6.5" y="6.5" width="9" height="9" rx="2"/><path d="M13.5 6.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h1.5"/></g></svg>';
+      showCopyIdle(button);
       if (!available) return;
       button.addEventListener('click', async event => {
         event.stopPropagation();
@@ -191,12 +198,35 @@
           const copyText = readConclusionText(root);
           if (!copyText.trim()) return;
           await writeClipboardText(copyText);
-          button.title = tr('copyConclusionDone');
         } catch (_error) {
-          button.title = tr('copyConclusionFailed');
+          showCopyIdle(button);
+          showPluginToast?.(tr('copyConclusionFailed'), { status: 'failed' });
+          return;
         }
-        button.setAttribute('aria-label', button.title);
+        showCopied(button);
       });
+    }
+
+    function showCopyIdle(button) {
+      clearTimer?.(copiedTimers.get(button));
+      copiedTimers.delete(button);
+      delete button.dataset.copied;
+      button.title = tr('copyConclusionTitle');
+      button.setAttribute('aria-label', button.title);
+      button.innerHTML = COPY_ICON;
+    }
+
+    // A check and "Copied" for a moment, then the copy icon again.
+    function showCopied(button) {
+      clearTimer?.(copiedTimers.get(button));
+      button.dataset.copied = 'true';
+      button.title = tr('copied');
+      button.setAttribute('aria-label', button.title);
+      button.innerHTML = COPIED_ICON();
+      copiedTimers.set(button, setTimer(() => {
+        copiedTimers.delete(button);
+        if (button.dataset.copied === 'true') showCopyIdle(button);
+      }, COPIED_MS));
     }
 
     function readConclusionText(root) {

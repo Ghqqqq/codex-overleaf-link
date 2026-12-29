@@ -429,6 +429,55 @@
   border-top: 1px solid var(--tl-border);
 }
 
+/* Fenced code blocks read as blocks, like the workflow's command blocks. */
+#codex-overleaf-panel :is(.run-stream-text, .run-final-answer) .run-code-block {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--tl-surface-1);
+  color: var(--tl-fg-2);
+  font: var(--tl-text-xs, 11px)/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+#codex-overleaf-panel .run-code-block-wrap { position: relative; min-width: 0; max-width: 100%; margin: 8px 0; }
+#codex-overleaf-panel .run-code-block-wrap > .run-code-block { margin: 0; }
+#codex-overleaf-panel .run-code-copy {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--tl-surface-1);
+  box-shadow: none;
+  color: var(--tl-fg-3);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
+}
+#codex-overleaf-panel .run-code-block-wrap:hover > .run-code-copy,
+#codex-overleaf-panel .run-code-copy:focus-visible,
+#codex-overleaf-panel .run-code-copy[data-copied="true"] { opacity: 1; }
+#codex-overleaf-panel .run-code-copy:hover { background: var(--tl-hover); color: var(--tl-accent); }
+#codex-overleaf-panel .run-code-copy[data-copied="true"],
+#codex-overleaf-panel .run-code-copy[data-copied="true"]:hover { color: var(--tl-ok); }
+#codex-overleaf-panel .run-code-copy:focus-visible { outline: 2px solid var(--tl-accent); outline-offset: 1px; }
+#codex-overleaf-panel .run-code-copy svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+@media (hover: none), (pointer: coarse) {
+  #codex-overleaf-panel .run-code-copy { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #codex-overleaf-panel .run-code-copy { transition: none; }
+}
+
 #codex-overleaf-panel .run-math--display.run-math--display {
   display: block;
   max-width: 100%;
@@ -3804,6 +3853,10 @@
   color: var(--tl-accent);
 }
 
+/* Copy answer: a check in the success colour for a moment after copying. */
+#codex-overleaf-panel .run-copy-action[data-copied="true"],
+#codex-overleaf-panel .run-copy-action[data-copied="true"]:hover:not(:disabled) { color: var(--tl-ok); }
+
 #codex-overleaf-panel .run-copy-action:disabled,
 #codex-overleaf-panel .run-fork-action:disabled {
   cursor: not-allowed;
@@ -4375,7 +4428,7 @@
   transition: height var(--tl-m-base) var(--tl-m-ease); }
 #codex-overleaf-panel .run-peek[data-rows="0"], #codex-overleaf-panel .run-peek[data-rows="1"] { height: 22px; }
 #codex-overleaf-panel .run-peek[data-rows="2"] { height: calc(2 * 22px); }
-#codex-overleaf-panel .run-peek[data-overflow="true"]:not([data-workspace-warning-first="true"]) { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px); mask-image: linear-gradient(to bottom, transparent 0, #000 16px); }
+#codex-overleaf-panel .run-peek[data-overflow="true"]:not([data-workspace-warning-first="true"]):not([data-pinned-first="true"]) { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px); mask-image: linear-gradient(to bottom, transparent 0, #000 16px); }
 #codex-overleaf-panel .run-peek[hidden], #codex-overleaf-panel .run-peek-more[hidden] { display: none !important; }
 #codex-overleaf-panel .run-peek-track { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; }
 #codex-overleaf-panel .run-peek-row { display: flex; align-items: center; gap: 7px; min-width: 0; height: 22px; color: var(--tl-fg-2); font-size: var(--tl-text-sm, 12px); line-height: 22px; }
@@ -4384,8 +4437,8 @@
 #codex-overleaf-panel .run-peek-glyph svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 #codex-overleaf-panel .run-peek-glyph .run-workflow-icon { padding: 0; flex: none; }
 #codex-overleaf-panel .run-peek-glyph .run-workflow-icon svg { width: 13px; height: 13px; }
-#codex-overleaf-panel .run-peek-row[data-kind="thought"] .run-peek-glyph::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--tl-fg-4); opacity: .75; }
-#codex-overleaf-panel .run-peek-row[data-kind="thought"][data-state="running"] .run-peek-glyph::before { background: var(--tl-run); opacity: 1; animation: tl-blink 1s steps(1) infinite; }
+#codex-overleaf-panel .run-peek-row:is([data-kind="thought"], [data-kind="message"]) .run-peek-glyph::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--tl-fg-4); opacity: .75; }
+#codex-overleaf-panel .run-peek-row:is([data-kind="thought"], [data-kind="message"])[data-state="running"] .run-peek-glyph::before { background: var(--tl-run); opacity: 1; animation: tl-blink 1s steps(1) infinite; }
 #codex-overleaf-panel .run-peek-row[data-state="running"] .run-peek-glyph { color: var(--tl-run); }
 #codex-overleaf-panel .run-peek-row[data-state="running"] .run-peek-glyph svg { animation: tl-spin var(--tl-m-spin) linear infinite; }
 #codex-overleaf-panel .run-peek-row[data-kind="setup"][data-state="completed"] .run-peek-glyph { color: var(--tl-ok); }
@@ -4393,6 +4446,8 @@
 #codex-overleaf-panel .run-peek-row[data-state="warning"] .run-peek-result { color: var(--tl-review); }
 #codex-overleaf-panel .run-peek-row[data-state="failed"] .run-peek-glyph,
 #codex-overleaf-panel .run-peek-row[data-state="failed"] .run-peek-result { color: var(--tl-fail); }
+/* A model-local tool failure while the run works is routine: muted, not alarm red. */
+#codex-overleaf-panel .run-peek-row[data-state="failed"][data-muted="true"] :is(.run-peek-glyph, .run-peek-result) { color: var(--tl-fg-4); }
 #codex-overleaf-panel .run-peek-label { flex: none; font-weight: 560; font-variant-numeric: tabular-nums; }
 #codex-overleaf-panel .run-peek-label:empty { display: none; }
 #codex-overleaf-panel .run-peek-row[data-kind="thought"] .run-peek-label { color: var(--tl-fg-3); }
@@ -4506,6 +4561,8 @@
 #codex-overleaf-panel .run-workflow-tool[data-state="running"] > summary .run-workflow-tool-state { color: var(--tl-ok); }
 #codex-overleaf-panel .run-workflow-tool[data-state="failed"] > summary .run-workflow-tool-state,
 #codex-overleaf-panel .run-workflow-tool[data-state="failed"] > summary .run-workflow-icon { color: var(--tl-fail); }
+/* Model-local failures in a working or successful run stay readable but quiet. */
+#codex-overleaf-panel .run-workflow-tool[data-state="failed"][data-muted="true"] > summary :is(.run-workflow-tool-state, .run-workflow-icon) { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-workflow-tool[data-state="warning"] > summary .run-workflow-tool-state,
 #codex-overleaf-panel .run-workflow-tool[data-state="unknown"] > summary .run-workflow-tool-state,
 #codex-overleaf-panel .run-workflow-tool[data-state="triggered"] > summary .run-workflow-tool-state { color: var(--tl-review); }
@@ -4518,6 +4575,11 @@
 }
 #codex-overleaf-panel .run-workflow-tool-body > .run-workflow-tool { margin: 1px 0; }
 #codex-overleaf-panel .run-workflow-tool-note { overflow-wrap: anywhere; margin-top: 4px; }
+#codex-overleaf-panel .run-workflow-plan { display: grid; gap: 2px; margin: 4px 0; }
+#codex-overleaf-panel .run-workflow-plan-step { overflow-wrap: anywhere; }
+#codex-overleaf-panel .run-workflow-plan-step[data-status="in_progress"] { color: var(--tl-fg-1); }
+#codex-overleaf-panel .run-workflow-plan-step[data-status="completed"] { color: var(--tl-fg-4); }
+#codex-overleaf-panel .run-workflow-trimmed { margin: 2px 0; }
 #codex-overleaf-panel .run-workflow-command,
 #codex-overleaf-panel .run-workflow-output,
 #codex-overleaf-panel .run-workflow-patch {
@@ -4669,6 +4731,15 @@
   color: var(--tl-review);
   padding: 1px 4px;
   font: var(--tl-text-sm, 12px)/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* The inline-code chip does not apply inside a code block. */
+#codex-overleaf-panel :is(.run-stream-text, .run-final-answer) pre code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
 }
 
 /* Completion facts: one muted summary line; the meta rows sit behind it. */

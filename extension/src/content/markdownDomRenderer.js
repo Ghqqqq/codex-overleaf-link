@@ -60,6 +60,7 @@
       renderTextNodes: options.renderTextNodes || (text => [document.createTextNode(text)]),
       renderLinkNodes: options.renderLinkNodes || (label => [document.createTextNode(label)]),
       renderCodeNodes: options.renderCodeNodes,
+      createCodeCopyButton: options.createCodeCopyButton,
       sanitizeText: options.sanitizeText || (text => String(text || '')),
       createMathNode: options.createMathNode,
       recordDiagnostic: options.recordDiagnostic,
@@ -243,7 +244,16 @@
       code.className = `language-${language}`;
     }
     pre.append(code);
-    parent.append(pre);
+    // The copy control sits beside <pre>, never inside it, so copied and quoted code stays exact.
+    const copyButton = typeof context.createCodeCopyButton === 'function' ? context.createCodeCopyButton(code) : null;
+    if (!copyButton) {
+      parent.append(pre);
+      return;
+    }
+    const wrap = context.document.createElement('div');
+    wrap.className = 'run-code-block-wrap';
+    wrap.append(pre, copyButton);
+    parent.append(wrap);
   }
 
   function renderParagraphFlow(tokens, parent, context) {

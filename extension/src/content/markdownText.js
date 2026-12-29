@@ -317,11 +317,11 @@
     if (reference.column) {
       button.dataset.column = String(reference.column);
     }
-    const ariaLabel = reference.endLine
-      ? `Open ${reference.path} lines ${reference.line} to ${reference.endLine}`
+    const ariaLabel = fillTemplate(reference.endLine
+      ? tx('Open {path} lines {line} to {endLine}', '打开 {path} 第 {line}–{endLine} 行')
       : reference.column
-      ? `Open ${reference.path} line ${reference.line} column ${reference.column}`
-      : `Open ${reference.path} line ${reference.line}`;
+      ? tx('Open {path} line {line} column {column}', '打开 {path} 第 {line} 行第 {column} 列')
+      : tx('Open {path} line {line}', '打开 {path} 第 {line} 行'), reference);
     button.setAttribute('aria-label', ariaLabel);
     button.title = ariaLabel;
     button.addEventListener('click', async event => {
@@ -350,9 +350,10 @@
       try {
         const result = await callPageBridge('jumpToPosition', { ...params, runProjectId: getCurrentProjectId?.() || '' });
         if (result?.ok === false) {
+          const message = describeLineReferenceFailure(result, reference);
           button.dataset.status = 'failed';
-          button.title = tx('Could not open that referenced line.', '无法打开引用的行。');
-          showPluginToast?.(tx('Could not open that referenced line.', '无法打开引用的行。'), {
+          button.title = message;
+          showPluginToast?.(message, {
             status: 'warning'
           });
           return;
@@ -368,6 +369,72 @@
       } finally {
         button.disabled = false;
       }
+    });
+    return button;
+  }
+
+  // Template text goes through tx; paths and numbers are filled in afterwards so
+  // a file name is never rebranded.
+  function fillTemplate(template, values) {
+    return String(template).replace(/\{(\w+)\}/g, (match, name) => values[name] === undefined ? match : String(values[name]));
+  }
+
+  // The page returns line_out_of_range (with line and lineCount), path_not_found
+  // and editor_not_ready for a jump; other failures keep the generic message.
+  function describeLineReferenceFailure(result = {}, reference = {}) {
+    const path = typeof result.path === 'string' && result.path ? result.path : reference.path;
+    const line = Number.isSafeInteger(Number(result.line)) ? Number(result.line) : reference.line;
+    const lineCount = Number(result.lineCount);
+    if (result.code === 'line_out_of_range' && Number.isSafeInteger(lineCount) && lineCount >= 0) {
+      return fillTemplate(tx(lineCount === 1 ? 'Line {line} is past the end of {path}, which has 1 line.'
+        : 'Line {line} is past the end of {path}, which has {lineCount} lines.',
+      '第 {line} 行超出了 {path} 的范围（共 {lineCount} 行）。'), { line, path, lineCount });
+    }
+    if (result.code === 'line_out_of_range') {
+      return fillTemplate(tx('Line {line} is not in {path}.', '{path} 中没有第 {line} 行。'), { line, path });
+    }
+    if (result.code === 'path_not_found') {
+      return fillTemplate(tx('{path} was not found in this Overleaf project.', '当前 Overleaf 项目中找不到 {path}。'), { path });
+    }
+    if (result.code === 'editor_not_ready') {
+      return fillTemplate(tx('{path} opened, but the Overleaf editor was not ready in time. Try again.',
+        '{path} 已打开，但 Overleaf 编辑器没有及时就绪，请重试。'), { path });
+    }
+    return tx('Could not open that referenced line.', '无法打开引用的行。');
+  }
+
+  // Hover copy control for a fenced code block; same copied feedback as Copy answer.
+  const CODE_COPY_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true"><g transform="translate(.75 .75)"><rect x="6.5" y="6.5" width="9" height="9" rx="2"/><path d="M13.5 6.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h1.5"/></g></svg>';
+  const CODE_COPIED_ICON = '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
+  function createCodeCopyButton(code) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'run-code-copy';
+    let timer = null;
+    const idle = () => {
+      delete button.dataset.copied;
+      button.title = tx('Copy code', '复制代码');
+      button.setAttribute('aria-label', button.title);
+      button.innerHTML = CODE_COPY_ICON;
+    };
+    idle();
+    button.addEventListener('click', async event => {
+      event?.preventDefault?.();
+      event?.stopPropagation?.();
+      clearTimeout(timer);
+      try {
+        if (!globalThis.navigator?.clipboard?.writeText) throw new Error('clipboard_unavailable');
+        await globalThis.navigator.clipboard.writeText(code.textContent || '');
+      } catch (_error) {
+        idle();
+        showPluginToast?.(tx('Could not copy the code.', '无法复制代码。'), { status: 'failed' });
+        return;
+      }
+      button.dataset.copied = 'true';
+      button.title = tx('Copied', '已复制');
+      button.setAttribute('aria-label', button.title);
+      button.innerHTML = CODE_COPIED_ICON;
+      timer = setTimeout(idle, 1500);
     });
     return button;
   }
@@ -694,6 +761,7 @@
           renderTextNodes: buildParsedTextNodes,
           renderLinkNodes: buildMarkdownLinkNodes,
           renderCodeNodes: text => buildInlineCodeNodes(text),
+          createCodeCopyButton,
           sanitizeText: sanitizeAssistantVisibleText,
           createMathNode: segment => runtimeRoot.CodexOverleafMathText.createMathNode(segment,
             { document, katex: runtimeRoot.katex, macros: getMathMacros(),
