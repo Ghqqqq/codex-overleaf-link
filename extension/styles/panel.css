@@ -1899,17 +1899,35 @@
   line-height: 1.5;
 }
 
+/* Toasts float over the top of the thread instead of pushing it down: the
+   region has no height, and .codex-vscode-main clips it above the composer. */
 #codex-overleaf-panel .codex-toast-region {
+  position: relative;
+  z-index: 25;
   display: grid;
   flex: 0 0 auto;
+  align-content: start;
   width: 100%;
+  height: 0;
+  min-height: 0;
   gap: 6px;
-  margin-top: 8px;
+  margin: 0;
+  overflow: visible;
   pointer-events: none;
 }
 
 #codex-overleaf-panel .codex-toast-region:empty {
   display: none;
+}
+
+/* The modal Settings dialog (top layer) hosts toasts below its close button. */
+#codex-overleaf-panel .codex-toast-region.codex-wb-toast-region {
+  position: absolute;
+  top: 56px;
+  right: 16px;
+  z-index: 3;
+  width: min(380px, calc(100% - 32px));
+  height: auto;
 }
 
 #codex-overleaf-panel .codex-toast {
@@ -1921,13 +1939,13 @@
   border: 1px solid var(--tl-border-strong);
   border-radius: 5px;
   background: var(--tl-surface-2);
-  box-shadow: none;
+  box-shadow: var(--tl-shadow-pop);
   color: var(--tl-fg-1);
   padding: 7px 7px 7px 9px;
   pointer-events: auto;
 }
 
-#codex-overleaf-panel .codex-toast[data-status="completed"] {
+#codex-overleaf-panel .codex-toast[data-status="success"] {
   border-color: var(--tl-ok);
 }
 
@@ -1938,6 +1956,22 @@
 #codex-overleaf-panel .codex-toast[data-status="failed"] {
   border-color: var(--tl-fail);
 }
+
+/* Warnings and errors lead with a labelled glyph, so status is not colour alone. */
+#codex-overleaf-panel .codex-toast:is([data-status="warning"], [data-status="failed"]) {
+  grid-template-columns: 16px minmax(0, 1fr) 22px;
+}
+
+#codex-overleaf-panel .codex-toast-glyph {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 18px;
+}
+
+#codex-overleaf-panel .codex-toast-glyph .codex-glyph { width: 15px; height: 15px; stroke-width: 1.5; }
+#codex-overleaf-panel .codex-toast[data-status="warning"] .codex-toast-glyph { color: var(--tl-review); }
+#codex-overleaf-panel .codex-toast[data-status="failed"] .codex-toast-glyph { color: var(--tl-fail); }
 
 #codex-overleaf-panel .codex-toast-body {
   color: var(--tl-fg-2);
@@ -1956,6 +1990,19 @@
 #codex-overleaf-panel .codex-toast-group summary { cursor: pointer; color: var(--tl-fg-3); }
 #codex-overleaf-panel .codex-toast-group ul { margin: 5px 0 0; padding-left: 18px; }
 #codex-overleaf-panel .codex-toast-group code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: var(--tl-text-xs, 11px); }
+
+#codex-overleaf-panel .codex-toast-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin-top: 6px;
+  padding: 2px 9px;
+  border: 1px solid var(--tl-border-strong);
+  border-radius: 4px;
+  color: var(--tl-fg-1);
+  font-size: var(--tl-text-sm, 12px);
+  font-weight: 500;
+}
 
 #codex-overleaf-panel .codex-toast-close {
   width: 22px;

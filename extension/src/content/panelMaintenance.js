@@ -297,13 +297,13 @@
       ? textOverride
       : String(run?.task || '');
     if (!input || !task.trim()) {
-      showPluginToast(tx('Nothing to refill: the original task text is unavailable.', '无法回填：原任务文本不可用。'));
+      showPluginToast(tx('Nothing to refill: the original task text is unavailable.', '无法回填：原任务文本不可用。'), { status: 'warning' });
       return;
     }
     const draftQuotes = getState().chatQuotes;
     const differentQuotes = run && draftQuotes?.length && !ChatQuotes.sameList(draftQuotes, run.executionSnapshot?.chatQuotes);
     if ((input.value.trim() && input.value.trim() !== task.trim()) || differentQuotes) {
-      showPluginToast(tx('Kept your draft. Clear the composer, then try again to refill this task.', '已保留你的草稿。清空输入框后再试一次，即可回填这条任务。'));
+      showPluginToast(tx('Kept your draft. Clear the composer, then try again to refill this task.', '已保留你的草稿。清空输入框后再试一次，即可回填这条任务。'), { status: 'warning' });
       return;
     }
     if (prepareRetryReplacement?.(run || null, task) === false) return;
@@ -342,7 +342,7 @@
         runProjectId: getCurrentProjectId()
       });
     } catch (error) {
-      showPluginToast(tx(`Could not open ${target}: ${error.message}`, `无法打开 ${target}：${error.message}`));
+      showPluginToast(tx(`Could not open ${target}: ${error.message}`, `无法打开 ${target}：${error.message}`), { status: 'failed' });
     }
   }
 
