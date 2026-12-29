@@ -52,7 +52,7 @@
 
   // Only explicit product producers may attach these semantic identities.
   const PRODUCT_CONCLUSIONS = {
-    "context_compacted": ["Conversation context compacted.", "会话上下文已压缩。"],
+    "context_compacted": ["Session context compacted.", "会话上下文已压缩。"],
     "compact_busy": ["Wait for the current task to finish before compacting context.", "请等待当前任务结束后再压缩上下文。"],
     "compact_unsupported": ["This local Codex connection does not support manual compaction. Update Codex and reload the extension.", "当前本地 Codex 连接不支持手动压缩，请更新 Codex 并重新加载扩展。"],
     "compact_failed": ["Context compaction did not complete. Check Technical Details before retrying.", "上下文压缩未完成，请查看技术详情后再重试。"],
@@ -77,8 +77,8 @@
       "这轮已中断，没有继续同步或写入 Overleaf。"
     ],
     "reload_interrupted": [
-      "The plugin reloaded while this run was still marked in progress. It has been marked interrupted to avoid showing a stale status — run the task again to continue.",
-      "插件重新加载时发现这轮任务还标记为处理中。为了避免继续显示过期状态，已把它标记为中断；可以重新运行任务。"
+      "The extension reloaded while this run was still marked in progress. It has been marked interrupted to avoid showing a stale status — run the task again to continue.",
+      "扩展重新加载时发现这轮任务还标记为处理中。为了避免继续显示过期状态，已把它标记为中断；可以重新运行任务。"
     ],
     "ask_inspected": [
       "This run only inspected and explained; no files were written.",
@@ -168,6 +168,17 @@
       "This run did not continue: Overleaf did not provide the full project, and the local workspace is not fresh enough.",
       "这轮没有继续：Overleaf 没有提供完整项目内容，本地 workspace 也不够新。"
     ]
+  };
+  // Saved reports keep the wording of the version that wrote them. Before
+  // v2.8.5 these conclusions said conversation/plugin/插件; they still carry
+  // the same product identity, so history keeps re-localizing.
+  const LEGACY_PRODUCT_CONCLUSIONS = {
+    "context_compacted": ["Conversation context compacted."],
+    "reload_interrupted": [
+      "The plugin reloaded while this run was still marked in progress. It has been marked interrupted to avoid showing a stale status — run the task again to continue.",
+      "插件重新加载时发现这轮任务还标记为处理中。为了避免继续显示过期状态，已把它标记为中断；可以重新运行任务。"
+    ],
+    "error:reasoning_unsupported": ["这轮没有继续：当前 Codex 模型不支持插件请求的推理摘要参数。"]
   };
 
   const ERROR_CONCLUSIONS = {
@@ -993,7 +1004,7 @@
       return textFor(locale, '已拦截：目标属于受保护的工作区目录。', 'Blocked: target is a protected workspace directory.');
     }
     if (reason === 'unsupported_permission_kind') {
-      return textFor(locale, '已拦截：当前插件策略不允许此类工具请求。', 'Blocked: this tool type is not allowed by the plugin policy.');
+      return textFor(locale, '已拦截：当前扩展策略不允许此类工具请求。', 'Blocked: this tool type is not allowed by the extension policy.');
     }
     if (reason === 'command_unparseable' || reason === 'missing_command_line' || reason === 'conflicting_command_fields') {
       return textFor(locale, '已拦截：无法将该命令验证为单条只读命令。', 'Blocked: command could not be verified as a single read-only command.');
@@ -1317,7 +1328,7 @@
     if (getFailureReasonsModule()?.isContextLimitError(text, context.code)) {
       return {
         conclusion: textFor(locale, '本轮已停止：上下文超出模型的容量限制。', 'This run stopped because the model context limit was exceeded.'),
-        nextStep: textFor(locale, '请重试任务；如果再次超限，可使用 /compact，或新建会话并减少上下文。', 'Retry the task. If the context limit is reached again, use /compact or start a new conversation with less context.'),
+        nextStep: textFor(locale, '请重试任务；如果再次超限，可使用 /compact，或新建会话并减少上下文。', 'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'),
         failureCode: 'codex_context_limit'
       };
     }
@@ -1395,8 +1406,8 @@
     }
     if (/unsupported[_ ]parameter/i.test(text) && /reasoning\.summary|summary/i.test(text)) {
       return {
-        conclusion: textFor(locale, '这轮没有继续：当前 Codex 模型不支持插件请求的推理摘要参数。', 'This run did not continue: the selected Codex model does not support the requested reasoning summary parameter.'),
-        nextStep: textFor(locale, '请刷新扩展并重新运行；插件会按模型能力自动去掉不兼容参数。', 'Reload the extension and run again; the plugin will omit incompatible parameters based on model capability.'),
+        conclusion: textFor(locale, '这轮没有继续：当前 Codex 模型不支持扩展请求的推理摘要参数。', 'This run did not continue: the selected Codex model does not support the requested reasoning summary parameter.'),
+        nextStep: textFor(locale, '请刷新扩展并重新运行；扩展会按模型能力自动去掉不兼容参数。', 'Reload the extension and run again; it will omit incompatible parameters based on model capability.'),
         failureCode: 'native_protocol_incompatible'
       };
     }
@@ -1434,7 +1445,7 @@
           'Codex returned a result, but local post-processing of this run failed.'),
         nextStep: textFor(locale,
           '请打开技术详情查看错误。Codex 的回答仍保留在会话中。',
-          'Open Technical Details to inspect the error. Codex\'s answer is preserved in the conversation.'),
+          'Open Technical Details to inspect the error. Codex\'s answer is preserved in the session.'),
         failureCode: null  // post-processing path; the real error already attached its own structured failure
       };
     }
@@ -1467,6 +1478,13 @@
     if (Object.hasOwn(PRODUCT_CONCLUSIONS, key)) return PRODUCT_CONCLUSIONS[key][locale === 'zh' ? 1 : 0];
     const error = key.startsWith('error:') && Object.hasOwn(ERROR_CONCLUSIONS, key.slice(6)) && ERROR_CONCLUSIONS[key.slice(6)];
     return error ? translateRawErrorCopy(error.message || '', { ...error, locale }).conclusion : null;
+  }
+
+  function isLegacyProductConclusion(source, raw, options = {}) {
+    const key = source?.origin === 'product' && typeof source.key === 'string' ? source.key : '';
+    if (!key || !Object.hasOwn(LEGACY_PRODUCT_CONCLUSIONS, key) || typeof raw !== 'string' || !raw) return false;
+    const brands = Array.isArray(options.brands) && options.brands.length ? options.brands : ['codex'];
+    return LEGACY_PRODUCT_CONCLUSIONS[key].some(text => brands.some(brand => brandCopy(text, brand) === raw));
   }
 
   function translateRawError(message, context = {}) {
@@ -2552,9 +2570,11 @@
     if ((text === '同步本地 Codex workspace 中的新文件。' || text === '同步本地工作区中的新文件。')) {
       return 'Synced a new file from the local workspace.';
     }
-    if (text.includes('Codex 在本地生成了这些文件，但插件没有同步回 Overleaf')) {
+    // Earlier runs stored the 插件 wording; keep matching it.
+    if (text.includes('Codex 在本地生成了这些文件，但插件没有同步回 Overleaf') || text.includes('Codex 在本地生成了这些文件，但扩展没有同步回 Overleaf')) {
       return text
         .replace('Codex 在本地生成了这些文件，但插件没有同步回 Overleaf：', 'Codex generated these local files, but the extension did not sync them back to Overleaf:')
+        .replace('Codex 在本地生成了这些文件，但扩展没有同步回 Overleaf：', 'Codex generated these local files, but the extension did not sync them back to Overleaf:')
         .replace(/：LaTeX 构建产物，默认不写回。/g, ': LaTeX build artifact; not written back by default.')
         .replace(/：非文本文件，暂不支持自动写回。/g, ': Non-text file; automatic writeback is not supported yet.')
         .replace(/：当前类型暂不支持自动写回。/g, ': This file type is not supported for automatic writeback yet.');
@@ -2572,6 +2592,7 @@
     formatFailureBlock,
     formatIdentityEvidence,
     formatHumanReport,
+    isLegacyProductConclusion,
     mapAgentEventToActivity,
     stripEmptyHtmlCommentPlaceholders,
     translateRawError

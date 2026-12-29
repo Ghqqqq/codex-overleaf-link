@@ -103,7 +103,8 @@
     if (structured?.conclusionSource) {
       if (structured.conclusionSource.key !== 'writeback'
         && !['en', 'zh'].some(language => brands.some(candidateBrand =>
-          AgentTranscript.projectProductConclusion(structured.conclusionSource, language, undefined, '', { brand: candidateBrand }) === raw))) return raw;
+          AgentTranscript.projectProductConclusion(structured.conclusionSource, language, undefined, '', { brand: candidateBrand }) === raw))
+        && !AgentTranscript.isLegacyProductConclusion?.(structured.conclusionSource, raw, { brands })) return raw;
       return AgentTranscript.projectProductConclusion(structured.conclusionSource, locale, options.localizeCompileReason, raw, { brand }) ?? raw;
     }
     // Reload recovery predates structured conclusions but retains an explicit
@@ -113,7 +114,8 @@
       && event.failure?.code === 'native_request_failed' && event.failure.source === 'panel_reload'
       && raw === event.detail && ['en', 'zh'].some(language => brands.some(candidateBrand =>
         event.title === trForRun(language, candidateBrand, 'restoredRunStoppedTitle')
-        && raw === trForRun(language, candidateBrand, 'restoredRunStoppedDetail')))) {
+        && (raw === trForRun(language, candidateBrand, 'restoredRunStoppedDetail')
+          || AgentTranscript.isLegacyProductConclusion?.({ origin: 'product', key: 'reload_interrupted' }, raw, { brands: [candidateBrand] }))))) {
       return trForRun(locale, brand, 'restoredRunStoppedDetail');
     }
     // Legacy cancellation has a unique adjacent producer-owned lifecycle event.
@@ -147,8 +149,9 @@
     const structured = event?.detailStructured, source = structured?.conclusionSource;
     const brand = brandForRun(run);
     const brands = brand === 'antigravity' ? ['codex', 'antigravity'] : ['codex'];
-    if (typeof structured?.conclusion !== 'string' || source?.origin !== 'product' || !['en', 'zh'].some(language =>
-      brands.some(candidateBrand => AgentTranscript.projectProductConclusion(source, language, undefined, structured.conclusion, { brand: candidateBrand }) === structured.conclusion))) return null;
+    if (typeof structured?.conclusion !== 'string' || source?.origin !== 'product' || (!['en', 'zh'].some(language =>
+      brands.some(candidateBrand => AgentTranscript.projectProductConclusion(source, language, undefined, structured.conclusion, { brand: candidateBrand }) === structured.conclusion))
+      && !AgentTranscript.isLegacyProductConclusion?.(source, structured.conclusion, { brands }))) return null;
     const t = (key, values) => trForRun(locale, brand, key, values);
     const tx = (en, zh) => brandCopy(locale === 'zh' ? zh : en, brand);
     const meta = Array.isArray(structured.meta) ? structured.meta : [];
@@ -326,9 +329,11 @@
       ['Resolve the issue above, then retry.', '请处理上面的原因后重试。'],
       ['You can continue asking, or add more @context and run another check.', '可以继续追问，或加入更多 @context 后再检查。'],
       ['Review these tracked changes in Overleaf.', '请在 Overleaf 中查看这些文件的留痕修改。'],
+      ['You can continue the session, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。'],
       ['You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。'],
       ['The first queued follow-up will start next.', '接下来会自动启动队首的后续任务。'],
       ['Edit the task and run again.', '可以修改任务后重新运行。'],
+      ['Continue the session, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。'],
       ['Continue the conversation, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。'],
       ['Switch to Auto only when you want Codex to edit files.', '只有希望 Codex 修改文件时，才需要切换到自动写入。'],
       ['Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。'],
@@ -342,6 +347,8 @@
       ['If files still need to be deleted, rerun and confirm deletion separately.', '如果仍需要删除文件，请重新运行并单独确认删除。'],
       ['Expand the write result, review the skipped reasons, then retry after fixing them.', '请展开写入结果查看跳过原因，处理后可以重试。'],
       ['Adjust the task description and run again.', '可以调整任务描述后重新运行。'],
+      ['Continue the session or run the next task.', '可以继续追问，或运行下一项任务。'],
+      // Pre-v2.8.5 wording; the current pair above wins when re-localizing.
       ['Continue the conversation or run the next task.', '可以继续追问，或运行下一项任务。']
     ]
   };
@@ -396,6 +403,24 @@
           add(['en', 'zh'].map(locale => AgentTranscript.translateRawError(message, { locale }).nextStep));
         }
         add(['en', 'zh'].map(locale => AgentTranscript.translateRawError('', { locale, codexReturned: true }).nextStep));
+      }
+      // Next steps saved before v2.8.5 said conversation/plugin/插件; map each
+      // to the pair of the text that replaced it.
+      const legacyNextSteps = [
+        ['Retry the task. If the context limit is reached again, use /compact or start a new conversation with less context.',
+          'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'],
+        ['Reload the extension and run again; the plugin will omit incompatible parameters based on model capability.',
+          'Reload the extension and run again; it will omit incompatible parameters based on model capability.'],
+        ['请刷新扩展并重新运行；插件会按模型能力自动去掉不兼容参数。', '请刷新扩展并重新运行；扩展会按模型能力自动去掉不兼容参数。'],
+        ["Open Technical Details to inspect the error. Codex's answer is preserved in the conversation.",
+          "Open Technical Details to inspect the error. Codex's answer is preserved in the session."]
+      ];
+      for (const [legacy, current] of legacyNextSteps) {
+        const pair = errorNextSteps.get(current);
+        if (!pair) continue;
+        for (const text of [legacy, brandCopy(legacy, 'antigravity')]) {
+          if (!errorNextSteps.has(text)) errorNextSteps.set(text, pair);
+        }
       }
     }
     const pair = errorNextSteps.get(value);

@@ -145,7 +145,7 @@
         <div class="codex-slash-menu" data-slash-menu hidden>
           <button type="button" data-slash-command="install-skill" data-slash-command-kind="installer">
             <span data-i18n="slashInstallSkillTitle">Install skill</span>
-            <small data-i18n="slashInstallSkillSubtitle">Add a Codex Overleaf skill under this plugin.</small>
+            <small data-i18n="slashInstallSkillSubtitle">Use the Codex skill installer with natural language.</small>
           </button>
         </div>
         <div class="codex-context-tray" data-context-tray hidden>

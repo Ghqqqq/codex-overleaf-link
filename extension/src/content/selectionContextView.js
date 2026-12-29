@@ -200,8 +200,8 @@
         .forEach((name, index) => toolbar.style.setProperty(name, computed?.getPropertyValue(name).trim() || colors[index]));
       if (computed?.fontFamily) toolbar.style.fontFamily = computed.fontFamily;
       toolbar.setAttribute('aria-label', tx('Selected text actions', '选区操作'));
-      toolbar.querySelector('[data-selection-action="reference"]').textContent = tx('Add to Chat', '加入对话');
-      toolbar.querySelector('[data-selection-action="edit"]').textContent = tx('Edit Selection', '仅编辑此处');
+      toolbar.querySelector('[data-selection-action="reference"]').textContent = tx('Add to session', '添加到会话');
+      toolbar.querySelector('[data-selection-action="edit"]').textContent = tx('Edit selection', '仅编辑此处');
       toolbar.querySelector('[data-selection-action="polish"]').textContent = tx('Polish', '润色');
       toolbar.querySelector('[data-selection-action="shorten"]').textContent = tx('Shorten', '精简');
       toolbar.querySelector('[data-selection-action="translate"]').textContent = tx('Translate', '翻译');

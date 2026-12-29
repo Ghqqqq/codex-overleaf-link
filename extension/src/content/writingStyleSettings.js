@@ -590,7 +590,7 @@
       const content = document.createDocumentFragment();
       const top = node('div', 'ws2-heading');
       const copy = node('div', 'ws2-heading-copy');
-      const title = node('label', 'ws2-title', tx('Write in My Style', '沿用写作风格'));
+      const title = node('label', 'ws2-title', tx('Write in my style', '沿用写作风格'));
       title.htmlFor = 'codex-writing-style-enabled';
       title.append(node('span', 'ws2-beta', tx('Experimental', '实验性')));
       copy.append(title, node('p', 'ws2-description', tx(

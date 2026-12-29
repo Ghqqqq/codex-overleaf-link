@@ -69,8 +69,8 @@
       ? current.runs || [] : session.runs || []).map(run => run?.id).filter(Boolean));
     const counts = settingsScope === 'account'
       ? tx('Saved history across projects in this browser', '当前浏览器中跨项目保存的历史')
-      : tx(sessions.length + ' loaded conversations · ' + runIds.size + ' runs in this project',
-        '本项目已加载 ' + sessions.length + ' 个对话 · ' + runIds.size + ' 轮运行');
+      : tx(sessions.length + ' loaded sessions · ' + runIds.size + ' runs in this project',
+        '本项目已加载 ' + sessions.length + ' 个会话 · ' + runIds.size + ' 轮运行');
     node.removeAttribute?.('data-i18n');
     node.textContent = counts;
     estimateNode.removeAttribute?.('data-i18n');
@@ -91,7 +91,7 @@
       const mb = usage / (1024 * 1024);
       const size = usage === 0 ? '0 KB' : mb >= 1 ? mb.toFixed(1) + ' MB' : Math.max(1, Math.round(usage / 1024)) + ' KB';
       showEstimate(tx('Site total ~' + size + ' (includes Overleaf data; not extension-only usage).',
-        '本站点总占用约 ' + size + '，包含 Overleaf 数据，并非插件单独占用。'));
+        '本站点总占用约 ' + size + '，包含 Overleaf 数据，并非扩展单独占用。'));
     }).catch(() => showEstimate(tx('Site storage estimate unavailable.', '暂无法估算站点容量。')))
       .finally(() => clearTimeout(timer));
   }
@@ -143,11 +143,11 @@
     const confirmed = await showPluginConfirm({
       title: tx('Clear local history?', '清理本地历史？'),
       message: !scope.accountScopeId ? tx(
-        'This permanently removes only legacy conversations with no associated account. The account could not be verified, so account-scoped shared history, saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer will be kept. Overleaf files are unchanged. Removed history cannot be recovered.',
+        'This permanently removes only legacy sessions with no associated account. The account could not be verified, so account-scoped shared history, saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer will be kept. Overleaf files are unchanged. Removed history cannot be recovered.',
         '仅永久清理未关联账号的旧版会话。因无法确认当前账号，将保留账号关联的共享历史、已保存的附件草稿、审计日志、其他本站记录、最近项目名称和本机代理历史。Overleaf 文件保持不变。清理后的历史无法恢复。'
       ) : tx(
-        'This permanently removes saved conversations, run and change records, undo data, recent projects for ALL projects in this browser, and the plugin\'s local Codex and Antigravity session history on this computer. Overleaf project files are not deleted or reverted. Sign-in, keys, project settings, rules, and writing styles are kept. Removed history cannot be recovered.',
-        '将永久清理当前浏览器中所有项目的对话、运行与修改记录、撤销数据、最近项目，以及插件在本机保存的 Codex 与 Antigravity 会话历史。Overleaf 项目文件不会被删除或还原；登录状态、密钥、项目设置、规则与写作风格均会保留。清理后的历史无法恢复。'
+        'This permanently removes saved sessions, run and change records, undo data, recent projects for ALL projects in this browser, and the extension\'s local Codex and Antigravity session history on this computer. Overleaf project files are not deleted or reverted. Sign-in, keys, project settings, rules, and writing styles are kept. Removed history cannot be recovered.',
+        '将永久清理当前浏览器中所有项目的会话、运行与修改记录、撤销数据、最近项目，以及扩展在本机保存的 Codex 与 Antigravity 会话历史。Overleaf 项目文件不会被删除或还原；登录状态、密钥、项目设置、规则与写作风格均会保留。清理后的历史无法恢复。'
       ),
       confirmLabel: tx('Clear local history', '清理本地历史'),
       destructive: true
@@ -252,7 +252,7 @@
     void renderAuditHistoryPanel();
     if (!scope.accountScopeId) {
       showPluginToast(tx(
-        'Only legacy conversations with no associated account were cleared. Account-scoped shared history could not be cleared because the account was unavailable. Saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer were kept.',
+        'Only legacy sessions with no associated account were cleared. Account-scoped shared history could not be cleared because the account was unavailable. Saved attachment drafts, audit logs, other site records, recent project names and agent history on this computer were kept.',
         '仅清理了未关联账号的旧版会话。因无法确认账号，未能清理账号关联的共享历史。已保存的附件草稿、审计日志、其他本站记录、最近项目名称和本机代理历史均已保留。'
       ), { status: 'warning', sticky: true });
     } else if (nativeUnreachable) {

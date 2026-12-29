@@ -2733,7 +2733,7 @@
               await StorageDb.putRecord('sessions', record, { adopt: false });
             }
           }
-          appendRunEvent({ title: tx('Creating a new Codex conversation thread.', '正在新建 Codex 会话线程。'), status: 'running' });
+          appendRunEvent({ title: tx('Creating a new Codex thread.', '正在新建 Codex 会话线程。'), status: 'running' });
           response = await sendTrackedCodexRun(buildCodexRunParams({
               task,
               project,
@@ -5773,7 +5773,7 @@
     const notes = result.notes?.trim() || '';
     if (notes) {
       appendRunEvent({
-        title: tx('Codex Summary', 'Codex 总结'),
+        title: tx('Codex summary', 'Codex 总结'),
         status: 'completed',
         detail: notes
       });
@@ -5798,7 +5798,7 @@
         mode,
         operations: [],
         applyResults: [],
-        nextStep: tx('Continue the conversation, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。')
+        nextStep: tx('Continue the session, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。')
       });
       return { status: tr('modeAsk'), summaryLine };
     }
@@ -9307,7 +9307,7 @@
     if (input.status === 'blocked' || input.status === 'failed') {
       return tx('Fix the reason above, then retry.', '请处理上面的原因后重试。');
     }
-    return tx('Continue the conversation or run the next task.', '可以继续追问，或运行下一项任务。');
+    return tx('Continue the session or run the next task.', '可以继续追问，或运行下一项任务。');
   }
 
   /**

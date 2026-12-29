@@ -41,7 +41,7 @@
     'Built-in Codex', 'Codex CLI', 'Codex-only',
     // The Native environment check (`environment.codex`) reports the local
     // Codex CLI, which stays required while Antigravity is selected.
-    'Codex Unavailable', 'Codex 不可用', 'Local Codex was not found', 'local Codex was not found', '没有找到本机 Codex',
+    'Codex Unavailable', 'Codex unavailable', 'Codex 不可用', 'Local Codex was not found', 'local Codex was not found', '没有找到本机 Codex',
     'Local Codex can run', '本机 Codex 可以运行', 'Local Codex is not ready', '本机 Codex 还不能执行',
     'Codex is available, but compile tools', 'Codex 可用，但编译工具',
     'Codex is connected and local LaTeX', 'Codex 已连接，本机 LaTeX',
