@@ -17,12 +17,12 @@ const MAX_LITERAL_DEPTH = 64;
 const OVERSIZED_ERROR = 'The provider returned an oversized error response.';
 // Match a label only at a fragment boundary. HTTP reason phrases (including
 // their last two words for longer phrases) and status codes are prose.
-const FRAGMENT_LABEL = /(?<=((?:[\w-]+[ \t]+)?[\w-]+\s*[:=]\s*))/y;
+const FRAGMENT_LABEL = /(?<=((?:[\w-]+[ \t]+)?[\w-]+(?:[ \t]*\([^()\r\n]*\))?\s*[:=]\s*))/y;
 const STATUS_PHRASES = new Set(Object.values(STATUS_CODES).map(phrase => phrase.toLowerCase()));
 const STATUS_LABELS = new Set([...STATUS_PHRASES].map(phrase => phrase.split(' ').slice(-2).join(' ')));
 const BRACKETED_PROSE = /\[\s*(?:\d+|\d{4}-\d\d-\d\d(?:[ T][\d:.+Z-]+)?|provider_\w+|codex_context_limit|redacted)\s*\]/iy;
 const ARRAY_OPEN = /\[\s*(?=["[{\d\]-]|true|false|null)/y;
-const ARRAY_TRAILER = /^[\s.,;:!?]*$/;
+const FRAGMENT_TRAILER = /^[\s.,;:!?]*$/;
 const OBJECT_OPEN = /\{\s*["}]/y;
 const LITERAL_PREFIX = /[\s[({]*/y;
 const BARE_KEY = /(?<=[_\p{ID_Start}]\p{ID_Continue}*\s*)[:=]/uy;
@@ -51,15 +51,15 @@ function fragmentStart(text, at) {
   FRAGMENT_LABEL.lastIndex = at;
   const label = FRAGMENT_LABEL.exec(text)?.[1];
   if (!label) return at;
-  if (label.includes(':')) {
+  if (label.includes(':') && !label.includes('(')) {
     const words = label.slice(0, label.indexOf(':')).trim().toLowerCase().replace(/[ \t]+/g, ' ');
     if (/\b(?:error|\d{3})$/.test(words) || STATUS_LABELS.has(words.replace(/^\d{3} /, ''))) return at;
   }
   return at - label.length;
 }
 
-// A label only sees the end of an HTTP phrase. For an array the entire
-// prefix must be status wording, never an example ending in a status.
+// A label only sees the end of an HTTP phrase. For ambiguous fragments
+// the entire prefix must be status wording, never an example ending in a status.
 function isStatusPrefix(prefix) {
   const words = prefix.toLowerCase().replace(/\s+/g, ' ').replace(/ ?[:-]$/, '');
   const status = /^(?:(?:http(?:\/[\d.]+)? |error code: ?)?\d{3}|\[ ?\d{3} ?\])(?: (.+))?$/.exec(words);
@@ -243,11 +243,15 @@ function scanDiagnosticText(text, truncated = false) {
   let inlineCut = text.length;
   let depth = 0;
   let quoted = false;
-  function arrayEnvelope(items, start, end) {
-    if (truncated || !items.length) return;
+  function standaloneEnvelope(value, start, end) {
     const prefix = text.slice(0, start).trim();
-    if (!prefix && !text.slice(end).trim() && isErrorEnvelope(items[0])) return items[0];
-    if ((!prefix || isStatusPrefix(prefix)) && items.every(isDiagnosticEnvelope)) return items[0];
+    if (prefix && !isStatusPrefix(prefix)) return;
+    if (!Array.isArray(value)) return isDiagnosticEnvelope(value) ? value : undefined;
+    if (truncated || !value.length) return;
+    // Only a standalone array can carry provider-specific metadata. Every
+    // item must be an envelope even though only the first supplies evidence.
+    const whole = !prefix && !text.slice(end).trim();
+    if (value.every(item => (whole && isErrorEnvelope(item)) || isDiagnosticEnvelope(item))) return value[0];
   }
   function literalKind(at) {
     // A Python validation list can start with several opening delimiters.
@@ -311,10 +315,10 @@ function scanDiagnosticText(text, truncated = false) {
       // for every copy of the same malformed fragment in a diagnostic.
       if (whole || (candidate !== rejected && (python || ENVELOPE_FIELD.test(candidate)))) {
         const body = python ? pythonEnvelope(candidate) : parseFragment(candidate);
-        if (body && (whole || isErrorEnvelope(body) || isDiagnosticEnvelope(body))) return { body, start: i, hidden };
-        if (python && !lastEnd && Array.isArray(body) && ARRAY_TRAILER.test(text.slice(end))) {
-          const first = arrayEnvelope(body, i, end);
-          if (first) return { body: first, start: i };
+        if (body && (whole || isErrorEnvelope(body))) return { body, start: i, hidden };
+        if (body && !lastEnd && (end < 0 || FRAGMENT_TRAILER.test(text.slice(end)))) {
+          const envelope = standaloneEnvelope(body, i, end);
+          if (envelope) return { body: envelope, start: i };
         }
         rejected = candidate;
       }
@@ -324,12 +328,12 @@ function scanDiagnosticText(text, truncated = false) {
     if (end < 0) break;
     i = end - 1;
   }
-  if (arrayEnd > arrayStart && ARRAY_TRAILER.test(text.slice(arrayEnd))) {
+  if (arrayEnd > arrayStart && FRAGMENT_TRAILER.test(text.slice(arrayEnd))) {
     const items = parseFragment(text.slice(arrayStart, arrayEnd));
     // Gemini wraps its error in a top-level array. A trailing example or
     // request dump remains excluded, even if it also contains an error.
     if (Array.isArray(items)) {
-      const body = arrayEnvelope(items, arrayStart, arrayEnd);
+      const body = standaloneEnvelope(items, arrayStart, arrayEnd);
       if (body) return { body, start: arrayStart };
       exclude(arrayStart, arrayEnd);
     }
@@ -346,7 +350,8 @@ function scanDiagnosticText(text, truncated = false) {
 function diagnosticMessage(body) {
   const error = body.error || body.errors?.[0] || body;
   const detail = Array.isArray(error.detail) ? error.detail[0]?.msg : error.detail;
-  return [error.message, body.message, error, detail, error.description, body.description, error.type, error.code, error.status]
+  const description = value => typeof value.description === 'string' && isDiagnosticEnvelope(value) && value.description;
+  return [error.message, body.message, error, detail, description(error), description(body), error.type, error.code, error.status]
     .find(item => typeof item === 'string' && item.trim());
 }
 

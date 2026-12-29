@@ -43,6 +43,21 @@ const corpus = [
     body: 'HTTP 429: ' + JSON.stringify({ message: 'Retry later. ' + apiKey }) },
   { name: 'status-prefixed request data', status: 429, code: rate, cliCode: rate, reason: 'HTTP 429:',
     body: 'HTTP 429: {"message":"private-draft quota","model":"m","input":"x"}' },
+  { name: 'context followed by a qualified request label', status: 400, code: context, reason: overflow,
+    body: overflow + ' Request body (truncated): {"message":"private-draft"}' },
+  { name: 'context followed by a qualified headers label', status: 400, code: context, reason: 'HTTP 400: ' + overflow,
+    body: 'HTTP 400: ' + overflow + ' headers (redacted)=' + JSON.stringify({ error: { message: 'private-draft ' + apiKey } }) },
+  { name: 'throttling followed by an example status', status: 429, code: rate, cliCode: rate,
+    reason: 'HTTP 429: Too many requests. see 400:',
+    body: 'HTTP 429: Too many requests. see 400: {"message":"Insufficient quota."}' },
+  { name: 'validation followed by example prose', status: 429, code: rate, cliCode: rate, reason: 'HTTP 429:',
+    body: 'HTTP 429: {"detail":[{"msg":"private-draft quota"}]} is an example.' },
+  { name: 'request description', status: 429, code: rate, cliCode: 'provider_response_invalid', reason: '',
+    body: '{"description":"private-draft","model":"m","input":"x"}' },
+  { name: 'mixed Python array', status: 429, code: rate, cliCode: 'provider_response_invalid', reason: '',
+    body: "[{'error':{'message':'private-draft quota'}},{'input':'x'}]" },
+  { name: 'mixed JSON array', status: 429, code: rate, cliCode: 'provider_response_invalid', reason: '',
+    body: '[{"error":{"message":"private-draft quota"}},{"input":"x"}]' },
   { name: 'FastAPI model detail', status: 400, body: { detail: 'Model not found' }, reason: 'Model not found' },
   { name: 'FastAPI throttling detail', status: 422, body: { detail: throttled }, reason: throttled },
   { name: 'FastAPI validation list', status: 422, body: { detail: [validation] }, reason: validation.msg },
@@ -127,11 +142,13 @@ for (const { name, status, body, reason = body, code, cliCode } of corpus) {
         assert.equal(connectionTest.failure.classification?.code, code, wireApi);
         assert.equal(connectionTest.failure.reason, reason, wireApi);
         assert.equal(error.code, typed ? 'context_length_exceeded' : 'provider_upstream_error', wireApi);
-        assert.equal(error.message, code && !typed ? '[' + code + '] ' + reason : reason, wireApi);
+        const expected = reason || failure.classification.fallback;
+        assert.equal(error.message, code && !typed ? '[' + code + '] ' + expected : expected, wireApi);
         if (wireApi === 'chat' && (typed || cliCode)) {
           const cli = classifyProviderFailure(source, 1, [apiKey]);
           assert.equal(cli.code, cliCode || context);
-          assert.equal(cli.message, reason);
+          if (reason) assert.equal(cli.message, reason);
+          else assert.doesNotMatch(cli.message, /private-draft|quota/);
           const streamed = await exchange(new Response(source, { status }), true);
           assert.equal(streamed.code, error.code);
           assert.equal(streamed.message, error.message);
@@ -143,7 +160,8 @@ for (const { name, status, body, reason = body, code, cliCode } of corpus) {
         const envelope = wireApi === 'responses' ? { status: 'failed', error: detail }
           : wireApi === 'anthropic' ? { type: 'error', error: detail } : { error: detail };
         const protocolError = await exchange(Response.json(envelope));
-        assert.equal(protocolError.message, reason, wireApi + ' HTTP 200');
+        if (reason) assert.equal(protocolError.message, reason, wireApi + ' HTTP 200');
+        else assert.doesNotMatch(protocolError.message, /private-draft|quota/, wireApi + ' HTTP 200');
         if (wireApi === 'chat') {
           assert.equal(protocolError.code, typed ? 'context_length_exceeded' : 'provider_upstream_error');
         }
