@@ -100,6 +100,11 @@
         return;
       }
       if (!change.projectId || change.projectId === scope.projectId) {
+        // A local draft can postpone full refresh. Terminal evidence for a
+        // displayed owner-loss notice does not need to replace the draft.
+        options.refreshObservedRun?.(scope).then(changed => {
+          if (changed && !stopped && sameScope(scope, getScope())) options.renderObservedRun?.();
+        }).catch(() => {});
         retryCount = 0; pending = true; schedule();
       }
     });

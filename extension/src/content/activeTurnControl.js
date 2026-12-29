@@ -42,6 +42,10 @@
 
   function create(options = {}) {
     const runtime = options.chrome?.runtime;
+    const openedAt = Date.now();
+    const observerRuns = new Set();
+    const observedLosses = new Map();
+    const runKey = (account, project, session, run) => JSON.stringify([account, project, session, run]);
     let port = null;
     let binding = null;
     let reconnectTimer = null;
@@ -63,7 +67,9 @@
         nextPort.onMessage?.addListener?.(message => {
           if (port !== nextPort || message?.type !== 'bound' || !bindingWaiter || !binding) return;
           if (['requestId', 'projectKey', 'clientRunId', 'sessionId'].every(key => message[key] === binding[key])
-            && message.browserOnly === true && message.ownerToken === binding.ownerToken) bindingWaiter(message.ok !== false);
+            && message.browserOnly === true && message.ownerToken === binding.ownerToken) {
+            bindingWaiter(message.ok !== false);
+          }
         });
         nextPort.onDisconnect?.addListener?.(() => {
           if (port === nextPort) {
@@ -89,21 +95,22 @@
       }
     }
 
-    function bind(value = {}) {
+    function bind(value = {}, deferPost = false) {
       bindingWaiter?.(false);
       binding = {
         requestId: String(value.requestId || ''),
+        accountScopeId: String(value.accountScopeId || options.getAccountScopeId?.() || ''),
         projectKey: String(value.projectKey || ''),
         clientRunId: String(value.clientRunId || ''),
         sessionId: String(value.sessionId || ''),
         ...(value.browserOnly === true ? { browserOnly: true, ownerToken: String(value.ownerToken || `browser-${++bindingSequence}`) } : {})
       };
       connect();
-      postBinding('bind', binding);
+      if (!deferPost) postBinding('bind', binding);
     }
 
     async function bindBrowserRun(value) {
-      bind({ ...value, browserOnly: true });
+      bind({ ...value, browserOnly: true }, true);
       if (destroyed || !port) return false;
       return new Promise(resolve => {
         const timeout = setTimeout(() => complete(false), 5000);
@@ -117,24 +124,123 @@
       });
     }
 
-    function release(requestId, ownerToken) {
+    async function boundedRead(operation) {
+      let timer;
+      try {
+        return await Promise.race([operation, new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })]);
+      } catch (_error) { return null; }
+      finally { clearTimeout(timer); }
+    }
+
+    async function prepareRetry() {
+      if (!binding || binding.browserOnly) return false;
+      const result = await boundedRead(runtime.sendMessage({ ...binding, type: 'codex-overleaf/run-journal/prepare-retry' }));
+      return result?.ok === true;
+    }
+
+    function release(requestId, ownerToken, pendingRecovery = false) {
       if (!binding || (requestId && binding.requestId !== requestId)
         || (ownerToken && ownerToken !== binding.ownerToken)) {
         return;
       }
       bindingWaiter?.(false);
-      postBinding('release', binding);
+      const released = binding, connection = port;
       binding = null;
+      if (!pendingRecovery) return postBinding('release', released);
+      observerRuns.add(runKey(released.accountScopeId, released.projectKey, released.sessionId, released.clientRunId));
+      // Do not promise reload recovery until storage.session accepted the
+      // terminal snapshot including its pending marker.
+      let receive;
+      const receipt = new Promise(resolve => {
+        receive = message => {
+          if (message?.type !== 'retained' || message.requestId !== requestId) return;
+          resolve(message.ok === true);
+          if (message.evicted) options.onEvicted?.(released.accountScopeId, released.projectKey);
+        };
+        connection?.onMessage?.addListener(receive);
+        postBinding('release', { ...released, pendingRecovery: true });
+      });
+      return boundedRead(receipt).finally(() => connection?.onMessage?.removeListener?.(receive));
     }
 
-    async function listJournals(projectKey) {
+    // Project only a display copy. A stale observer has no authority to
+    // settle the shared run or to replay its journal on a scheduled recheck.
+    function observedOwnerChange(message, sender, { accountScopeId, projectId, session, liveRun, statusText }) {
+      const returned = message?.type === 'codex-overleaf/run-journal/owner-returned';
+      if ((!returned && message?.type !== 'codex-overleaf/run-journal/owner-lost') || !runtime?.id
+        || sender?.id !== runtime.id || sender.tab || !accountScopeId || !projectId || !session?.id
+        || message.accountScopeId !== accountScopeId || message.projectId !== projectId
+        || message.sessionId !== session.id || !message.runId
+        || (session.accountScopeId && session.accountScopeId !== accountScopeId)
+        || (session.projectId && session.projectId !== projectId)
+        || (liveRun?.recordId === message.runId && liveRun.sessionId === session.id)
+        || (binding?.clientRunId === message.runId && binding.sessionId === session.id)) return null;
+      const run = session.runs?.find(item => item.id === message.runId);
+      const key = runKey(accountScopeId, projectId, session.id, message.runId);
+      if (observedLosses.get(key)) return null; // Late notifications cannot undo terminal evidence.
+      if (returned) {
+        observerRuns.add(key);
+        return observedLosses.delete(key) && run?.status === 'running' ? run : null;
+      }
+      // A late broadcast may reach a fresh document opened during the
+      // disconnect grace. Inventory determines journal eligibility separately.
+      observedLosses.set(key, null);
+      return run && displayRun(run, key, projectId, accountScopeId, statusText);
+    }
+
+    function displayRun(run, key, projectId, accountScopeId, statusText) {
+      if (!observedLosses.has(key) || run.forkSnapshot || (run.runProjectId && run.runProjectId !== projectId)
+        || (run.runAccountScopeId && run.runAccountScopeId !== accountScopeId)) return null;
+      if (run.status === 'running') return observedLosses.get(key)
+        || { ...run, status: 'interrupted', statusText, retryingWriteback: false };
+      if (run.status !== 'pending') observedLosses.delete(key);
+      return null;
+    }
+
+    // A draft can defer full hydration indefinitely. Read just the affected
+    // session without adopting its baseline, and update the display copy only.
+    async function refreshObservedRun({ accountScopeId, projectId }, session, read) {
+      const key = run => runKey(accountScopeId, projectId, session?.id, run.id);
+      const watching = session?.runs?.filter(run => run.status === 'running' && !observedLosses.get(key(run))
+        && (observedLosses.has(key(run)) || observerRuns.has(key(run))));
+      if (!watching?.length) return false;
+      const stored = await boundedRead(read(session.id));
+      if (!stored || stored.id !== session.id || stored.accountScopeId !== accountScopeId || stored.projectId !== projectId) return false;
+      let changed = false;
+      for (const run of watching) {
+        const terminal = stored.runs?.find(item => item.id === run.id && !item.forkSnapshot
+          && item.runProjectId === projectId && item.startedAt === run.startedAt && item.finishedAt
+          && !['running', 'pending'].includes(item.status));
+        if (terminal && !observedLosses.get(key(run))) {
+          observedLosses.set(key(run), terminal);
+          changed = true;
+        }
+      }
+      return changed;
+    }
+
+    // Render from the scoped override on every redraw. Draft and review
+    // writers must continue to see the unmodified shared record.
+    function timelineState(state, account, project, statusText) {
+      if (!observedLosses.size || !state?.runs?.length) return state;
+      return { ...state, runs: state.runs.map(run =>
+        displayRun(run, runKey(account, project, state.activeSessionId, run.id), project, account, statusText) || run) };
+    }
+
+    async function listJournals(projectKey, accountScopeId) {
       if (typeof runtime?.sendMessage !== 'function') {
         return [];
       }
       const response = await runtime.sendMessage({
         type: 'codex-overleaf/run-journal/list',
-        projectKey: String(projectKey || '')
+        projectKey: String(projectKey || ''), accountScopeId
       });
+      if (response?.evicted) options.onEvicted?.(accountScopeId, projectKey);
+      // Capture live owners even before the shared card has hydrated. A
+      // scheduled recheck of this document never promotes it to recovery.
+      if (response?.ok) for (const owner of response.owners || []) {
+        observerRuns.add(runKey(accountScopeId, projectKey, owner.sessionId, owner.clientRunId));
+      }
       return response?.ok && Array.isArray(response.journals) ? response.journals : [];
     }
 
@@ -188,6 +294,9 @@
       const requestIdFor = (session, record) => record.nativeRequestId || getStartupRequestId(session.id, record.id);
       const eligible = (session, record) => record.status === 'running' && session.id && record.id
         && !options.isLiveRun?.(record, session)
+        && !observerRuns.has(runKey(options.accountScopeId, projectKey, session.id, record.id))
+        && !observedLosses.has(runKey(options.accountScopeId, projectKey, session.id, record.id))
+        && !(options.requireOwnerLost && Date.parse(record.startedAt) > openedAt)
         && (!session.projectId || session.projectId === projectKey)
         && (!options.accountScopeId || !session.accountScopeId || session.accountScopeId === options.accountScopeId)
         && (!record.runProjectId || record.runProjectId === projectKey);
@@ -198,7 +307,8 @@
           if (!Number.isFinite(started)) continue;
           const remaining = started + (options.orphanGraceMs ?? 60000) - now;
           if (remaining > 0) { recheckAfterMs = Math.min(recheckAfterMs, remaining); continue; }
-          owners.push({ requestId: requestIdFor(session, record), projectKey, clientRunId: record.id, sessionId: session.id,
+          owners.push({ requestId: requestIdFor(session, record), projectKey, accountScopeId: options.accountScopeId,
+            clientRunId: record.id, sessionId: session.id,
             ...(!record.nativeRequestId ? { preDispatch: true } : {}) });
         }
       }
@@ -328,8 +438,18 @@
       const projectKey = String(options.projectKey || '');
       const result = { changed: false, acknowledgeIds: [], recoveredRuns: [], queueMutations: [], recheckAfterMs: null };
       if (!projectKey || !isCurrent()) return result;
-      const journals = await listJournals(projectKey).catch(() => []);
+      const journals = await listJournals(projectKey, options.accountScopeId).catch(() => []);
       if (!isCurrent()) return result;
+      for (const journal of journals) {
+        if (!journal?.ownerLost || (journal.accountScopeId && journal.accountScopeId !== options.accountScopeId)
+          || (journal.projectKey && journal.projectKey !== projectKey)) continue;
+        const key = runKey(options.accountScopeId, projectKey, journal.sessionId, journal.clientRunId);
+        if ((journal.ownerLostAt || Date.parse(journal.updatedAt)) > openedAt) observerRuns.add(key);
+        if (observerRuns.has(key) && !journal.pendingRecovery && !observedLosses.has(key)) {
+          observedLosses.set(key, null);
+          result.displayChanged = true;
+        }
+      }
       const settleOrphans = await readOrphanedRuns(projectKey, options, result, isCurrent);
       if (!isCurrent()) return result;
       const queueRecovery = options.requireOwnerLost && await readQueueOwners(projectKey, options, result, isCurrent);
@@ -367,9 +487,13 @@
           if (change.runs.size && session.runs) {
             const restored = session.runs.map(run => change.runs.has(run.id) && run.status === 'interrupted'
               && !options.isLiveRun?.(run, session) ? change.runs.get(run.id) : run).filter(Boolean);
-            session.runs.splice(0, session.runs.length, ...[...(change.pruned || []), ...restored].slice(-20));
+            session.runs.splice(0, session.runs.length, ...restored);
             if (session.codexThreadId === change.appliedThreadId) session.codexThreadId = change.threadId;
             if (session.contextUsage?.observedAt === change.appliedUsageAt) session.contextUsage = change.contextUsage;
+            // Panel normalization can replace the array while a save awaits I/O.
+            if (change.appliedHistory && JSON.stringify(session.history) === JSON.stringify(change.appliedHistory)) {
+              session.history = change.history;
+            }
           }
           if (session.updatedAt === change.updatedAt && session.task === change.task) session.updatedAt = change.previous;
         }
@@ -384,6 +508,11 @@
         if (options.requireOwnerLost === true && journal.ownerLost !== true) {
           continue;
         }
+        // A conflict requires fresh hydration. A tab already open before
+        // the release may still have a stale draft or unsaved terminal run.
+        if ((journal.accountScopeId && journal.accountScopeId !== options.accountScopeId)
+          || (journal.projectKey && journal.projectKey !== projectKey)
+          || observerRuns.has(runKey(options.accountScopeId, projectKey, journal.sessionId, journal.clientRunId))) continue;
         const session = options.findSession?.(journal.sessionId);
         if (!session || (session.projectId && session.projectId !== projectKey)
           || (options.accountScopeId && session.accountScopeId && session.accountScopeId !== options.accountScopeId)) {
@@ -394,18 +523,37 @@
         if (!record || options.isLiveRun?.(record, session)) {
           continue;
         }
-        if (record.runProjectId && record.runProjectId !== projectKey) continue;
-        if (options.requireOwnerLost && existing && !['running', 'pending'].includes(record.status)) {
-          acknowledgeIds.push(journal.requestId);
+        if (record.forkSnapshot || (record.runProjectId && record.runProjectId !== projectKey)
+          || (record.runAccountScopeId && record.runAccountScopeId !== options.accountScopeId)) continue;
+        const replaced = record.nativeRequestId && record.nativeRequestId !== journal.requestId;
+        if (replaced && (!Array.isArray(journal.supersedes) || !journal.supersedes.includes(record.nativeRequestId)
+          || journal.accountScopeId !== options.accountScopeId || journal.projectKey !== projectKey)) continue;
+        const rawAnswer = journal.ownerLost && journal.final?.ok && journal.final.assistantMessage;
+        const answer = rawAnswer && (options.projectAnswer?.(rawAnswer) ?? rawAnswer);
+        const truncated = journal.final?.answerTruncated === true;
+        if (truncated) options.onTruncated?.(record.id);
+        // An orphan decision proves only that the owner was absent. A later
+        // scoped terminal answer can still replace the reload placeholder.
+        const orphanAnswer = record.status === 'interrupted' && record.interruptedDraft?.reason === 'extension_reloaded'
+          && journal.terminal && answer && journal.accountScopeId === options.accountScopeId && journal.projectKey === projectKey;
+        if (options.requireOwnerLost && existing && !orphanAnswer && !['running', 'pending'].includes(record.status)) {
+          if (answer && !record.events?.some(event => event.detailStructured?.conclusion === answer
+            || (event.streamRole === 'assistant' && event.title === answer))) continue;
+          if (!truncated) acknowledgeIds.push(journal.requestId);
+          continue;
+        }
+        if (!existing && session.runs?.length >= 20) {
+          options.onHistoryFull?.(record.id);
           continue;
         }
         const change = touch(session, record.id);
         if (!existing) {
           session.runs ||= [];
-          if (session.runs.length >= 20) (change.pruned ||= []).push(session.runs.shift());
           session.runs.push(record);
         }
         if (!record.runProjectId) record.runProjectId = projectKey;
+        if (replaced) record.nativeEventSeq = 0;
+        if (journal.requestId) record.nativeRequestId = journal.requestId;
         if (journal.operation === 'compact') {
           record.operation = 'compact';
           if (!record.codexThreadId) record.codexThreadId = String(journal.threadId || '');
@@ -419,6 +567,7 @@
         }
         const reloadReports = (record.events || []).filter(event => event?.failure?.source === 'panel_reload');
         record.events = (record.events || []).filter(event => event?.failure?.source !== 'panel_reload');
+        const replaceThread = journal.failedThreadId && session.codexThreadId === journal.failedThreadId;
         const lastSequence = Number(record.nativeEventSeq || 0);
         for (const entry of Array.isArray(journal.events) ? journal.events : []) {
           const sequence = Number(entry?.sequence || 0);
@@ -427,7 +576,9 @@
           }
           const raw = entry?.event || {};
           if (raw.type === 'codex.turn.bound') {
-            session.codexThreadId = String(raw.detail?.threadId || session.codexThreadId || '');
+            if (!journal.failedThreadId && (!journal.pendingRecovery || !session.codexThreadId)) {
+              session.codexThreadId = String(raw.detail?.threadId || session.codexThreadId || '');
+            }
             record.codexThreadId = String(raw.detail?.threadId || record.codexThreadId || '');
             record.codexTurnId = String(raw.detail?.turnId || record.codexTurnId || '');
             record.nativeEventSeq = sequence;
@@ -446,15 +597,40 @@
           }
           record.nativeEventSeq = sequence;
         }
-        if (reloadReports.length) {
+        if (journal.failedThreadId) {
+          record.codexThreadId = journal.final?.threadId || (record.codexThreadId !== journal.failedThreadId && record.codexThreadId) || '';
+          if (replaceThread) session.codexThreadId = record.codexThreadId;
+        }
+        let recoveredAnswer;
+        if (answer && options.recoverAnswer) {
+          // Native completion proves the answer, not the outcome of any page
+          // writes. Retain the interrupted state and restore the answer once.
+          const recovered = options.recoverAnswer(session, record, answer, journal.updatedAt);
+          // The completed stream collapses whitespace. Compare that projection
+          // only for deduplication and keep the original Markdown in the report.
+          const conclusion = recovered.report.detailStructured.conclusion;
+          recoveredAnswer = conclusion;
+          const streamText = conclusion.replace(/\s+/g, ' ').trim();
+          record.events = record.events.filter(event => {
+            if (event.streamRole !== 'assistant') return true;
+            const text = event.title?.replace(/\s+/g, ' ').trim();
+            return text !== streamText && !(truncated && streamText.endsWith('…')
+              && text?.startsWith(streamText.slice(0, -1)));
+          });
+          if (!record.events.some(event => event.kind === 'report' && event.detailStructured?.conclusion === conclusion)) {
+            record.events = [...record.events, recovered.report].slice(-(options.maxEvents || 300));
+          }
+          if (!change.appliedHistory) change.history = session.history;
+          change.appliedHistory = session.history = recovered.history;
+        } else if (reloadReports.length) {
           record.events = [...(record.events || []), ...reloadReports].slice(-(options.maxEvents || 300));
         }
-        if (record.status === 'running' || record.status === 'interrupted') {
+        if (record.status === 'running' || record.status === 'interrupted' || (journal.pendingRecovery && record.status === 'pending')) {
           record.status = 'interrupted';
           record.finishedAt = journal.updatedAt || new Date().toISOString();
           record.interruptedDraft = {
             requestId: journal.requestId,
-            threadId: session.codexThreadId || '',
+            threadId: journal.failedThreadId ? record.codexThreadId : session.codexThreadId || '',
             turnId: record.codexTurnId || '',
             lastEventSeq: record.nativeEventSeq || 0,
             reason: journal.ownerLost ? 'page_owner_lost' : 'page_reload'
@@ -463,8 +639,9 @@
         if (!options.requireOwnerLost) options.pauseSessionQueue?.(session, 'page_reload');
         change.appliedThreadId = session.codexThreadId;
         change.appliedUsageAt = session.contextUsage?.observedAt;
-        acknowledgeIds.push(journal.requestId);
+        if (!truncated) acknowledgeIds.push(journal.requestId);
         recoveredRuns.push({ sessionId: session.id, runId: record.id,
+          ...(recoveredAnswer ? { answer: recoveredAnswer, requestId: journal.requestId } : {}),
           projectId: projectKey, accountScopeId: options.accountScopeId });
       }
       settleOrphans?.(touch);
@@ -513,7 +690,7 @@
 
     connect();
     return { acknowledge, bind, bindBrowserRun, cancelRecovery, destroy, getOwner: () => binding ? { ...binding } : null,
-      knownJournals, listJournals, recoverJournals, release };
+      knownJournals, listJournals, observedOwnerChange, refreshObservedRun, timelineState, prepareRetry, recoverJournals, release };
   }
 
   function createInterruptedRun(journal, projectKey, statusText) {
