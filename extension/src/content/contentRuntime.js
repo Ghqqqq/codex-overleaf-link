@@ -9146,6 +9146,7 @@
     };
     if (event.failure) normalized.failure = sanitizeAssistantVisibleValue(event.failure);
     if (event.detailStructured) normalized.detailStructured = sanitizeAssistantVisibleValue(event.detailStructured);
+    if ((record.events?.length || 0) + 1 > MAX_RUN_EVENTS) record.eventsTrimmed = true;
     record.events = [...(record.events || []), normalized].slice(-MAX_RUN_EVENTS);
     saveStateSoon();
 

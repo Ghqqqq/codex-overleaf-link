@@ -592,7 +592,9 @@
             if (recovered.kind === 'stream') {
               options.upsertStream?.(record, recovered);
             } else {
-              record.events = [...(record.events || []), recovered].slice(-(options.maxEvents || 300));
+              const events = [...(record.events || []), recovered];
+              if (events.length > (options.maxEvents || 300)) record.eventsTrimmed = true;
+              record.events = events.slice(-(options.maxEvents || 300));
             }
           }
           record.nativeEventSeq = sequence;
@@ -618,12 +620,15 @@
               && text?.startsWith(streamText.slice(0, -1)));
           });
           if (!record.events.some(event => event.kind === 'report' && event.detailStructured?.conclusion === conclusion)) {
+            if (record.events.length + 1 > (options.maxEvents || 300)) record.eventsTrimmed = true;
             record.events = [...record.events, recovered.report].slice(-(options.maxEvents || 300));
           }
           if (!change.appliedHistory) change.history = session.history;
           change.appliedHistory = session.history = recovered.history;
         } else if (reloadReports.length) {
-          record.events = [...(record.events || []), ...reloadReports].slice(-(options.maxEvents || 300));
+          const events = [...(record.events || []), ...reloadReports];
+          if (events.length > (options.maxEvents || 300)) record.eventsTrimmed = true;
+          record.events = events.slice(-(options.maxEvents || 300));
         }
         if (record.status === 'running' || record.status === 'interrupted' || (journal.pendingRecovery && record.status === 'pending')) {
           record.status = 'interrupted';

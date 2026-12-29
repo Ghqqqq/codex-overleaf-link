@@ -1436,7 +1436,7 @@ function errorResponse(id, code, message, details = {}) {
 }
 
 function chatQuotesUnsupportedResponse(id) {
-  return errorResponse(id, 'chat_quotes_unsupported_operation', 'Quoted conversation excerpts cannot be sent with this operation.');
+  return errorResponse(id, 'chat_quotes_unsupported_operation', 'Quoted session excerpts cannot be sent with this operation.');
 }
 
 function getActiveNativeWorkState(env = process.env) {

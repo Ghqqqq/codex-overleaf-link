@@ -1491,7 +1491,7 @@
       forkSnapshot: run.forkSnapshot === true,
       forkSourceRunId: normalizeTextField(run.forkSourceRunId, 160),
       nativeEventSeq: Number.isFinite(Number(run.nativeEventSeq)) ? Number(run.nativeEventSeq) : 0,
-      ...(run.eventsTrimmed === true ? { eventsTrimmed: true } : {}),
+      ...(run.eventsTrimmed === true || (Array.isArray(run.events) && run.events.filter(event => event && typeof event.title === 'string').length > limits.maxEventsPerRun) ? { eventsTrimmed: true } : {}),
       queueItemId: normalizeTextField(run.queueItemId, 160)
     };
     if (compact.recoveryRetention?.coreRetained === true && run.undoStatus !== 'applied'
