@@ -10,16 +10,18 @@ function configuredRecord(value) {
 
 function providerDiagnosticSecrets(launch, headers) {
   const custom = configuredRecord(launch.customHeaders);
-  const query = configuredRecord(launch.queryParams);
-  const configured = [...Object.values(custom), ...Object.values(query)]
-    .filter(value => typeof value === 'string' && value.length >= 8 && !/\s/.test(value));
-  const auth = String(launch.apiKeyHeaderName || '').toLowerCase();
+  const settings = Object.values(configuredRecord(launch.queryParams));
+  const auth = String(launch.apiKeyHeaderName || '').trim().toLowerCase();
+  const isAuth = name => (auth && name.trim().toLowerCase() === auth)
+    || /auth|api[-_]?key|token|secret|signature|password|cookie|session|credential/i.test(name);
   const credentials = [launch.apiKey];
-  for (const [name, value] of headers || Object.entries(custom)) {
-    if (name.toLowerCase() === auth || /^(?:authorization|x-api-key|api-key)$/i.test(name)) {
-      credentials.push(value);
-    }
+  for (const [name, value] of Object.entries(custom)) {
+    (isAuth(name) ? credentials : settings).push(value);
   }
+  for (const [name, value] of headers || []) {
+    if (isAuth(name)) credentials.push(value);
+  }
+  const configured = settings.filter(value => typeof value === 'string' && value.length >= 8 && !/\s/.test(value));
   return { credentials, configured };
 }
 

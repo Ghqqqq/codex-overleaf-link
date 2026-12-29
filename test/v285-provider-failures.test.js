@@ -247,6 +247,46 @@ test('the CLI fallback redacts configured headers and reflected query parameters
   assert.doesNotMatch(result.error.message, /-marker/);
 });
 
+async function checkReflection(t, { apiKey, ...profile }, echo, leak) {
+  const body = { error: { message: 'Account disabled. ' + echo } };
+  const upstream = t.mock.method(global, 'fetch', async () => Response.json(body, { status: 402 }));
+  const env = probeEnvironment(t);
+  const request = {
+    id: 'probe', method: 'codex.providers.test',
+    params: { draft: { ...draft, ...profile }, operationId: 'reflection',
+      secretMutation: apiKey && { kind: 'replace', value: apiKey } }
+  };
+  const rpc = await handleProviderRequest(request, env);
+  const cli = await handleProviderRequest(request, { ...env, TEST_CLI_ERROR: 'HTTP 402: ' + JSON.stringify(body) });
+  assert.equal(rpc.error.code, 'provider_quota_exceeded');
+  assert.equal(cli.error.code, 'provider_quota_exceeded');
+  assert.equal(upstream.mock.callCount(), 1);
+  const headers = upstream.mock.calls[0].arguments[1].headers;
+  for (const [name, value] of Object.entries(profile.customHeaders || {})) assert.equal(headers.get(name), value);
+  if (apiKey) assert.equal(headers.get(profile.apiKeyHeaderName), apiKey);
+
+  // Non-quota errors reach each bridge's own display sanitizer.
+  upstream.mock.mockImplementation(async () => Response.json(body, { status: 400 }));
+  const errors = [rpc.error, cli.error];
+  for (const wireApi of ['responses', 'chat', 'anthropic']) {
+    errors.push(await bridgeFailure({ ...profile, apiKey, wireApi }, 400));
+  }
+  for (const { message } of errors) {
+    assert.match(message, /Account disabled/);
+    assert.doesNotMatch(message, leak);
+  }
+}
+
+test('short authentication headers stay out of RPC, CLI and bridge diagnostics', async t => {
+  await checkReflection(t, { customHeaders: { 'X-Auth': 'q7M4x' } }, 'X-Auth: q7M4x', /q7M4x/);
+  const invalid = await handleProviderRequest({
+    id: 'save', method: 'codex.providers.upsert',
+    params: { draft: { ...draft, models: ['q7M4x!'], apiKeyHeaderName: 'X-Vendor', customHeaders: { 'x-vendor': 'q7M4x' } } }
+  }, isolatedStore(t));
+  assert.equal(invalid.error.code, 'provider_model_not_configured');
+  assert.doesNotMatch(invalid.error.message, /q7M4x/);
+});
+
 for (const status of [403, 429]) {
   test('HTTP ' + status + ' uses nested quota evidence without displaying diagnostic metadata', async t => {
     const body = { error: { message: 'Account disabled', details: [{ reason: 'INSUFFICIENT_QUOTA' }] } };
@@ -294,7 +334,7 @@ test('a multibyte error beyond the diagnostic byte budget reports its size witho
   assert.doesNotMatch(error.message, /marker|測/);
 });
 
-const ordinaryOptions = { queryParams: { lang: 'en', v: '1' } };
+const ordinaryOptions = { queryParams: { lang: 'en', v: '1' }, customHeaders: { lang: 'en', v: '1' } };
 const contextError = 'Maximum context length is 8192 tokens. You requested 9101 tokens.';
 const padding = 'x'.repeat(256 * 1024);
 
@@ -307,7 +347,7 @@ test('short settings cannot corrupt diagnostics or hide credential labels', () =
   const safe = sanitizeProviderMessage(text, secrets);
   assert.match(safe, /^Denied: token=\[redacted\], Bearer \[redacted\]/);
   assert.doesNotMatch(safe, /sample-marker|demo-001|other-marker/);
-  const plain = '8191 tokens, two words, prefix-query-marker and header-marker_suffix, query- marker';
+  const plain = 'lang=en v=1, 8191 tokens, two words, prefix-query-marker and header-marker_suffix, query- marker';
   assert.equal(sanitizeProviderMessage(plain, secrets), plain);
   assert.doesNotMatch(sanitizeProviderMessage('query-marker and header-marker', secrets), /-marker/);
   const auth = providerDiagnosticSecrets({ apiKey: 'short-key ', apiKeyHeaderName: 'X-Vendor' },

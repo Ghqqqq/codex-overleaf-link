@@ -87,7 +87,8 @@ async function handleProviderRequest(request, env = process.env, emit = () => {}
     // Draft validation can fail before testProvider resolves the dedicated key.
     const { draft, secretMutation } = request.params || {};
     return providerErrorResponse(request.id, error, providerDiagnosticSecrets({
-      apiKey: secretMutation?.value, customHeaders: draft?.customHeaders, queryParams: draft?.queryParams
+      apiKey: secretMutation?.value, apiKeyHeaderName: draft?.apiKeyHeaderName,
+      customHeaders: draft?.customHeaders, queryParams: draft?.queryParams
     }));
   }
 }
