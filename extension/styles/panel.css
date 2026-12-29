@@ -3906,6 +3906,12 @@
   color: var(--tl-review) !important;
 }
 
+/* v1.7.5: reload-orphaned runs show as interrupted (amber), not failed. A
+   projected outcome (for example Check Overleaf) keeps its own colour. */
+#codex-overleaf-panel .transcript-turn[data-status="interrupted"] .run-status:is(:not([data-presence]), [data-presence="plain"]) {
+  color: var(--tl-review) !important;
+}
+
 #codex-overleaf-panel .run-activity-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -4599,6 +4605,11 @@
   font-weight: 650;
 }
 
+/* After Undo the header stays as history in a neutral tone. */
+#codex-overleaf-panel .run-final-answer .run-change-summary[data-state="undone"] {
+  color: var(--tl-fg-3);
+}
+
 #codex-overleaf-panel .run-final-answer .run-change-receipts {
   display: flex;
   flex-wrap: wrap;
@@ -4630,6 +4641,34 @@
 #codex-overleaf-panel .run-final-answer .run-change-receipt__operation {
   color: var(--tl-fg-3);
   font-size: 0.88em;
+}
+
+/* A chip that can open its file; the negative margin keeps the row aligned. */
+#codex-overleaf-panel .run-final-answer .run-change-receipt__open {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.32em;
+  min-width: 0;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font: inherit;
+  text-align: left;
+}
+
+#codex-overleaf-panel .run-final-answer .run-change-receipt__open:hover .run-change-receipt__file {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+#codex-overleaf-panel .run-final-answer .run-change-receipt__open[data-status="failed"] .run-change-receipt__file {
+  color: var(--tl-fail);
+}
+
+#codex-overleaf-panel .run-final-answer .run-change-receipt__lines {
+  font-size: 0.88em;
+  font-variant-numeric: tabular-nums;
 }
 
 #codex-overleaf-panel .run-final-answer p + p,
@@ -6789,11 +6828,6 @@
 @media (pointer: coarse) {
   #codex-overleaf-panel :is(.codex-history-jump, .codex-history-include, .codex-history-status-filter) { min-height: 44px; }
   #codex-overleaf-panel .codex-history-toolbar .codex-history-filter { font-size: 16px; }
-}
-
-/* v1.7.5: reload-orphaned runs show as interrupted (amber), not failed. */
-#codex-overleaf-panel .transcript-turn[data-status="interrupted"] .run-status {
-  color: #d7ba7d;
 }
 
 /* v1.8.0: in-session run search + history-row links + jump flash. */

@@ -468,53 +468,159 @@
       textNode.textContent = `${match[1]}${text.slice(match[0].length)}`;
       textNode.parentNode.insertBefore(label, textNode);
     }
-    decorateChangeReceipts(container, document, tx, options.formatOperationType);
+    decorateChangeReceipts(container, document, tx, options);
   }
 
-  function decorateChangeReceipts(container, document, tx, formatOperationType = type => type) {
+  // Operation words a product "Changes" line may carry, mapped to the stored
+  // operation type. Raw binary type names come from reports saved before the
+  // upload/replace labels existed.
+  const RECEIPT_OPERATION_TYPES = Object.freeze({
+    edit: 'edit', create: 'create', rename: 'rename', move: 'move', delete: 'delete',
+    upload: 'binary-create', replace: 'overwrite-binary',
+    'binary-create': 'binary-create', 'overwrite-binary': 'overwrite-binary',
+    编辑: 'edit', 新建: 'create', 重命名: 'rename', 移动: 'move', 删除: 'delete',
+    上传: 'binary-create', 替换: 'overwrite-binary'
+  });
+  const RECEIPT_LINE_EN = /^(.+?):\s+(edit|create|rename|move|delete|upload|replace|binary-create|overwrite-binary)(?:\s+\((.+)\))?$/i;
+  const RECEIPT_LINE_ZH = /^(.+?)：\s*(编辑|新建|重命名|移动|删除|上传|替换|binary-create|overwrite-binary)(?:（(.+)）)?$/;
+  // Only failures to open the file are reported; an editor that is slow to
+  // focus (for example a figure preview) still opened the file.
+  const RECEIPT_OPEN_FAILURES = new Set(['invalid_path', 'path_not_found', 'file_open_failed']);
+
+  function parseChangeReceipt(text) {
+    const original = String(text || '').trim();
+    const en = original.match(RECEIPT_LINE_EN);
+    const match = en || original.match(RECEIPT_LINE_ZH);
+    if (!match) return null;
+    return { original, file: match[1], type: RECEIPT_OPERATION_TYPES[match[2].toLowerCase()], reason: match[3] || '', zh: !en };
+  }
+
+  function receiptAppliedOperations(run) {
+    const own = Array.isArray(run?.appliedOperations) ? run.appliedOperations : [];
+    const recovery = Array.isArray(run?.recoveryPayload?.appliedOperations) ? run.recoveryPayload.appliedOperations : [];
+    return (own.length ? own : recovery).filter(operation => operation && typeof operation === 'object');
+  }
+
+  // Where a chip opens. Live runs keep patch offsets; stored runs compact
+  // them away, so those chips open the file without a position.
+  function resolveReceiptTarget(receipt, operations, undone, used) {
+    if (receipt.type === 'delete') return null;
+    // Undo removed created files and moved renamed files back.
+    if (undone) return ['create', 'binary-create'].includes(receipt.type) ? null : { path: receipt.file };
+    // Lines follow the applied order, so the nth line for a file takes its nth operation.
+    const operation = operations.find(item => !used.has(item) && item.path === receipt.file && item.type === receipt.type)
+      || operations.find(item => item.path === receipt.file) || null;
+    if (operation) used.add(operation);
+    if (receipt.type === 'rename' || receipt.type === 'move') {
+      return typeof operation?.to === 'string' && operation.to ? { path: operation.to } : null;
+    }
+    const patches = Array.isArray(operation?.appliedPatches) && operation.appliedPatches.length
+      ? operation.appliedPatches : Array.isArray(operation?.patches) ? operation.patches : [];
+    const offsets = patches.map(patch => patch?.from).filter(from => Number.isInteger(from) && from >= 0);
+    return { path: receipt.file, patches, operation, ...(offsets.length ? { from: Math.min(...offsets) } : {}) };
+  }
+
+  function decorateChangeReceipts(container, document, tx, options = {}) {
+    const formatOperationType = typeof options.formatOperationType === 'function' ? options.formatOperationType : type => type;
+    const openChangedFile = typeof options.openChangedFile === 'function' ? options.openChangedFile : null;
     const label = container.querySelector?.('.run-system-label[data-system-label="changes"]');
     const list = label?.closest?.('p')?.nextElementSibling;
     if (!list || !['UL', 'OL'].includes(list.tagName)) return;
 
+    // A line this parser does not know stays a plain list item; it no longer
+    // takes the header and every recognized chip down with it.
     const receipts = [];
     for (const item of Array.from(list.children || [])) {
-      const original = String(item.textContent || '').trim();
-      const match = original.match(/^(.+?):\s+(edit|create|rename|move|delete)(?:\s+\((.+)\))?$/i)
-        || original.match(/^(.+?)：\s*(编辑|新建|重命名|移动|删除)(?:（(.+)）)?$/);
-      if (!match) return;
-      receipts.push({ item, original, file: match[1], operation: match[2] });
+      const receipt = parseChangeReceipt(item.textContent);
+      if (receipt) receipts.push({ ...receipt, item });
     }
     if (!receipts.length) return;
 
+    const run = options.run || null;
+    const undone = run?.undoStatus === 'applied' || run?.trackedChangeStatus === 'rejected';
     const syncedFiles = new Set(receipts.map(receipt => receipt.file)).size;
     const summary = document.createElement('div');
     summary.className = 'run-change-summary';
-    const check = document.createElement('span');
-    check.className = 'run-change-summary__check';
-    check.setAttribute('aria-hidden', 'true');
-    check.innerHTML = '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
     const text = document.createElement('span');
-    text.textContent = tx(
+    const synced = tx(
       `${syncedFiles} ${syncedFiles === 1 ? 'file' : 'files'} synced`,
       `已同步 ${syncedFiles} 个文件`
     );
-    summary.append(check, text);
+    // After Undo the header stays as history, in a neutral tone and without the check.
+    if (undone) {
+      summary.dataset.state = 'undone';
+      text.textContent = `${synced}${tx(' · undone', ' · 已撤销')}`;
+      summary.append(text);
+    } else {
+      const check = document.createElement('span');
+      check.className = 'run-change-summary__check';
+      check.setAttribute('aria-hidden', 'true');
+      check.innerHTML = '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
+      text.textContent = synced;
+      summary.append(check, text);
+    }
     list.parentNode?.insertBefore(summary, list);
     list.classList.add('run-change-receipts');
 
+    const operations = openChangedFile ? receiptAppliedOperations(run) : [];
+    const usedOperations = new Set();
+    const make = (tag, className, value) => {
+      const node = document.createElement(tag);
+      node.className = className;
+      if (value !== undefined) node.textContent = value;
+      return node;
+    };
     for (const receipt of receipts) {
-      const file = document.createElement('span');
-      file.className = 'run-change-receipt__file';
-      file.textContent = receipt.file;
-      const operation = document.createElement('span');
-      operation.className = 'run-change-receipt__operation';
-      const type = ({ 编辑: 'edit', 新建: 'create', 重命名: 'rename', 移动: 'move', 删除: 'delete' })[receipt.operation]
-        || receipt.operation.toLowerCase();
-      operation.textContent = formatOperationType(type);
+      const operationLabel = formatOperationType(receipt.type);
+      // The text node between the spans keeps copied and read-out text from
+      // gluing the file name to its operation.
+      const parts = [make('span', 'run-change-receipt__file', receipt.file), document.createTextNode(' '),
+        make('span', 'run-change-receipt__operation', operationLabel)];
+      const target = openChangedFile ? resolveReceiptTarget(receipt, operations, undone, usedOperations) : null;
+      const lines = target?.patches?.length && typeof options.countPatchLines === 'function'
+        ? options.countPatchLines({ patches: target.patches,
+          ...(typeof target.operation?.verifiedContent === 'string' ? { content: target.operation.verifiedContent } : {}) })
+        : null;
+      if (lines && (lines.added || lines.removed)) {
+        const counts = make('span', 'run-change-receipt__lines');
+        counts.append(make('span', 'run-written-add', `+${lines.added}`), document.createTextNode(' '),
+          make('span', 'run-written-del', `\u2212${lines.removed}`));
+        parts.push(document.createTextNode(' '), counts);
+      }
+      const serialized = receipt.zh
+        ? `${receipt.file}：${operationLabel}${receipt.reason ? `（${receipt.reason}）` : ''}`
+        : `${receipt.file}: ${operationLabel}${receipt.reason ? ` (${receipt.reason})` : ''}`;
       receipt.item.classList.add('run-change-receipt');
-      receipt.item.setAttribute('aria-label', receipt.original);
-      receipt.item.title = receipt.original;
-      receipt.item.replaceChildren(file, operation);
+      receipt.item.dataset.operation = receipt.type;
+      receipt.item.setAttribute('aria-label', serialized);
+      receipt.item.title = serialized;
+      if (!target) {
+        receipt.item.replaceChildren(...parts);
+        continue;
+      }
+      const button = make('button', 'run-change-receipt__open');
+      button.type = 'button';
+      const hint = tx('Open in the editor', '在编辑器中打开');
+      button.title = `${serialized}\n${hint}`;
+      button.append(...parts);
+      button.addEventListener('click', async event => {
+        event.stopPropagation?.();
+        delete button.dataset.status;
+        button.title = `${serialized}\n${hint}`;
+        let result;
+        try {
+          result = await (target.from === undefined
+            ? openChangedFile(target.path)
+            : openChangedFile(target.path, { from: target.from }));
+        } catch (_error) {
+          result = { ok: false, code: 'file_open_failed' };
+        }
+        if (result?.ok === false && RECEIPT_OPEN_FAILURES.has(result.code)) {
+          button.dataset.status = 'failed';
+          button.title = tx(`Could not open ${target.path} in the editor.`, `无法在编辑器中打开 ${target.path}。`);
+        }
+      });
+      receipt.item.replaceChildren(button);
     }
   }
 

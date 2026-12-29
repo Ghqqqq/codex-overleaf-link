@@ -327,17 +327,18 @@
   }
 
   // jumpToPosition opens the file via the page-side editor bridge; 0..0 lands
-  // at the top without selecting anything.
-  async function openProjectFileForFailure(path) {
+  // at the top without selecting anything. An optional `from` places the cursor.
+  async function openProjectFileForFailure(path, position = {}) {
     const target = String(path || '').trim();
     if (!target) {
       return;
     }
+    const from = Number.isInteger(position?.from) && position.from >= 0 ? position.from : 0;
     try {
-      await callPageBridge('jumpToPosition', {
+      return await callPageBridge('jumpToPosition', {
         path: target,
-        from: 0,
-        to: 0,
+        from,
+        to: from,
         runProjectId: getCurrentProjectId()
       });
     } catch (error) {

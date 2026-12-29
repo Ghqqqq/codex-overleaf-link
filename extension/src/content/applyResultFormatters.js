@@ -334,7 +334,9 @@
       create: tr('operationCreate'),
       rename: tr('operationRename'),
       move: tr('operationMove'),
-      delete: tr('operationDelete')
+      delete: tr('operationDelete'),
+      'binary-create': tr('operationUpload'),
+      'overwrite-binary': tr('operationReplace')
     };
     return labels[type] || type || tr('operationUnknown');
   }

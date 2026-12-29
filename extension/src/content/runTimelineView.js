@@ -770,7 +770,8 @@
       .map(row => ({ ...row, shown: failureNotice?.formatMetaValue(report, row) ?? row.value }));
     if (!rows.length) return;
     const summary = RunResultActions.summarizeCompletionMeta(rows, run, {
-      tx, failed: report.dataset.status === 'failed' && !noWrites, unconfirmed: rows.some(row => row.shown !== row.value)
+      tx, failed: report.dataset.status === 'failed' && !noWrites, unconfirmed: rows.some(row => row.shown !== row.value),
+      changeSummary: Boolean(report.querySelector?.('.run-change-summary'))
     });
     const metaBlock = document.createElement('dl');
     metaBlock.className = 'run-final-answer__meta';
@@ -1024,7 +1025,7 @@
       }
       if (mainSections.length) {
         renderMarkdownBlockText(main, mainSections.join('\n\n'));
-        decorateCompletionReport(main, { tx });
+        decorateCompletionReport(main, { tx, run });
         const source = structured.conclusionSource;
         // Writeback can render a model prefix and a status in the same
         // paragraph. Keep the rendered passage selectable as a unit.
@@ -1068,7 +1069,7 @@
     const options = { flat: true, text: split.body || flatText, localizeCompileReason };
     const conclusion = RunResultActions.projectCompletionConclusion?.(event, run, locale, options);
     renderMarkdownBlockText(body, conclusion ?? options.text);
-    decorateCompletionReport(body, { tx });
+    decorateCompletionReport(body, { tx, run });
     // Only the existing legacy product projection can translate a flat
     // cancellation across languages. Matching wording alone proves nothing.
     const localizedCancellation = run?.status === 'cancelled' && conclusion !==

@@ -120,6 +120,10 @@
       "This run was blocked before Codex received project context because sensitive content was detected.",
       "检测到敏感内容，本轮已在向 Codex 发送项目上下文前阻止。"
     ],
+    "sensitive_scan_unavailable": [
+      "This run stopped before Codex received project context because the sensitive content check could not scan the local workspace.",
+      "敏感内容检查无法扫描本地工作区，本轮已在向 Codex 发送项目上下文前停止。"
+    ],
     "synced": [
       "Local Codex changes were synced back to Overleaf.",
       "本地 Codex 改动已同步回 Overleaf。"
@@ -319,14 +323,18 @@
       create: '新建',
       rename: '重命名',
       move: '移动',
-      delete: '删除'
+      delete: '删除',
+      'binary-create': '上传',
+      'overwrite-binary': '替换'
     },
     en: {
       edit: 'edit',
       create: 'create',
       rename: 'rename',
       move: 'move',
-      delete: 'delete'
+      delete: 'delete',
+      'binary-create': 'upload',
+      'overwrite-binary': 'replace'
     }
   };
 
@@ -2218,6 +2226,12 @@
     }
     if (key === 'localWorkspaceCreate') {
       return textFor(locale, '同步本地工作区中的新文件。', 'Synced a new file from the local workspace.');
+    }
+    if (key === 'localWorkspaceBinaryCreate') {
+      return textFor(locale, '从本地工作区上传了新文件。', 'Uploaded a new file from the local workspace.');
+    }
+    if (key === 'localWorkspaceBinaryOverwrite') {
+      return textFor(locale, '用本地工作区中的版本替换了这个文件。', 'Replaced this file with the local workspace version.');
     }
     return localizeVisibleReason(operation?.reason || '', locale);
   }
