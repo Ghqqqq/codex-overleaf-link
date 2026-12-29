@@ -30,6 +30,9 @@
   const FALLBACK_PAGES = { project: 'writing', global: 'context' };
   // The skills list opens in place of the page that holds the Skills group.
   const SKILLS_PAGE = 'context';
+  // The provider list is shared by every project, but the selected provider
+  // belongs to the open project, so that page states both scopes.
+  const MIXED_SCOPE_PAGES = { providers: ['settingsPageScopeProviders', 'settingsPageScopeProvidersNoProject'] };
 
   function mount(instance, options = {}) {
     const container = instance.container, doc = container.ownerDocument;
@@ -158,23 +161,8 @@
     if (skills) {
       const back = skills.querySelector('[data-skills-back]');
       if (back) back.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9.5 4-4 4 4 4"/></svg>';
-      const masterRow = skills.querySelector('[data-load-codex-overleaf-skills]')?.closest('label');
-      const masterTitle = masterRow?.querySelector('.codex-project-settings-row-label');
-      if (masterRow && masterTitle) {
-        if (masterRow.parentElement !== skills) {
-          masterRow.parentElement.classList.remove('codex-set-card');
-          masterRow.parentElement.classList.add('codex-wb-skills-master');
-        }
-        masterRow.classList.add('codex-wb-skills-master-row');
-        masterTitle.dataset.i18n = 'settingsWorkbenchEnableSkills';
-        masterTitle.classList.add('codex-wb-skills-caption');
-        const copy = make('div', 'codex-wb-skills-master-copy');
-        masterTitle.before(copy);
-        copy.append(masterTitle, make('p', 'codex-wb-skills-help codex-wb-skills-caption', 'settingsWorkbenchSkillsHelp'));
-      }
-      skills.querySelector('[data-local-skill-list]')?.before(
-        make('div', 'codex-wb-skills-list-title codex-wb-skills-caption', 'settingsWorkbenchSkillsList')
-      );
+      // Each catalog (Codex Overleaf, local Codex) carries its own switch in
+      // its section header, so the screen needs no extra master row.
       body.append(skills);
     }
     container.append(dialog);
@@ -252,8 +240,10 @@
     function renderPageScope(page, scope, projectName) {
       const line = page.querySelector('.codex-wb-page-scope');
       if (!line) return;
-      const text = t(scope === 'project' ? 'settingsPageScopeProject' : 'settingsPageScopeGlobal');
-      if (scope !== 'project' || !projectName) { line.textContent = text; return; }
+      const mixed = MIXED_SCOPE_PAGES[page.dataset.workbenchPage];
+      if (mixed && !hasProject()) { line.textContent = t(mixed[1]); return; }
+      const text = t(mixed ? mixed[0] : scope === 'project' ? 'settingsPageScopeProject' : 'settingsPageScopeGlobal');
+      if ((scope !== 'project' && !mixed) || !projectName) { line.textContent = text; return; }
       const name = doc.createElement('b');
       name.textContent = projectName;
       line.replaceChildren(text + ' \u00b7 ', name);
@@ -269,8 +259,7 @@
         if (node.closest('.codex-wb-nav, .codex-wb-footer')
           || node.classList.contains('codex-wb-title')
           || node.classList.contains('codex-wb-page-title')
-          || node.classList.contains('codex-wb-theme-caption')
-          || node.classList.contains('codex-wb-skills-caption')) node.textContent = t(node.dataset.i18n);
+          || node.classList.contains('codex-wb-theme-caption')) node.textContent = t(node.dataset.i18n);
       }
       const projectName = hasProject() ? String(instance.getProjectName?.() || '').trim() : '';
       for (const [id, page] of pages) renderPageScope(page, pageScopes.get(id), projectName);
