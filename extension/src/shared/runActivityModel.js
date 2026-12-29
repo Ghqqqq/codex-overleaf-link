@@ -234,6 +234,39 @@
     return undefined;
   }
 
+  // grep and rg exit 1 with no output when nothing matched. Read at display
+  // time so stored history shows a finished search too. Command rows are left
+  // alone: a piped `latexmk … | grep` can also end with exit 1.
+  function isEmptySearch(meta) {
+    return meta?.kind === 'explore' && meta.action === 'search' && meta.exitCode === 1 && !text(meta.output).trim();
+  }
+
+  // Plan rows keep one "status: step" line per step (see capture). A line
+  // without a known status continues the step before it.
+  const PLAN_STATUS = { pending: 'pending', in_progress: 'in_progress', inProgress: 'in_progress', completed: 'completed' };
+  function planSteps(meta) {
+    const steps = [];
+    for (const line of text(meta?.output).split('\n')) {
+      const match = /^([A-Za-z_]*): (.*)$/.exec(line);
+      if (match && (!match[1] || PLAN_STATUS[match[1]])) steps.push({ status: PLAN_STATUS[match[1]] || '', step: match[2].trim() });
+      else if (steps.length && line.trim()) steps.at(-1).step = (steps.at(-1).step + ' ' + line.trim()).trim();
+    }
+    return steps.filter(step => step.step);
+  }
+  function planProgress(steps = []) {
+    const done = steps.filter(step => step.status === 'completed').length;
+    const current = steps.find(step => step.status === 'in_progress') || steps.find(step => step.status === 'pending');
+    return { done, total: steps.length, current: current?.step || '', finished: steps.length > 0 && done === steps.length };
+  }
+  // One localized plan line; shared with the transcript's plan detail.
+  function formatPlanStep(step = {}, locale = 'en') {
+    const zh = locale === 'zh';
+    const status = PLAN_STATUS[step.status] || '';
+    const label = (zh ? { pending: '待处理', in_progress: '进行中', completed: '已完成' }
+      : { pending: 'Pending', in_progress: 'In progress', completed: 'Completed' })[status] || (zh ? '状态' : 'Status');
+    return label + (zh ? '：' : ': ') + text(step.step);
+  }
+
   function eventKey(event, index) {
     return text(event.guidanceId || event.streamKey) || text(event.timestamp) + ':' + index;
   }
@@ -330,6 +363,7 @@
       if (isAssistantMessage(event)) lastAssistant = index;
     });
     let stage = 'preparing';
+    let confirmingSave = false;
     let clipped = false;
     let previousAt = '';
     // Start-up rows until the first thought, message or tool step: a running row is updated in place by its finish.
@@ -451,6 +485,9 @@
         ordered.push(row);
       }
       stage = meta.kind === 'sync' || meta.kind === 'compile' ? meta.kind : 'working';
+      // A returned writeback that wrote (or found its text already there) waits for Overleaf to confirm the save.
+      const synced = byId.get(identity).meta;
+      confirmingSave = meta.kind === 'sync' && TERMINAL.has(synced.state) && (synced.written > 0 || synced.state === 'completed');
     });
     const blocks = [];
     const notices = [];
@@ -474,8 +511,10 @@
     const compacting = run.status === 'running' && stage !== 'local_completed'
       && [...compactions.values()].some(entry => entry.running);
     // Latest completed compaction in this run, in epoch milliseconds; 0 when none completed.
-    return { blocks, diagnostics, notices, stage, compacting, compactedAt, setup, fileCount: files.size, clipped, hasReport: Boolean(report), legacy };
+    return { blocks, diagnostics, notices, stage, confirmingSave: stage === 'sync' && confirmingSave, compacting, compactedAt, setup,
+      fileCount: files.size, clipped, hasReport: Boolean(report), legacy };
   }
 
-  return { normalize, capture, project, getCompactedAt, contextCompactionState, normalizePhase: phase, isRoutineCancellationEvent };
+  return { normalize, capture, project, getCompactedAt, contextCompactionState, normalizePhase: phase, isRoutineCancellationEvent,
+    isEmptySearch, planSteps, planProgress, formatPlanStep };
 });

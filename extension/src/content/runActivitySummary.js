@@ -1,6 +1,11 @@
 (function initCodexOverleafRunActivitySummary() {
   'use strict';
 
+  // The transcript's generic command failure titles, in both locales (agentTranscript formatCommandCompletedTitle).
+  const GENERIC_FAILED_TITLES = new Set(['Search did not finish normally.', '搜索没有正常完成。',
+    'LaTeX check did not finish normally.', 'LaTeX 检查没有正常完成。',
+    'Local check did not finish normally.', '本地检查没有正常完成。']);
+
   function create(deps = {}) {
     if (!deps.RunActivityModel) return null;
     const { RunActivityModel: Model, RunGuidanceView, getPendingGuidance = () => [], PanelIcons, tx, findRunRecord, getPanel, cssEscape, isGuidance,
@@ -21,6 +26,8 @@
     };
     const cards = new WeakMap();
     const choices = new Map();
+    // contentRuntime MAX_RUN_EVENTS: a run holding this many events has dropped its earliest ones.
+    const MAX_RUN_EVENTS = deps.maxRunEvents || 300;
     const storageKey = 'codex-overleaf:workflow-disclosure:v1';
     try {
       const saved = JSON.parse(window.sessionStorage.getItem(storageKey) || '[]');
@@ -79,8 +86,25 @@
     }
     function effectiveState(item, run) {
       const state = item.meta?.state || 'info';
+      // A search with no match exits 1: it finished, it did not fail.
+      if (state === 'failed' && Model.isEmptySearch?.(item.meta)) return 'completed';
       if (!['running', 'pending'].includes(state) || run.status === 'running') return state;
       return ['cancelled', 'rejected', 'interrupted', 'abandoned_after_navigation'].includes(run.status) ? 'cancelled' : 'unknown';
+    }
+    // Model-local tool failures (a missing file, a retried command) are routine
+    // while a run works and after it succeeds. They stay visible but muted;
+    // rows that need the user (projection.notices) keep their alarm colour.
+    function quietFailure(item, state, card, run) {
+      if (state !== 'failed') return false;
+      const quiet = card.quietFailures ?? ['running', 'completed'].includes(run.status);
+      const attention = card.attentionKeys || new Set((card.projection?.notices || []).map(notice => notice.key));
+      return quiet && !attention.has(item.key);
+    }
+    const locale = () => (rawTx('en', 'zh') === 'zh' ? 'zh' : 'en');
+    function planSummary(item) {
+      const progress = Model.planProgress?.(Model.planSteps?.(item.meta) || []);
+      if (!progress?.total) return '';
+      return progress.done + '/' + progress.total + (progress.current && !progress.finished ? ' · ' + progress.current : '');
     }
     function stateLabel(state) {
       return ({
@@ -105,6 +129,7 @@
         return tx(meta.written + ' written' + (meta.skipped ? ', ' + meta.skipped + ' skipped' : ''),
           '已写入 ' + meta.written + ' 项' + (meta.skipped ? '，跳过 ' + meta.skipped + ' 项' : ''));
       }
+      if (item.kind === 'plan' && planSummary(item)) return planSummary(item);
       if (meta.target) return meta.target;
       if (meta.paths?.length) return meta.paths.join(', ');
       if (meta.command) return summarizeCommand?.(meta.command) || meta.command.replace(/\s+/g, ' ');
@@ -157,6 +182,7 @@
       const meta = item.meta || {};
       const state = effectiveState(item, run);
       row.el.dataset.state = state;
+      row.el.dataset.muted = String(quietFailure(item, state, card, run));
       text(row.label, kindLabel(item));
       text(row.target, targetText(item));
       row.target.title = targetText(item);
@@ -177,11 +203,17 @@
         text(row.diff.lastChild, '-' + file.removed);
         row.status.hidden = true;
       } else row.status.hidden = false;
-      const publicText = plain(item.event?.title);
+      const emptySearch = Model.isEmptySearch?.(meta) === true;
+      // Stored history keeps the old failure title; the summary names the finished search instead.
+      const publicText = emptySearch ? tx('Search complete: no clearly relevant lines found.', '搜索完成，没有找到明显相关线索。')
+        : plain(item.event?.title);
       const detailText = item.kind === 'notice' && typeof item.event?.detail === 'string' ? plain(item.event.detail) : '';
       const reviewLines = reviewResultLines(item);
-      const noteLines = reviewLines.length ? reviewLines : [detailText || publicText].filter(Boolean);
-      const stamp = [publicText, detailText, meta.output, meta.command, meta.exitCode, file?.preview, state, meta.clipped, JSON.stringify(reviewLines)].join('\0');
+      const plan = item.kind === 'plan' ? Model.planSteps?.(meta) || [] : [];
+      // The row already says Failed; the generic "did not finish normally" title adds nothing.
+      const redundant = state === 'failed' && ['command', 'explore'].includes(item.kind) && GENERIC_FAILED_TITLES.has(publicText);
+      const noteLines = reviewLines.length ? reviewLines : plan.length || redundant ? [] : [detailText || publicText].filter(Boolean);
+      const stamp = [publicText, detailText, meta.output, meta.command, meta.exitCode, file?.preview, state, meta.clipped, JSON.stringify(reviewLines), locale()].join('\0');
       if (stamp !== row.bodyStamp) {
         row.bodyStamp = stamp;
         row.body.replaceChildren();
@@ -198,6 +230,16 @@
             diffBody.append(lineNode);
           }
           row.body.append(diffBody);
+        } else if (plan.length) {
+          // Plan rows list localized steps, never the raw "in_progress: …" record.
+          const list = make('div', 'run-workflow-plan');
+          for (const step of plan) {
+            const line = make('div', 'run-workflow-plan-step');
+            line.dataset.status = step.status;
+            line.textContent = Model.formatPlanStep(step, locale());
+            list.append(line);
+          }
+          row.body.append(list);
         } else {
           if (meta.command) { const command = make('pre', 'run-workflow-command'); command.textContent = plain(meta.command); row.body.append(command); }
           if (meta.output) { const output = make('pre', 'run-workflow-output'); output.textContent = plain(meta.output); row.body.append(output); }
@@ -207,7 +249,7 @@
             row.body.append(note);
           }
         }
-        if (meta.exitCode !== undefined) { const exit = make('div', 'run-workflow-tool-note'); exit.textContent = tx('Exit code: ', '退出码：') + meta.exitCode; row.body.append(exit); }
+        if (meta.exitCode !== undefined && !emptySearch) { const exit = make('div', 'run-workflow-tool-note'); exit.textContent = tx('Exit code: ', '退出码：') + meta.exitCode; row.body.append(exit); }
         if (meta.clipped || file?.clipped) { const more = make('div', 'run-workflow-tool-note'); more.textContent = tx('Preview only. More detail may be available in diagnostics.', '当前为摘要预览，更多信息可通过诊断查看。'); row.body.append(more); }
       }
       if (!choices.has(row.key)) row.el.open = card.projection.notices.some(notice => notice.key === item.key);
@@ -400,9 +442,11 @@
       const flat = String(value || '').replace(/\s+/g, ' ').trim();
       return (flat.match(/^.{12,160}?[.!?。！？](?=\s|$)/) || [flat.slice(0, 160)])[0];
     }
-    function peekToolResult(item, state) {
+    function peekToolResult(item, state, quiet) {
       if (state === 'running' || state === 'pending') return '';
+      if (quiet && item.meta?.exitCode !== undefined) return tx('exit ' + item.meta.exitCode, '退出码 ' + item.meta.exitCode);
       if (['failed', 'warning', 'cancelled', 'unknown', 'skipped'].includes(state)) return stateLabel(state);
+      if (Model.isEmptySearch?.(item.meta)) return tx('no matches', '无匹配');
       if (item.file && item.file.added !== undefined) return '+' + item.file.added + ' −' + item.file.removed;
       const found = /found (\d+) relevant line|找到 (\d+) 处/.exec(plain(item.event?.title));
       const count = found && Number(found[1] || found[2]);
@@ -441,17 +485,29 @@
           entries.push({ key: block.key, kind: 'thought', state: live ? 'running' : 'completed',
             label: live ? tx('Thinking', '思考中') : tx('Thought', '思考') + seconds,
             lead: live ? (flat.length > 90 ? '…' + flat.slice(-90) : flat) : thoughtLead(value) });
-        } else if (block.kind !== 'message' && block.kind !== 'guidance') {
+        } else if (block.kind === 'message') {
+          // The streaming answer (or commentary): the phase may be empty, so the wording stays neutral.
+          if (!isWriting(block, result, run)) continue;
+          const flat = plainThought(String(sanitize(block.event.title) || ''));
+          entries.push({ key: block.key, kind: 'message', state: 'running', label: tx('Writing…', '撰写中…'),
+            lead: flat.length > 90 ? '…' + flat.slice(-90) : flat });
+        } else if (block.kind !== 'guidance') {
           for (const item of block.kind === 'exploreGroup' ? block.items : [block]) {
             if (item.kind === 'notice') continue;
             const state = effectiveState(item, run);
+            const quiet = quietFailure(item, state, card, run);
+            const plan = item.kind === 'plan' ? Model.planProgress?.(Model.planSteps?.(item.meta) || []) : null;
             entries.push({ key: item.key + (item.file ? ':' + item.file.path : ''), kind: 'tool', state, toolKind: item.kind,
-              glyph: state === 'running' ? 'spinner' : state === 'failed' ? 'fail' : '',
-              label: kindLabel(item), target: targetText(item), result: peekToolResult(item, state) });
+              glyph: state === 'running' ? 'spinner' : state === 'failed' ? 'fail' : '', muted: quiet,
+              plan: Boolean(plan?.total && !plan.finished && state !== 'completed'),
+              label: kindLabel(item), target: targetText(item), result: peekToolResult(item, state, quiet) });
           }
         }
       }
       return entries;
+    }
+    function isWriting(block, result, run) {
+      return block?.kind === 'message' && run.status === 'running' && block.event.status === 'running' && result.blocks.at(-1) === block;
     }
     function renderPeek(card, result, run, active) {
       const show = active && !card.process.open;
@@ -459,8 +515,16 @@
       card.peekMore.hidden = true;
       if (!show) return;
       const entries = peekEntries(card, result, run);
-      const olderWarning = entries.slice(0, -PEEK_ROWS).find(entry => entry.workspaceWarn);
-      const recent = olderWarning ? [olderWarning, ...entries.slice(1 - PEEK_ROWS)] : entries.slice(-PEEK_ROWS);
+      // A workspace read warning and the latest unfinished plan stay pinned above the newest rows.
+      let pinned = [entries.find(entry => entry.workspaceWarn), entries.findLast(entry => entry.plan)].filter(Boolean);
+      let tail = PEEK_ROWS;
+      for (let size = -1; size !== pinned.length;) {
+        size = pinned.length;
+        tail = Math.max(1, PEEK_ROWS - size);
+        const newest = entries.slice(-tail);
+        pinned = pinned.filter(entry => !newest.includes(entry));
+      }
+      const recent = [...pinned, ...entries.slice(-tail)];
       const keep = new Set(recent.map(entry => entry.key));
       for (const [key, row] of card.peekRows) if (!keep.has(key)) { row.el.remove(); card.peekRows.delete(key); }
       let cursor = card.peekTrack.firstChild;
@@ -481,6 +545,7 @@
         cursor = row.el.nextSibling;
         row.el.dataset.kind = entry.kind;
         row.el.dataset.state = entry.state;
+        row.el.dataset.muted = String(Boolean(entry.muted));
         const glyph = entry.kind === 'tool' && !entry.glyph ? 'tool:' + entry.toolKind : entry.glyph || 'dot';
         if (row.glyphKind !== glyph) {
           row.glyphKind = glyph;
@@ -498,6 +563,7 @@
       card.peek.dataset.rows = String(recent.length);
       card.peek.dataset.overflow = String(hidden > 0);
       card.peek.dataset.workspaceWarningFirst = String(Boolean(recent[0]?.workspaceWarn));
+      card.peek.dataset.pinnedFirst = String(pinned.length > 0);
       card.peekMore.hidden = hidden <= 0;
       text(card.peekMore, tx(hidden + (hidden === 1 ? ' earlier step' : ' earlier steps') + ' · expand to see all', '之前还有 ' + hidden + ' 步 · 展开查看全部'));
     }
@@ -542,6 +608,8 @@
         : states.includes('running') ? 'running' : states.includes('unknown') ? 'unknown'
           : states.includes('cancelled') ? 'cancelled' : states.every(state => state === 'completed') ? 'completed' : 'info';
       row.el.dataset.state = groupState;
+      row.el.dataset.muted = String(groupState === 'failed'
+        && items.every((item, index) => states[index] !== 'failed' || quietFailure(item, states[index], card, run)));
       text(row.label, items.length === 1 ? kindLabel(last) : tx('Explore', '查阅与搜索'));
       const paths = [...new Set(items.flatMap(item => item.meta.paths || []))];
       text(row.target, items.length === 1 ? targetText(last)
@@ -656,11 +724,15 @@
       peekMore.hidden = true;
       setupEl.before(peek);
       setupEl.before(peekMore);
+      // Lives beside the workflow rows, so mounting (which clears the list) cannot wipe it.
+      const trimNote = make('div', 'run-history-truncated run-workflow-trimmed');
+      trimNote.hidden = true;
+      events.before(trimNote);
       const busy = make('div', 'run-workflow-busy');
       busy.setAttribute('role', 'status');
       events.after(busy);
       const card = { id: String(run.id), root, process, summary, events, metrics, attention,
-        guidance: root.querySelector('[data-run-guidance]'),
+        guidance: root.querySelector('[data-run-guidance]'), trimNote,
         busy, rows: new Map(), run, setup: setupEl, setupSummary, setupFold, setupSteps,
         peek, peekTrack, peekMore, peekRows: new Map(), compaction: mountCompaction(root, run) };
       const expand = () => { remember(card.id + ':run', true); process.open = true; update({ root, recordId: run.id }); };
@@ -672,6 +744,7 @@
       process.addEventListener('toggle', () => {
         events.dataset.expanded = String(process.open);
         card.attention.hidden = process.open || !card.noticeCount;
+        card.trimNote.hidden = !process.open || !isTrimmed(card.run);
         if (card.projection) {
           const active = card.run.status === 'running' && !card.notStarted;
           renderSetup(card, card.projection.setup, active, card.run);
@@ -689,6 +762,11 @@
       card.root.dataset.outcomeTone = outcome?.tone || '';
       card.root.dataset.outcome = outcome?.kind || '';
       card.notStarted = Boolean(notStarted);
+      // Notices that need the user keep their colour even after the outcome card takes them over.
+      card.attentionKeys = new Set(result.notices.map(notice => notice.key));
+      card.quietFailures = (run.status === 'running' && !notStarted) || (run.status === 'completed' && !outcome?.tone);
+      const status = card.root.querySelector('[data-run-status]');
+      if (status) status.title = runFactsTitle(run);
       if (notStarted) {
         // The single launch card replaces preflight workflow/Notice projections.
         // Stored events remain available to history, audit and recovery.
@@ -721,6 +799,8 @@
       if (active && !result.setup?.done) card.setup.open = true;
       else if (!choices.has(card.id + ':setup')) card.setup.open = false;
       if (!card.process.open) card.setup.hidden = true;
+      card.trimNote.hidden = !card.process.open || !isTrimmed(run);
+      text(card.trimNote, rawTx('Earlier steps of this run were trimmed.', '本轮更早的步骤已精简。'));
       renderPeek(card, result, run, active);
       renderCompaction(card, run, result);
       card.noticeCount = result.notices.length;
@@ -744,7 +824,10 @@
     // Live header: long phases are named; otherwise a rarely-changing word. Tool steps stay in the round list.
     function runningLabel(result, run) {
       if (result.compacting) return { kind: 'stage', text: rawTx('Compacting context', '正在压缩上下文') };
-      if (result.stage === 'sync') return { kind: 'stage', text: rawTx('Syncing changes to Overleaf', '正在同步改动到 Overleaf') };
+      if (result.stage === 'sync') {
+        return { kind: 'stage', text: result.confirmingSave ? rawTx('Confirming Overleaf saved', '正在确认 Overleaf 已保存')
+          : rawTx('Syncing changes to Overleaf', '正在同步改动到 Overleaf') };
+      }
       // Before the model's first response the header names the real start-up step, not a playful word.
       if (result.setup && !result.setup.done) return { kind: 'stage', text: setupLiveLabel(result.setup, run) };
       if (result.stage === 'preparing') return { kind: 'stage', text: rawTx('Preparing project context', '正在准备项目上下文') };
@@ -752,6 +835,7 @@
         return { kind: 'stage', text: run.mode === 'ask' ? rawTx('Preparing the answer', '正在整理回答')
           : rawTx('Preparing writeback and verification', '正在准备写回与验证') };
       }
+      if (isWriting(result.blocks.at(-1), result, run)) return { kind: 'stage', text: rawTx('Writing', '撰写中') };
       return { kind: 'idle' };
     }
     function paintPresence(card, run, result, active) {
@@ -792,7 +876,33 @@
         if (block.kind === 'compile' && block.meta?.state === 'completed') facts.compiled = true;
       }
       if (facts.compileChip) facts.compiled = false;
+      if (isTrimmed(run)) facts.stepsTrimmed = true;
       presence.paintSettled(status, facts);
+      // A trimmed run recorded more steps than it kept.
+      if (facts.stepsTrimmed && facts.steps > 0) {
+        for (const span of status.querySelectorAll?.('span') || []) {
+          const count = /^(\d+)( steps?| 步)$/.exec(span.textContent || '');
+          if (count && Number(count[1]) === facts.steps) { span.textContent = count[1] + '+' + (count[2] === ' step' ? ' steps' : count[2]); break; }
+        }
+      }
+    }
+    function isTrimmed(run) {
+      return (run?.events || []).length >= MAX_RUN_EVENTS;
+    }
+    // Header tooltip: how the run was configured, with localized labels.
+    function runFactsTitle(run) {
+      const effort = { none: rawTx('Off', '关闭'), minimal: rawTx('Minimal', '最小'), low: rawTx('Low', '低'), medium: rawTx('Medium', '中'),
+        high: rawTx('High', '高'), xhigh: rawTx('XHigh', '超高'), max: rawTx('Max', '最大'), ultra: rawTx('Ultra', '极限') };
+      const speed = { fast: rawTx('Fast', '快速'), standard: rawTx('Standard', '标准') };
+      const mode = run.mode === 'ask' ? rawTx('Ask', '只问不改') : run.mode === 'auto' ? rawTx('Auto', '自动写入') : run.mode;
+      const started = run.startedAt ? deps.formatEventTime?.(run.startedAt) || '' : '';
+      return [
+        mode ? rawTx('Mode: ', '模式：') + mode : '',
+        run.model ? rawTx('Model: ', '模型：') + run.model : '',
+        run.reasoningEffort ? rawTx('Reasoning effort: ', '推理强度：') + (effort[run.reasoningEffort] || run.reasoningEffort) : '',
+        run.speedTier ? rawTx('Speed: ', '速度：') + (speed[run.speedTier] || run.speedTier) : '',
+        started ? rawTx('Started ', '开始于 ') + started : ''
+      ].filter(Boolean).join(' · ');
     }
     function update(view, incoming) {
       const { root, run } = resolve(view);

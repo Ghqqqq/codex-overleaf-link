@@ -455,13 +455,8 @@
     root.dataset.status = run.status || 'completed';
     root.dataset.runId = run.id;
     root.dataset.brand = brandForRun(run);
-    root.title = [
-      `${tr('mode')}: ${formatModeLabel(run.mode)}`,
-      run.model,
-      run.reasoningEffort,
-      run.speedTier,
-      run.startedAt ? formatEventTime(run.startedAt) : ''
-    ].filter(Boolean).join(' · ');
+    // No card-wide tooltip: it covered the prompt and answer. The workflow header
+    // ([data-run-status]) carries the run's mode and model details instead.
     root.innerHTML = `
       <div class="transcript-turn-main">
         <div class="run-attachments codex-attachment-preview-list" data-run-attachments hidden></div>
@@ -507,7 +502,8 @@
     events.id = eventListId;
     root.querySelector('[data-run-process-summary]')?.setAttribute('aria-controls', eventListId);
     const report = root.querySelector('[data-run-report]');
-    if ((run.events || []).length >= 300) {
+    // The workflow view renders its own trim note (mounting clears this list).
+    if (!activitySummary && (run.events || []).length >= 300) {
       const truncated = document.createElement('div');
       truncated.className = 'run-history-truncated';
       truncated.textContent = tr('eventsTruncatedNote');

@@ -466,6 +466,8 @@
   });
   const runResultActions = Modules.RunResultActions.create({
     tr,
+    PanelIcons: Modules.PanelIcons,
+    showPluginToast,
     forkRunFromNode: sessionForkController.forkRunFromNode,
     getActiveProviderId: () => state?.providerId || 'builtin'
   });
@@ -7564,7 +7566,6 @@
       return;
     }
     stopRunElapsedTick();
-    const safeText = sanitizeAssistantVisibleText(text);
     const record = findRunRecord(currentRunView.recordId, currentRunView.sessionId);
     flushPendingStreamRenders();
     const statusText = formatProcessedSummary(status, Date.now() - currentRunView.startedAt);
@@ -7597,13 +7598,6 @@
     const visibleView = getCurrentRunViewForRender();
     if (visibleView) {
       visibleView.root.dataset.status = status;
-      visibleView.root.title = [
-        safeText,
-        record?.mode ? `${tr('mode')}: ${formatModeLabel(record.mode)}` : '',
-        record?.model,
-        record?.reasoningEffort,
-        record?.speedTier
-      ].filter(Boolean).join(' · ');
       collapseRunProcess(visibleView, statusText);
     }
     renderContextUsage();
