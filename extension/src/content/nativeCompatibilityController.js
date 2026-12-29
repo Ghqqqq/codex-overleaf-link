@@ -22,6 +22,10 @@
     [/^asset\./, 'nativeFeatureAssets']
   ];
   const FIRST_RUN_PROMPT_KEY = 'codexOverleafSetupPromptShown';
+  // The page that wrote the stored token owns the first-run prompt.
+  const FIRST_RUN_CLAIM_KEY = 'codexOverleafSetupPromptClaim';
+  // Serializes the read-check-write of the prompt flag across this origin's tabs.
+  const FIRST_RUN_LOCK = 'codex-overleaf-setup-prompt-v1';
   const NATIVE_EVER_OK_KEY = 'codexOverleafNativeEverOk';
   const NOTICE_KEY = 'native-compatibility';
 
@@ -230,10 +234,35 @@
       return !await readProfileFlag(NATIVE_EVER_OK_KEY);
     }
 
+    // Exactly one page of the profile opens the first-run prompt. Web Locks make
+    // the read-check-write atomic across this origin's tabs; across origins
+    // (no shared lock) the tab whose token is still stored after its own write
+    // owns the prompt, which narrows the race as the update notice does.
     async function claimFirstRunPrompt() {
-      if (!hasProfileStorage() || await readProfileFlag(FIRST_RUN_PROMPT_KEY)) return false;
-      writeProfileFlag(FIRST_RUN_PROMPT_KEY);
-      return true;
+      if (!hasProfileStorage()) return false;
+      const local = options.chromeApi?.storage?.local;
+      const attempt = async () => {
+        if (await readProfileFlag(FIRST_RUN_PROMPT_KEY)) return false;
+        try {
+          options.localStorage?.setItem(FIRST_RUN_PROMPT_KEY, 'true');
+        } catch (_storageError) {}
+        if (typeof local?.get !== 'function' || typeof local.set !== 'function') return true;
+        const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        try {
+          await local.set({ [FIRST_RUN_PROMPT_KEY]: true, [FIRST_RUN_CLAIM_KEY]: token });
+          return (await local.get([FIRST_RUN_CLAIM_KEY]))?.[FIRST_RUN_CLAIM_KEY] === token;
+        } catch (_storageError) {
+          // Nothing could be recorded: this page still opens the prompt, as before.
+          return true;
+        }
+      };
+      const locks = options.navigator?.locks;
+      if (typeof locks?.request === 'function') {
+        try {
+          return await locks.request(FIRST_RUN_LOCK, attempt) === true;
+        } catch (_lockError) { /* No lock for this page: claim with the token alone. */ }
+      }
+      return attempt();
     }
 
     function nativeVersionOf(compatibility = {}) {

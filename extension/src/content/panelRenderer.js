@@ -472,11 +472,13 @@
         icon.className = 'codex-plugin-confirm-icon';
         icon.alt = '';
         icon.setAttribute('aria-hidden', 'true');
-        icon.src = options.getIconUrl?.() || '';
+        // A dialog about one record (config.brandId) wears that record's agent
+        // brand; otherwise the panel's.
+        icon.src = options.getIconUrl?.(config.brandId) || '';
         const titleWrap = doc.createElement('div');
         const brand = doc.createElement('div');
         brand.className = 'codex-plugin-confirm-brand';
-        brand.textContent = tr('confirmBrand');
+        brand.textContent = (config.brandId && options.getBrandLabel?.(config.brandId)) || tr('confirmBrand');
         const titleEl = doc.createElement('div');
         titleEl.className = 'codex-plugin-confirm-title';
         titleEl.textContent = title;

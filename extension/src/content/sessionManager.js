@@ -107,7 +107,8 @@
 
   async function clearEvictedHistory(room) {
     for (const { sessionId, cleanup } of room?.deleted || []) {
-      if (cleanup?.inScope()) await clearDeletedHistory(sessionId, cleanup, { quiet: room.deleted.length > 1 });
+      // A batch reported its outcome once, even when it stopped after one.
+      if (cleanup?.inScope()) await clearDeletedHistory(sessionId, cleanup, { quiet: room.batch === true || room.deleted.length > 1 });
     }
   }
 
@@ -157,6 +158,28 @@
     return (getState().sessions || []).filter(isDisplayableSession).length;
   }
 
+  // Forks waiting for Native, by token: each will add a session (never deleted
+  // to make room meanwhile: its source session id is kept here).
+  const pendingForks = new Map();
+
+  // Taken places: displayable sessions, the empty active session (the user
+  // types into it next) and, for a new session, every fork still waiting for
+  // Native. A fork's own checks do not count other pending forks: each fork
+  // checks again when Native answers.
+  function countSessionSlots({ fork = false } = {}) {
+    const active = getActiveSession(getState());
+    const activeEmpty = active && !isDisplayableSession(active) ? 1 : 0;
+    return countDisplayableSessions() + activeEmpty + (fork ? 0 : pendingForks.size);
+  }
+
+  // A fork that passed its first check holds a place until it is added or
+  // dropped; call the returned function to release it.
+  function reserveSessionSlot(sourceSessionId = '') {
+    const token = {};
+    pendingForks.set(token, String(sourceSessionId || ''));
+    return () => { pendingForks.delete(token); };
+  }
+
   // The session cap is enforced here and never by normalization: one more
   // session first deletes sessions the user agreed to delete, named in the
   // dialog, through the same path as a manual delete (shared deletion,
@@ -168,16 +191,24 @@
   // still need their Native cleanup when there is no room after all.
   async function makeRoomForSession(draftScope, options = {}) {
     const room = { ready: false, deleted: [] };
-    if (countDisplayableSessions() < SESSION_LIMIT) return { ...room, ready: true };
+    if (countSessionSlots(options) < SESSION_LIMIT) return { ...room, ready: true };
     const exclusions = await readEvictionExclusions();
     if (getDraftScope?.() !== draftScope) return room;
-    const count = countDisplayableSessions();
+    const count = countSessionSlots(options);
     if (count < SESSION_LIMIT) return { ...room, ready: true };
     const state = getState();
     const needed = count - SESSION_LIMIT + 1;
+    const { shared, stored } = exclusions;
     const victims = pickSessionsToEvict(state.sessions, needed, {
-      ...exclusions,
-      excludeIds: [state.activeSessionId, ...(options.excludeIds || [])],
+      projectId: exclusions.projectId,
+      activeSessionByProject: exclusions.activeSessionByProject,
+      shared,
+      storedUpdatedAt: exclusions.storedUpdatedAt,
+      // A stored record that is not the version this view shows changed
+      // elsewhere: never offered, like a session changed in the last ten minutes.
+      excludeIds: [state.activeSessionId, ...(options.excludeIds || []), ...pendingForks.values(),
+        ...(state.sessions || []).filter(session => stored?.records.has(session.id)
+          && !sameStoredVersion(session, stored.records.get(session.id))).map(session => session.id)],
       isBusy: session => isSessionRunning(session) || isSessionBusy?.(session) === true
     });
     if (victims.length < needed) {
@@ -187,16 +218,22 @@
       return room;
     }
     const titles = victims.map(evictionTitle);
-    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
-    // The dialog approves these versions only: work another tab saves into a
-    // listed session while the dialog is open must not be deleted with it.
-    const versions = await captureEvictionVersions(victims, shared);
-    if (getDraftScope?.() !== draftScope) return room;
+    // The dialog approves these versions only, each taken whole from the same
+    // stored snapshot that chose it: work another tab saves into a listed
+    // session after that read, or while the dialog is open, keeps it.
+    const versions = captureEvictionVersions(victims, shared, stored);
+    // Antigravity keeps its own history: the copy says so for those sessions,
+    // and the dialog wears the brand the listed sessions share.
+    const antigravity = victims.map(victim => isAntigravitySession?.(victim) === true);
+    const brands = new Set(antigravity.map(agy => (agy ? 'antigravity' : 'codex')));
+    const brandId = brands.size === 1 ? [...brands][0] : undefined;
     const choice = await showPluginConfirm(needed > 1 ? {
       title: tr('sessionEvictExcessTitle'),
-      message: [tr('sessionEvictExcessMessage', { count, limit: SESSION_LIMIT, excess: needed }), '',
-        ...titles.map(title => `• ${title}`)].join('\n'),
+      message: [tr(antigravity.some(Boolean) ? 'sessionEvictExcessMessageAntigravity' : 'sessionEvictExcessMessage',
+        { count, limit: SESSION_LIMIT, excess: needed }), '',
+      ...titles.map((title, index) => `• ${antigravity[index] ? tr('sessionEvictAntigravityMark', { title }) : title}`)].join('\n'),
       destructive: true,
+      brandId,
       choices: [
         { value: 'cancel', label: tr('confirmDefaultCancel') },
         { value: 'choose', label: tr('sessionEvictExcessChoose'), secondary: true },
@@ -204,8 +241,9 @@
       ]
     } : {
       title: tr('sessionEvictTitle'),
-      message: tr('sessionEvictMessage', { limit: SESSION_LIMIT, title: titles[0] }),
+      message: tr(antigravity[0] ? 'sessionEvictMessageAntigravity' : 'sessionEvictMessage', { limit: SESSION_LIMIT, title: titles[0] }),
       destructive: true,
+      brandId,
       choices: [
         { value: 'cancel', label: tr('confirmDefaultCancel') },
         { value: 'choose', label: tr('sessionEvictChooseAnother'), secondary: true },
@@ -218,44 +256,76 @@
       return room;
     }
     if (choice !== 'delete') return room;
-    const quiet = needed > 1;
+    // Several sessions report once, as a batch; one session reports as a manual delete does.
+    const batch = needed > 1;
+    room.batch = batch;
+    let failure = null;
+    const report = { approved: true, quiet: batch, batch, onFailure: info => { failure = info; } };
+    // Check every approved session before deleting any: if one changed, became
+    // busy or cannot be checked, nothing is deleted.
+    const plans = [];
     for (const victim of victims) {
-      let skipped = false;
-      const cleanup = await deleteFromView(victim.id, shared, { approved: true, quiet,
-        version: versions.get(victim.id), onSkipped: () => { skipped = true; } });
-      // deleteFromView already explained a refusal. A session that changed or
-      // became busy elsewhere is skipped like the project cleanup skips it;
-      // any other refusal stops here. Either way there is no room.
-      if ((getState().sessions || []).some(session => session.id === victim.id)) {
-        if (skipped && getDraftScope?.() === draftScope) continue;
+      failure = null;
+      const plan = await prepareDelete(victim.id, shared, { ...report, version: versions.get(victim.id) });
+      if (!plan) {
+        if (batch) reportEvictionShortfall(room, needed, victim, failure);
+        return room;
+      }
+      plans.push(plan);
+      if (getDraftScope?.() !== draftScope) return room;
+    }
+    for (const plan of plans) {
+      failure = null;
+      const cleanup = await commitDelete(plan, report);
+      // A refusal or uncertain outcome was explained; deleting the rest would
+      // not make room, so the cleanup stops here.
+      if ((getState().sessions || []).some(session => session.id === plan.sessionId)) {
+        if (batch) reportEvictionShortfall(room, needed, plan.target, failure);
         break;
       }
-      room.deleted.push({ sessionId: victim.id, cleanup });
+      room.deleted.push({ sessionId: plan.sessionId, cleanup });
       if (getDraftScope?.() !== draftScope) break;
     }
-    if (quiet && room.deleted.length) {
+    if (batch && room.deleted.length === needed) {
       showPluginToast(tr('sessionEvictExcessDoneToast', { count: room.deleted.length }), { status: 'success', key: 'session-limit' });
     }
     room.ready = room.deleted.length === needed && getDraftScope?.() === draftScope;
     return room;
   }
 
+  // One notice for a batch that stopped: how many were deleted (exactly the
+  // confirmed ones), then which session stopped it and why.
+  function reportEvictionShortfall(room, total, session, failure) {
+    const deleted = room.deleted.length;
+    const summary = deleted
+      ? tr('sessionEvictExcessPartialToast', { deleted, total })
+      : (failure?.uncertain ? '' : tr('sessionEvictExcessNoneDeletedToast'));
+    const message = failure
+      ? tr('sessionEvictExcessKeptToast', { summary, reason: failure.message, title: evictionTitle(session) }).trim()
+      : summary;
+    if (message) showPluginToast(message, { status: 'warning', sticky: failure?.uncertain === true, key: 'session-limit' });
+  }
+
+  // The stored record is the version this view shows: same creation, last
+  // change and Codex thread (a save elsewhere moves updatedAt).
+  function sameStoredVersion(session, record) {
+    return record?.createdAt === session.createdAt && record?.updatedAt === session.updatedAt
+      && (record?.codexThreadId || '') === (session.codexThreadId || '');
+  }
+
   // Each victim's version as the dialog names it: the fields the delete path
-  // compares, and with shared sessions the stored revision (null: stored once
-  // but gone now), mirroring projectSessionCleanup's approved records.
-  async function captureEvictionVersions(victims, shared) {
+  // compares and, with shared sessions, the revision of the stored record that
+  // matched them in the same snapshot (null: not stored then), mirroring
+  // projectSessionCleanup's approved records. Without a snapshot the version
+  // is unverifiable and the delete refuses.
+  function captureEvictionVersions(victims, shared, stored) {
     const versions = new Map();
     for (const victim of victims) {
       const { createdAt, updatedAt, task, codexThreadId: threadId = '' } = victim;
       const version = { createdAt, updatedAt, task, threadId };
       if (shared) {
-        try {
-          const record = await StorageDb.getRecord('sessions', victim.id, { adopt: false });
-          if (record || StorageDb.wasSharedSessionStored(victim.id)) version.revision = record?.sharedRevision ?? null;
-        } catch (error) {
-          // Unverifiable now: the delete refuses with this error's notice.
-          version.error = error;
-        }
+        if (!stored || stored.error) version.error = stored?.error || new Error('Stored sessions unavailable.');
+        else version.revision = stored.records.has(victim.id) ? stored.records.get(victim.id).sharedRevision : null;
       }
       versions.set(victim.id, version);
     }
@@ -269,7 +339,9 @@
 
   // Another tab's open session (the project's last saved active session) and,
   // with shared sessions, records changed in the last ten minutes are never
-  // offered. An unreadable preference never blocks the cap.
+  // offered. An unreadable preference never blocks the cap. With shared
+  // sessions, the one list read here is also the snapshot every listed
+  // session's version comes from (stored.error when it could not be read).
   async function readEvictionExclusions() {
     const scope = getScope?.() || {};
     let activeSessionByProject = {};
@@ -286,28 +358,36 @@
     // when each session last changed. (No per-tab presence exists, so an idle
     // session open elsewhere is protected only as that project's last open one.)
     const storedUpdatedAt = {};
-    if (shared && scope.projectId) {
+    let stored = null;
+    if (shared) {
+      stored = { records: new Map(), error: null };
       try {
+        if (!scope.projectId) throw new Error('No project to read stored sessions for.');
         for (const record of await StorageDb.getAllByIndex('sessions', 'projectId', scope.projectId) || []) {
           if (record?.id && (!scope.accountScopeId || record.accountScopeId === scope.accountScopeId)) {
             storedUpdatedAt[record.id] = record.updatedAt;
+            stored.records.set(record.id, record);
           }
         }
-      } catch (_error) { /* this view's own times still apply */ }
+      } catch (error) {
+        // This view's own times still choose; every shared delete refuses.
+        stored = { records: new Map(), error };
+      }
     }
-    return { projectId: scope.projectId || '', activeSessionByProject, shared, storedUpdatedAt };
+    return { projectId: scope.projectId || '', activeSessionByProject, shared, storedUpdatedAt, stored };
   }
 
   // Fork gate: same cap and dialog as a new session. Never evicts the source.
+  // The empty active session counts as taken: the user types into it next.
   async function ensureSessionRoom(options = {}) {
-    if (countDisplayableSessions() < SESSION_LIMIT) return true;
+    if (countSessionSlots({ fork: true }) < SESSION_LIMIT) return true;
     // Another session change (such as an open session-limit dialog) holds the
     // transition: there is no room, and the user learns why the fork stopped.
     if (transitionToken) {
       showPluginToast(tr('forkRunSessionBusy'), { status: 'warning', key: 'session-fork-busy' });
       return false;
     }
-    const room = await withSessionTransition(scope => makeRoomForSession(scope, options));
+    const room = await withSessionTransition(scope => makeRoomForSession(scope, { ...options, fork: true }));
     await clearEvictedHistory(room);
     return room?.ready === true;
   }
@@ -346,13 +426,39 @@
   }
 
   async function deleteFromView(sessionId, shared, options = {}) {
+    const plan = await prepareDelete(sessionId, shared, options);
+    if (!plan) return;
+    const { target, lastSession, empty } = plan;
+    // A session deleted to make room was already confirmed by name.
+    const approved = empty || options.approved === true || await showPluginConfirm({
+      title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
+      // The record's own agent decides what Native can clear, not the panel's,
+      // and names the dialog.
+      message: lastSession
+        ? tr(isAntigravitySession?.(target) ? 'resetSessionMessageAntigravity' : 'resetSessionMessage')
+        : [getSessionDisplayTitle(target), '',
+          tr(isAntigravitySession?.(target) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')].join('\n'),
+      confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
+      cancelLabel: tr('confirmDefaultCancel'),
+      destructive: true,
+      brandId: isAntigravitySession?.(target) ? 'antigravity' : 'codex'
+    });
+    if (!approved) return;
+    return commitDelete(plan, options);
+  }
+
+  // Every check before a delete sends anything. Resolves to the delete plan,
+  // or to undefined once a refusal was explained (nothing was sent).
+  // options.version: the version the session-limit dialog named.
+  async function prepareDelete(sessionId, shared, options = {}) {
     const target = (getState().sessions || []).find(session => session.id === sessionId);
     if (!target) {
       return;
     }
     const toastKey = deleteToastKey(sessionId);
     if (isSessionRunning(target)) {
-      showPluginToast(tr('deleteSessionRunningToast'), { status: 'warning', key: toastKey });
+      if (options.batch) options.onFailure?.({ message: tr('deleteSessionRunningToast'), uncertain: false });
+      else showPluginToast(tr('deleteSessionRunningToast'), { status: 'warning', key: toastKey });
       return;
     }
 
@@ -383,16 +489,14 @@
         throw Object.assign(new Error('Session busy.'), { code: 'history_clear_busy' });
       }
     };
-    let localOnly = false;
-    let committed = false;
-    // Set for a session deleted to make room: the version its dialog named.
+    const plan = { sessionId, shared, target, toastKey, lastSession, empty, scope, createdAt, threadId,
+      inScope, assertScope, assertCurrent, localOnly: false, expectedRevision: undefined };
     const { version } = options;
     try {
       // The dialog's version could not be read: refuse, and nothing was sent.
-      if (version?.error) throw Object.assign(new Error('Session version unavailable.'), { code: 'session_version_unverified' });
+      if (version?.error) throw unverifiedError();
       if (version && (version.createdAt !== createdAt || version.updatedAt !== updatedAt
         || version.task !== task || version.threadId !== threadId)) throw changed();
-      let expectedRevision;
       if (shared) {
         assertCurrent();
         // A read for confirmation must not adopt peer edits as this page's merge baseline.
@@ -402,7 +506,7 @@
           ? await read() : await StorageDb.withSharedLock('state', scope, read, { readOnly: true });
         assertCurrent();
         if (record === null && !StorageDb.wasSharedSessionStored(sessionId)) {
-          localOnly = true;
+          plan.localOnly = true;
         } else {
           if (!record || record.id !== sessionId || record.accountScopeUnavailable
             || record.accountScopeId !== scope.accountScopeId || record.projectId !== scope.projectId
@@ -410,59 +514,44 @@
             || !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1
             || (version?.revision !== undefined && record.sharedRevision !== version.revision)) throw changed();
           // Background deletes only this revision, so a later save still wins.
-          expectedRevision = record.sharedRevision;
+          plan.expectedRevision = record.sharedRevision;
         }
       }
+      return plan;
+    } catch (error) {
+      // A session deleted to make room is checked before anything is sent:
+      // any other failure here means it could not be checked.
+      const known = ['shared_session_conflict', 'history_clear_busy', 'session_version_unverified'].includes(error?.code);
+      reportDeleteFailure(plan, options.approved === true && !known ? unverifiedError() : error, false, options);
+      return;
+    }
+  }
 
-      // A session deleted to make room was already confirmed by name.
-      const approved = empty || options.approved === true || await showPluginConfirm({
-        title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
-        // The record's own agent decides what Native can clear, not the panel's.
-        message: lastSession
-          ? tr(isAntigravitySession?.(target) ? 'resetSessionMessageAntigravity' : 'resetSessionMessage')
-          : [getSessionDisplayTitle(target), '',
-            tr(isAntigravitySession?.(target) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')].join('\n'),
-        confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
-        cancelLabel: tr('confirmDefaultCancel'),
-        destructive: true
-      });
-      if (!approved) return;
+  function unverifiedError() {
+    return Object.assign(new Error('Session version unavailable.'), { code: 'session_version_unverified' });
+  }
 
+  // The destructive step of a checked plan. Resolves to the Native cleanup a
+  // stored session still needs, or to undefined.
+  async function commitDelete(plan, options = {}) {
+    const { sessionId, shared, scope, createdAt, threadId, inScope, assertScope, assertCurrent, localOnly } = plan;
+    let committed = false;
+    try {
       assertCurrent();
       if (localOnly) {
         await StorageDb.discardUnstoredSession(sessionId, { ...scope, createdAt, assertCurrent });
       } else if (shared) {
         // saveState fences the deletion with local tombstones before writing sessions.
         // Only enter that path once the shared transaction has committed.
-        const deleted = await StorageDb.deleteRecord('sessions', sessionId, { ...scope, expectedRevision, assertCurrent });
+        const deleted = await StorageDb.deleteRecord('sessions', sessionId,
+          { ...scope, expectedRevision: plan.expectedRevision, assertCurrent });
         if (deleted !== true) throw new Error('Unconfirmed session deletion.');
         committed = true;
       }
       if (!inScope()) return;
       assertCurrent();
     } catch (error) {
-      // Uncertain outcomes stay until dismissed; refusals that need no action
-      // expire. One key per session, so a retry's result replaces this one.
-      const unverified = error?.code === 'session_version_unverified';
-      const uncertain = committed || !['shared_session_conflict', 'history_clear_busy', 'session_version_unverified'].includes(error?.code);
-      const message = committed
-        ? tx('The saved session was deleted, but this page changed. Its local content was kept.',
-          '已删除存储的会话，但当前页面已发生变化，已保留页面中的内容。')
-        : error?.code === 'shared_session_conflict'
-          // Our own route/account change during the confirm is not another tab.
-          ? (inScope()
-            ? tx('This session changed in another tab and was not deleted. Check it, then try again.',
-              '此会话已在其他标签页中更改，未被删除。请查看后重试。')
-            : tx('The project or account changed while you were confirming, so the session was not deleted.',
-              '确认期间项目或账号已切换，会话未被删除。'))
-          : error?.code === 'history_clear_busy'
-            ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
-            : unverified
-              ? tx('Could not check this session before deleting. Nothing was deleted. Try again.', '删除前无法确认该会话的状态，未删除任何内容。请重试。')
-              : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
-      showPluginToast(message, { status: 'warning', sticky: uncertain, key: toastKey });
-      // An unverified session stops the cleanup, as before: only a changed or busy one is skipped.
-      if (!uncertain && !unverified && inScope()) options.onSkipped?.();
+      reportDeleteFailure(plan, error, committed, options);
       return;
     }
 
@@ -470,11 +559,36 @@
     if (!localOnly) await saveState({ deletedSessionIds: [sessionId] });
     if (!inScope()) return;
     applyStateToPanel();
-    if (empty || localOnly) {
-      if (!options.quiet) showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: toastKey });
+    if (plan.empty || localOnly) {
+      if (!options.quiet) showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: plan.toastKey });
       return;
     }
     return { threadId, assertScope, inScope };
+  }
+
+  // Uncertain outcomes stay until dismissed; refusals that need no action
+  // expire. One key per session, so a retry's result replaces this one. A
+  // batch deleted to make room hands the reason to its caller, which reports
+  // the whole batch once.
+  function reportDeleteFailure(plan, error, committed, options = {}) {
+    const uncertain = committed || !['shared_session_conflict', 'history_clear_busy', 'session_version_unverified'].includes(error?.code);
+    const message = committed
+      ? tx('The saved session was deleted, but this page changed. Its local content was kept.',
+        '已删除存储的会话，但当前页面已发生变化，已保留页面中的内容。')
+      : error?.code === 'shared_session_conflict'
+        // Our own route/account change during the confirm is not another tab.
+        ? (plan.inScope()
+          ? tx('This session changed in another tab and was not deleted. Check it, then try again.',
+            '此会话已在其他标签页中更改，未被删除。请查看后重试。')
+          : tx('The project or account changed while you were confirming, so the session was not deleted.',
+            '确认期间项目或账号已切换，会话未被删除。'))
+        : error?.code === 'history_clear_busy'
+          ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
+          : error?.code === 'session_version_unverified'
+            ? tx('Could not check this session before deleting. Nothing was deleted. Try again.', '删除前无法确认该会话的状态，未删除任何内容。请重试。')
+            : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
+    if (options.batch) options.onFailure?.({ message, uncertain });
+    else showPluginToast(message, { status: 'warning', sticky: uncertain, key: plan.toastKey });
   }
 
   // quiet: a cleanup of several sessions reports its success once, not per session.
@@ -585,6 +699,7 @@
       startNewSession,
       switchSession,
       ensureSessionRoom,
+      reserveSessionSlot,
       isTransitioning: () => transitionToken !== null,
       deleteSessionWithConfirm,
       renderSessionList,

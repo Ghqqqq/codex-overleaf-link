@@ -332,11 +332,9 @@
       ['You can continue asking, or add more @context and run another check.', '可以继续追问，或加入更多 @context 后再检查。'],
       ['Review these tracked changes in Overleaf.', '请在 Overleaf 中查看这些文件的留痕修改。'],
       ['You can continue the session, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。'],
-      ['You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。'],
       ['The first queued follow-up will start next.', '接下来会自动启动队首的后续任务。'],
       ['Edit the task and run again.', '可以修改任务后重新运行。'],
       ['Continue the session, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。'],
-      ['Continue the conversation, or switch to Auto to let Codex edit files.', '可以继续追问，或切换到自动写入后让 Codex 修改文件。'],
       ['Switch to Auto only when you want Codex to edit files.', '只有希望 Codex 修改文件时，才需要切换到自动写入。'],
       ['Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。'],
       ['Check Overleaf manually before running again. Local mirror refresh and auto compile were skipped.', '再次运行前请先手动检查 Overleaf。本地 mirror 刷新和自动编译已跳过。'],
@@ -349,9 +347,16 @@
       ['If files still need to be deleted, rerun and confirm deletion separately.', '如果仍需要删除文件，请重新运行并单独确认删除。'],
       ['Expand the write result, review the skipped reasons, then retry after fixing them.', '请展开写入结果查看跳过原因，处理后可以重试。'],
       ['Adjust the task description and run again.', '可以调整任务描述后重新运行。'],
-      ['Continue the session or run the next task.', '可以继续追问，或运行下一项任务。'],
-      // Pre-v2.8.5 wording; the current pair above wins when re-localizing.
-      ['Continue the conversation or run the next task.', '可以继续追问，或运行下一项任务。']
+      ['Continue the session or run the next task.', '可以继续追问，或运行下一项任务。']
+    ]
+  };
+  // Next steps saved before v2.8.5 said "conversation". Each is read as the
+  // text that replaced it, so it re-localizes to the current pair in English too.
+  const LEGACY_META_COPY = {
+    nextStep: [
+      ['You can continue the conversation, or adjust @context and run again.', 'You can continue the session, or adjust @context and run again.'],
+      ['Continue the conversation, or switch to Auto to let Codex edit files.', 'Continue the session, or switch to Auto to let Codex edit files.'],
+      ['Continue the conversation or run the next task.', 'Continue the session or run the next task.']
     ]
   };
   // Skipped-write next steps are composed from the outcome copy and name only
@@ -440,8 +445,9 @@
     if (!entry) return row;
     const { tx } = options;
     let value = row.value;
-    const pair = (META_COPY[row.key] || []).find(values => values.some(candidate =>
-      candidate === value || brandCopy(candidate, 'antigravity') === value));
+    const matches = text => candidate => candidate === text || brandCopy(candidate, 'antigravity') === text;
+    const legacy = (LEGACY_META_COPY[row.key] || []).find(([saved]) => matches(value)(saved));
+    const pair = (META_COPY[row.key] || []).find(values => values.some(matches(legacy ? legacy[1] : value)));
     if (pair) value = tx(...pair);
     if (row.key === 'nextStep') value = localizeErrorNextStep(value, tx);
     if (row.key === 'writeResult') {
