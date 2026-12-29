@@ -668,7 +668,7 @@
       }
       saveStateSoon();
     },
-    callPageBridge, tx, toast: showPluginToast
+    callPageBridge, tx, toast: showPluginToast, icons: Modules.PanelIcons
   });
   const chatQuoteView = Modules.ChatQuoteView.create({
     getPanel: () => panel,
@@ -3468,6 +3468,9 @@
       clearTask: () => {
         panel.querySelector('[data-task]').value = '';
         composerDraftEditedHere = false;
+        // The queued item carries the skill in its submission context.
+        composerSkillInvocation = null;
+        renderComposerSkillInvocation();
         selectionContextView.clear();
         updateSessionById(state.activeSessionId, { task: '', chatQuotes: emptyChatQuotes });
         noteDraftChatQuotesCleared();
@@ -4264,13 +4267,18 @@
     const trigger = getSlashTrigger();
     if (trigger) {
       const query = trigger.query.toLowerCase();
+      // A running task only accepts a skill for the queued follow-up, and
+      // /compact would consume a message typed after the token.
+      const running = Boolean(currentRunView);
       const commands = getSlashCommands().filter(command => {
+        if (running && command.kind !== 'codex-overleaf-skill' && command.kind !== 'codex-local-skill') return false;
+        if (command.kind === 'compact' && trigger.hasText) return false;
         return !query
           || command.title.toLowerCase().includes(query)
           || command.id.toLowerCase().includes(query)
           || String(command.searchName || '').toLowerCase().includes(query);
       });
-      renderSlashMenu(commands, { query });
+      renderSlashMenu(commands, { query, label: tr('slashMenuLabel') });
       return;
     }
     const atTrigger = getAtFileTrigger();
@@ -4288,7 +4296,7 @@
   // actually attaches the file to the run.
   function getAtFileTrigger() {
     const input = panel?.querySelector('[data-task]');
-    if (!input || currentRunView) {
+    if (!input) {
       return null;
     }
     const cursor = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
@@ -4318,9 +4326,12 @@
     const files = contextTrayController.getContextProjectFiles(
       contextTrayController.getContextProject()?.files || []
     ).filter(file => file.selectable !== false && file.kind !== 'binary');
+    // While a task runs, @ uses the cached list: an empty list refreshes only
+    // the page tree, and the source ZIP download waits until the run ends.
+    const running = Boolean(currentRunView);
     if (!files.length) {
-      ensureContextFilesForAtMenu();
-    } else {
+      ensureContextFilesForAtMenu({ treeOnly: running });
+    } else if (!running) {
       // The background prefetch stops at the page tree; @ use completes it from the exact list.
       contextTrayController.ensureExactContextFiles()?.then(refreshActiveAtFileMenu);
     }
@@ -4366,19 +4377,20 @@
         loading.textContent = tr('atMenuLoading');
         menu.append(loading);
         menu.hidden = false;
+        syncSlashMenuActiveDescendant(null);
         return;
       }
       closeSlashMenu();
       return;
     }
-    renderSlashMenu(entries, { query });
+    renderSlashMenu(entries, { query, label: tr('atMenuLabel') });
   }
 
   // Lazy one-shot load: the tray's file list is usually warm (panel open
   // prefetches), but a cold first @ must trigger a load and re-render once
   // the list lands — only if the @ trigger is still active by then.
   let atMenuFilesLoad = 'idle';
-  function ensureContextFilesForAtMenu() {
+  function ensureContextFilesForAtMenu({ treeOnly = false } = {}) {
     if (atMenuFilesLoad !== 'idle') {
       return;
     }
@@ -4386,7 +4398,7 @@
     // loadContextFiles never rejects (it settles errors internally), so
     // completion always lands in then(); 'done' with an empty list simply
     // renders no menu — a later tray load repopulates the same source.
-    Promise.resolve(loadContextFiles({})).then(() => {
+    Promise.resolve(loadContextFiles(treeOnly ? { background: true } : {})).then(() => {
       atMenuFilesLoad = 'done';
       refreshActiveAtFileMenu();
     });
@@ -4441,20 +4453,23 @@
 
   function getSlashTrigger() {
     const input = panel?.querySelector('[data-task]');
-    if (!input || currentRunView) {
+    if (!input) {
       return null;
     }
     const cursor = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
     const before = input.value.slice(0, cursor);
     const after = input.value.slice(cursor);
     const match = /^\/([^\s/]*)$/.exec(before);
-    if (!match || after.trim()) {
+    if (!match) {
       return null;
     }
+    // The token may lead a message ("/skill rest of message"); choosing a
+    // skill removes only the token and keeps the text that follows.
     return {
       query: match[1] || '',
       start: 0,
-      end: cursor
+      end: cursor,
+      hasText: Boolean(after.trim())
     };
   }
 
@@ -4473,16 +4488,23 @@
     node.append(text.slice(0, at), mark, text.slice(at + query.length));
   }
 
-  function renderSlashMenu(commands = [], { query = '' } = {}) {
+  function renderSlashMenu(commands = [], { query = '', label: menuLabel = '' } = {}) {
     const menu = panel?.querySelector('[data-slash-menu]');
     if (!menu) {
       return;
     }
+    // A re-render (typing, a skills catalog landing) keeps the highlighted
+    // entry by id, so Enter only runs the entry the user sees highlighted.
+    const previousActiveId = menu.hidden ? '' : getActiveSlashMenuButton(menu)?.dataset.slashCommand || '';
     menu.textContent = '';
     if (!commands.length) {
       menu.hidden = true;
+      syncSlashMenuActiveDescendant(null);
       return;
     }
+    menu.id = menu.id || 'codex-slash-menu';
+    menu.setAttribute('role', 'listbox');
+    if (menuLabel) menu.setAttribute('aria-label', menuLabel);
     const usage = commands.some(command => command.kind === 'compact') ? getContextUsageDisplay().usage : null;
     const percent = usage?.contextWindow > 0 ? usage.usedTokens / usage.contextWindow * 100 : null;
     let group = '';
@@ -4491,11 +4513,14 @@
         group = command.group;
         const label = document.createElement('div');
         label.className = 'codex-slash-menu-group';
+        label.setAttribute('role', 'presentation');
         label.textContent = tr(SLASH_MENU_GROUPS[group]);
         menu.append(label);
       }
       const button = document.createElement('button');
       button.type = 'button';
+      button.id = `${menu.id}-option-${index}`;
+      button.setAttribute('role', 'option');
       button.dataset.slashCommand = command.id;
       button.dataset.slashCommandKind = command.kind || '';
       if (command.disabled) {
@@ -4510,7 +4535,7 @@
       if (command.scope) {
         button.dataset.slashSkillScope = command.scope;
       }
-      button.dataset.active = index === 0 ? 'true' : 'false';
+      button.dataset.active = 'false';
       const icon = document.createElement('span');
       icon.className = 'codex-slash-menu-icon';
       icon.innerHTML = Modules.PanelIcons.svg(SLASH_MENU_ICONS[command.kind] || 'file');
@@ -4542,6 +4567,7 @@
     const foot = document.createElement('div');
     foot.className = 'codex-slash-menu-foot';
     foot.dataset.slashMenuFoot = '';
+    foot.setAttribute('aria-hidden', 'true');
     for (const [keys, label] of [[['↑', '↓'], 'slashKeyMove'], [['Enter'], 'slashKeyRun'], [['Esc'], 'slashKeyClose']]) {
       const hint = document.createElement('span');
       for (const key of keys) hint.append(Object.assign(document.createElement('kbd'), { textContent: key }));
@@ -4550,10 +4576,24 @@
     }
     menu.append(foot);
     renderedSlashCommands = new Map(commands.map(command => [command.id, command]));
-    menu.dataset.activeIndex = '0';
+    const input = panel.querySelector('[data-task]');
+    input?.setAttribute('aria-controls', menu.id);
+    input?.setAttribute('aria-autocomplete', 'list');
     menu.hidden = false;
     menu.scrollTop = 0;
     updateSlashMenuLayout();
+    setSlashMenuActiveIndex(Math.max(0, commands.findIndex(command => command.id === previousActiveId)));
+  }
+
+  function getActiveSlashMenuButton(menu) {
+    return menu?.querySelector('[data-slash-command][data-active="true"]') || null;
+  }
+
+  // Screen readers follow the highlight through the textarea, which keeps focus.
+  function syncSlashMenuActiveDescendant(option) {
+    const input = panel?.querySelector('[data-task]');
+    if (option?.id) input?.setAttribute('aria-activedescendant', option.id);
+    else input?.removeAttribute('aria-activedescendant');
   }
 
   function updateSlashMenuLayout() {
@@ -4594,18 +4634,19 @@
       closeSlashMenu();
       return true;
     }
+    const current = buttons.findIndex(button => button.dataset.active === 'true');
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const current = Number(menu.dataset.activeIndex || 0);
       const delta = event.key === 'ArrowDown' ? 1 : -1;
-      const next = (current + delta + buttons.length) % buttons.length;
+      const next = current < 0 ? (delta > 0 ? 0 : buttons.length - 1) : (current + delta + buttons.length) % buttons.length;
       setSlashMenuActiveIndex(next);
       return true;
     }
     if (event.key === 'Enter') {
       event.preventDefault();
-      const active = buttons[Number(menu.dataset.activeIndex || 0)] || buttons[0];
-      selectSlashCommand(active.dataset.slashCommand);
+      // Enter runs only the visibly highlighted entry; with none, it first highlights one.
+      if (current < 0) setSlashMenuActiveIndex(0);
+      else selectSlashCommand(buttons[current].dataset.slashCommand);
       return true;
     }
     return false;
@@ -4620,8 +4661,10 @@
     menu.dataset.activeIndex = String(index);
     buttons.forEach((button, buttonIndex) => {
       button.dataset.active = buttonIndex === index ? 'true' : 'false';
+      button.setAttribute('aria-selected', buttonIndex === index ? 'true' : 'false');
     });
     const active = buttons[index];
+    syncSlashMenuActiveDescendant(menu.hidden ? null : active);
     if (!active || !menu.clientHeight) return;
     // Wrapping to the first item also reveals its group label.
     if (index === 0) {
@@ -4682,7 +4725,10 @@
     if (!input || !trigger) {
       return;
     }
-    input.value = `${input.value.slice(0, trigger.start)}${input.value.slice(trigger.end)}`;
+    // Keep a message typed after the token, without the space that separated them.
+    const rest = input.value.slice(trigger.end);
+    input.value = `${input.value.slice(0, trigger.start)}${trigger.start === 0 ? rest.replace(/^\s+/, '') : rest}`;
+    input.setSelectionRange?.(input.value.length, input.value.length);
     state = { ...state, task: input.value };
     autosizeTaskTextarea();
     syncComposerSendAvailability();
@@ -4695,6 +4741,7 @@
     }
     menu.hidden = true;
     menu.dataset.activeIndex = '0';
+    syncSlashMenuActiveDescendant(null);
   }
 
   function activateSkillInstallerComposerContext() {
@@ -4766,6 +4813,7 @@
   }
 
   function renderComposerSkillInvocation() {
+    renderComposerWritingStyle();
     const context = panel?.querySelector('[data-composer-skill-context]');
     if (!context) {
       return;
@@ -4784,6 +4832,52 @@
       clear.title = clearLabel;
       clear.setAttribute('aria-label', clearLabel);
     }
+  }
+
+  // Write in My Style chip: shown when the next send (or queued follow-up)
+  // carries the style. It reads the same capture() submission uses, so an
+  // unloaded or unfinished setup shows nothing. The settings card re-renders
+  // after every load or toggle; observing it keeps the chip current.
+  let composerWritingStyleChip = null;
+  let composerWritingStyleHost = null;
+  let composerWritingStyleObserver = null;
+  function renderComposerWritingStyle() {
+    const chip = panel?.querySelector('[data-composer-writing-style]');
+    if (!chip) return;
+    const host = panel.querySelector('[data-writing-style-settings]');
+    if (host && host !== composerWritingStyleHost && typeof MutationObserver === 'function') {
+      composerWritingStyleObserver?.disconnect();
+      composerWritingStyleObserver = new MutationObserver(() => renderComposerWritingStyle());
+      composerWritingStyleObserver.observe(host, { childList: true });
+      composerWritingStyleHost = host;
+    }
+    if (composerWritingStyleChip !== chip) {
+      composerWritingStyleChip = chip;
+      chip.addEventListener('click', openWritingStyleSettings);
+    }
+    let style = null;
+    try {
+      style = writingStyleSettings.capture();
+    } catch (_error) {
+      // Still loading or not set up: submission reports that itself.
+    }
+    chip.hidden = !style;
+    chip.textContent = '';
+    if (!style) return;
+    const icon = document.createElement('span');
+    icon.className = 'codex-composer-style-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = Modules.PanelIcons.svg('pencil');
+    const label = document.createElement('span');
+    label.className = 'codex-composer-style-label';
+    label.textContent = tr('composerWritingStyleChip', { name: style.label });
+    chip.append(icon, label);
+    chip.title = tr('composerWritingStyleChipTitle');
+  }
+
+  function openWritingStyleSettings() {
+    openCustomInstructionsSettings();
+    settingsPanelInstance?.revealGroup?.('writing-style')?.scrollIntoView?.({ block: 'start' });
   }
 
   function createDiffReviewElement(syncChanges, options = {}) {

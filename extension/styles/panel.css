@@ -5040,6 +5040,37 @@
   color: var(--tl-fg-1);
 }
 
+/* Write in My Style indicator: quieter than the skill chip; opens Writing settings. */
+#codex-overleaf-panel .codex-composer-style-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: calc(100% - 20px);
+  min-height: 24px;
+  margin: 8px 10px 0;
+  padding: 3px 9px 3px 7px;
+  border: 1px solid var(--tl-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tl-fg-2);
+  font-size: var(--tl-text-xs, 11px);
+  line-height: 1.3;
+  cursor: pointer;
+}
+#codex-overleaf-panel .codex-composer-style-chip[hidden] { display: none; }
+#codex-overleaf-panel .codex-composer-style-chip:hover { background: var(--tl-hover); color: var(--tl-fg-1); }
+#codex-overleaf-panel .codex-composer-style-chip:focus-visible { outline: 2px solid var(--tl-accent); outline-offset: 2px; }
+#codex-overleaf-panel .codex-composer-style-icon { display: inline-grid; color: var(--tl-accent); }
+#codex-overleaf-panel .codex-composer-style-icon .codex-glyph { width: 12px; height: 12px; stroke-width: 1.4; }
+#codex-overleaf-panel .codex-composer-style-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #codex-overleaf-panel .codex-composer textarea {
   box-sizing: border-box;
   width: 100%;
@@ -7322,6 +7353,7 @@
   font-size: var(--tl-text-lg, 15px);
   line-height: 1;
 }
+#codex-overleaf-panel [data-composer-selection] button svg { width: 14px; height: 14px; }
 #codex-overleaf-panel [data-composer-selection] button:hover {
   background: var(--tl-hover);
   color: var(--tl-fg-1);
