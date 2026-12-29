@@ -3357,6 +3357,12 @@
     return answers[answers.length - 1] || '';
   }
 
+  // A retry's answer and an earlier attempt's distinct answer can both be on
+  // screen. Release protection only when a saved run keeps both.
+  function containsTrackedAnswers(run, pending) {
+    return containsAnswer(run, pending.assistant) && (!pending.earlier || containsAnswer(run, pending.earlier));
+  }
+
   function containsAnswer(run, assistant) {
     return Array.isArray(run?.events) && run.events.some(event => {
       if (isAnswerStream(event, true, 'any')) return typeof event.title === 'string' && event.title.trim() === assistant;
@@ -3380,7 +3386,7 @@
     // same record after both the session window and event filters apply.
     if (!restoredRuns.has(session)) restoredRuns.set(session, Modules.SessionState.normalizeRuns(session.runs));
     const restored = restoredRuns.get(session).find(item => Modules.SessionState.sameRunIdentity(item, run));
-    if (containsAnswer(restored, pending.assistant)) return run;
+    if (containsTrackedAnswers(restored, pending)) return run;
   }
 
   function protectsAnswer(pending) {
@@ -3390,7 +3396,7 @@
     // new project hydrates. Keep it protected without displaying its toast.
     const run = findRunRecord(pending.runId, pending.sessionId);
     return run?.runProjectId === pending.projectId && run.nativeRequestId === pending.requestId
-      && containsAnswer(run, pending.assistant);
+      && containsTrackedAnswers(run, pending);
   }
 
   async function getAnswerRecoveryBlockers() {
@@ -3441,12 +3447,13 @@
   function trackTerminalSave(owner, record) {
     const report = Array.isArray(record?.events) && record.events.findLast(event => event?.kind === 'report');
     const truncated = owner.answerTruncated === true;
-    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun({ finalOnly: true })
-      || getEarlierAttemptAnswer(record)).trim();
+    const earlier = sanitizeAssistantVisibleText(getEarlierAttemptAnswer(record)).trim();
+    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun({ finalOnly: true })).trim()
+      || earlier;
     if (!assistant) return null;
     const pending = {
       accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId, requestId: owner.nativeRequestId,
-      assistant, truncated,
+      assistant, earlier: earlier && earlier !== assistant ? earlier : '', truncated,
       key: (truncated ? 'bgsw-truncated:' : 'bgsw-save-conflict:') + owner.recordId,
       sessionId: owner.sessionId, runId: owner.recordId, status: owner.terminalStatus, finishedAt: record?.finishedAt,
       reportAt: report?.timestamp, answer: Modules.StorageDb.projectAnswerForStorage(report?.detailStructured?.conclusion)

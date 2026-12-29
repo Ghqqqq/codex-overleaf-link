@@ -765,6 +765,20 @@ test('an earlier attempt\'s visible final answer stays protected when the retry 
   assert.ok(!h.copyAction());
 });
 
+test('distinct answers from both attempts stay protected until a saved run keeps both', async () => {
+  const h = await runAnswer({ conflict: true, nativeError: retryError,
+    beforeRetry: [{ method: 'item/completed', params: { item: {
+      type: 'agentMessage', id: 'same', phase: 'final_answer', text: 'Earlier distinct final answer'
+    } } }], streamEvents: [{ method: 'item/completed', params: { item: {
+      type: 'agentMessage', id: 'same', phase: 'final_answer', text: 'New answer'
+    } } }] });
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  await h.peerRecovery();
+  assert.deepEqual(assistantRows(h).map(event => event.title), ['New answer']);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+});
+
 test('peer replay switches from the failed request without appending to or replacing its commentary', async () => {
   const delta = { method: 'item/agentMessage/delta', params: { itemId: 'same', delta: 'Answer from retry' } };
   for (const event of [delta, retryAnswer]) {
