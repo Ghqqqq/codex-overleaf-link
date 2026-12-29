@@ -81,8 +81,9 @@
             || original.updatedAt !== record.updatedAt || original.threadId !== (record.codexThreadId || '')) continue;
           try {
             assertCurrent();
-            await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope, projectId,
+            const committed = await StorageDb.deleteRecord('sessions', record.id, { accountScopeId: scope, projectId,
               expectedRevision: original.revision, assertCurrent });
+            if (committed === true) deps.onSessionDeleted?.({ accountScopeId: scope, projectId, sessionId: record.id });
             assertCurrent();
             deleted.push({ id: record.id, threadId: original.threadId });
           } catch (error) {

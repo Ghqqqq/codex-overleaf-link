@@ -276,6 +276,10 @@
       || event?.activity?.kind === 'message' || event?.technicalDetail?.type === 'codex.agent.message';
   }
 
+  function startsWithAnswer(conclusion, answer) {
+    return conclusion === answer || conclusion.startsWith(answer + '\n') || conclusion.startsWith(answer + ' ');
+  }
+
   function isRoutineCancellationEvent(event) {
     if (!event || event.failure || (event.kind && event.kind !== 'activity')
       || event.streamRole || event.technicalDetail) return false;
@@ -416,9 +420,11 @@
       if (event.kind === 'stream' && event.streamRole !== 'assistant') { diagnostics.push({ key, event }); return; }
       if (isAssistantMessage(event)) {
         const body = text(event.title).trim();
-        const alreadyFinal = report && (phase(event.streamPhase || event.activity?.messagePhase) === 'final_answer'
-          || (index === lastAssistant && body && finalText
-            && (finalText === body || finalText.startsWith(body + '\n') || finalText.startsWith(body + ' '))));
+        // A failure report can omit the final answer. Completed agentMessage
+        // snapshots collapse whitespace, while the report preserves Markdown.
+        const explicitFinal = phase(event.streamPhase || event.activity?.messagePhase) === 'final_answer';
+        const alreadyFinal = body && finalText && (index === lastAssistant || explicitFinal)
+          && (startsWithAnswer(finalText, body) || (explicitFinal && startsWithAnswer(finalText.replace(/\s+/g, ' '), body)));
         if (!body || alreadyFinal) return;
         startWork(event);
         ordered.push({ key: 'message:' + key, kind: 'message', event });

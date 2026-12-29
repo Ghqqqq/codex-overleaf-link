@@ -665,8 +665,8 @@
   function formatBlocker(blocker) {
     const labels = {
       unsaved: utx('Overleaf has not confirmed that this document is saved.', 'Overleaf 尚未确认当前文档已保存。'),
-      unsaved_answer: utx('An answer in an Overleaf tab is not saved. Reload that tab only if the warning says the answer can be recovered. You can also copy the answer and choose “I\'ve copied it”.',
-        '某个 Overleaf 标签页中有未保存的回答。仅当警告提示刷新可恢复回答时，才可刷新该标签页。也可以复制回答后点击“我已复制”。'),
+      unsaved_answer: utx('An answer in an Overleaf tab is not saved. Reloading may not recover it. Copy the answer in that tab, then choose “I\'ve copied it”.',
+        '某个 Overleaf 标签页中有未保存的回答，刷新后可能无法恢复。请到该标签页复制回答，再点击“我已复制”。'),
       active_run: utx('A Codex task is still running.', 'Codex 任务仍在运行。'),
       run: utx('A Codex task is still running in an Overleaf tab.', '某个 Overleaf 标签页中的 Codex 任务仍在运行。'),
       cancelling: utx('Cancellation is still settling.', '取消操作仍在收尾。'),

@@ -868,7 +868,7 @@
       restoredRunStoppedTitle: 'Stopped tracking this run after a page refresh',
       restoredRunStoppedDetail: 'The extension reloaded while this run was still marked in progress. It has been marked interrupted to avoid showing a stale status — run the task again to continue.',
       restoredRunStoppedStatus: 'Stopped tracking after a page refresh',
-      terminalSaveConflict: "This answer couldn't be saved because this session changed in another tab. Reload this tab to recover it.",
+      terminalSaveConflict: "This answer couldn't be saved because this session changed in another tab. Copy it before closing or reloading this tab. Reloading may not recover it.",
       runOwnerLost: 'The tab running this task was closed. Reload to see its final state.',
       // FailureReason structured-block section headings (design spec §10–§11).
       failureReason_section_heading: 'Reason',
@@ -1948,7 +1948,7 @@
       restoredRunStoppedTitle: '页面刷新后已停止跟踪这轮任务',
       restoredRunStoppedDetail: '扩展重新加载时发现这轮任务还标记为处理中。为了避免继续显示过期状态，已把它标记为中断；可以重新运行任务。',
       restoredRunStoppedStatus: '页面刷新后已停止跟踪',
-      terminalSaveConflict: '此会话已在其他标签页中更改，这条回答未能保存。请刷新本标签页以恢复。',
+      terminalSaveConflict: '此会话已在其他标签页中更改，这条回答未能保存。请在关闭或刷新本标签页前复制回答，刷新后可能无法恢复。',
       runOwnerLost: '运行此任务的标签页已关闭。请刷新以查看最终状态。',
       // FailureReason 结构块标题（设计规格 §10–§11）。
       failureReason_section_heading: '原因',

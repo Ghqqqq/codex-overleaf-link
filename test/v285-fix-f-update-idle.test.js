@@ -35,22 +35,31 @@ function page() {
     return controls.get(selector);
   }
   function element(tag) {
-    const events = new Map();
+    const events = new Map(), attributes = new Map();
     const node = {
       ownerDocument: document, tagName: tag.toUpperCase(), dataset: {}, style: { setProperty() {}, removeProperty() {} },
       classList: { add() {}, remove() {}, toggle() {}, contains: key => node.className?.split(' ').includes(key) },
       value: '', hidden: true, textContent: '', children: [], options: [], isConnected: true,
-      setAttribute() {}, removeAttribute() {}, getAttribute: () => null, matches: () => false,
+      setAttribute: (name, value) => attributes.set(name, value), removeAttribute: name => attributes.delete(name),
+      getAttribute: name => attributes.get(name) ?? null, matches: () => false,
       querySelector: control, querySelectorAll: () => [], closest: () => null, contains: () => false,
       append(...nodes) {
         for (const item of nodes) if (item?.tagName) {
           item.remove(); item.parentElement = this; this.children.push(item); item.onload?.();
         }
       },
+      get childNodes() { return this.children; },
       get firstChild() { return this.children[0]; }, get firstElementChild() { return this.children[0]; },
       get lastChild() { return this.children.at(-1); },
       appendChild(item) { this.append(item); return item; }, cloneNode: () => element(tag),
-      prepend() {}, after() {}, before() {}, insertBefore() {}, focus() {}, select() {}, replaceWith() {},
+      get nextSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1]; },
+      insertBefore(item, before) {
+        if (!before) return this.append(item);
+        item.remove();
+        item.parentElement = this;
+        this.children.splice(this.children.indexOf(before), 0, item);
+      },
+      prepend() {}, after() {}, before() {}, focus() {}, select() {}, replaceWith() {},
       replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
       remove() {
         if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(item => item !== this);
@@ -66,7 +75,8 @@ function page() {
   }
   Object.assign(document, element('document'), {
     compatMode: 'CSS1Compat', dispatchEvent() {}, documentElement: element('html'), body: element('body'),
-    createElement: element, createElementNS: (_, tag) => element(tag), createTextNode: text => ({ textContent: text }),
+    createElement: element, createElementNS: (_, tag) => element(tag),
+    createTextNode: text => Object.assign(element('text'), { textContent: text }),
     createDocumentFragment: () => element('fragment'), getElementById: () => null,
     querySelector: selector => selector.includes('ol-user-email') ? { getAttribute: () => email } : null
   });
@@ -93,7 +103,9 @@ function siteDb() {
     return req;
   }
   return { open: () => request({ transaction() {
-    const tx = { objectStore: () => ({ get: () => request(), put: record => request(record.id) }) };
+    const tx = { objectStore: () => ({
+      get: () => request(), put: record => request(record.id), getAll: () => request([]), clear: () => request()
+    }) };
     setImmediate(() => tx.oncomplete?.());
     return tx;
   } }) };
@@ -102,10 +114,10 @@ function siteDb() {
 // The worker writes real terminal journals to the in-memory session store.
 // Inject a conflict at the shared put boundary and a separate storage failure.
 async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer',
-  nativeError, streamPhase, fullHistory = false } = {}) {
+  nativeError, streamPhase, streamEvents, fullHistory = false, locale = 'en' } = {}) {
   const { db, chromeApi, local } = createNetwork();
   db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
-  local.codexOverleafPrefs = { loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
+  local.codexOverleafPrefs = { locale, loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
   const session = {}, timers = new Map(), onMessage = event();
   const reads = { history: 0, inventory: 0 };
   let run, retained, released, resumeHistory, finishing = false, failedWrites = 0, now = Date.now();
@@ -116,7 +128,14 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
       capabilities: Object.fromEntries(Compatibility.REQUIRED_CAPABILITIES.map(key => [key, true])) } : {};
     queueMicrotask(() => native.onMessage.emit({ id: request.id, ok: true, result }));
   } };
-  const storage = { ...chromeApi.storage, session: {
+  const storage = { ...chromeApi.storage, local: {
+    ...chromeApi.storage.local,
+    async get(keys, callback) {
+      const result = await chromeApi.storage.local.get(keys);
+      callback?.(result);
+      return result;
+    }
+  }, session: {
     async get(keys) {
       return structuredClone(keys == null ? session : Object.fromEntries([keys].flat().map(k => [k, session[k]])));
     },
@@ -205,9 +224,10 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
     stored.record.runs = Array.from({ length: 20 }, (_, i) => ({ id: 'other-' + i, status: 'completed', events: [] }));
     db.seed('sessions', stored);
   }
-  if (streamPhase) {
-    native.onMessage.emit({ id: run.id, event: { type: 'codex.session.event', detail: { method: 'item/completed',
-      params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } } } });
+  const streams = streamEvents || (streamPhase ? [{ method: 'item/completed',
+    params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } }] : []);
+  for (const detail of streams) {
+    native.onMessage.emit({ id: run.id, event: { type: 'codex.session.event', detail } });
     await tick();
   }
   finishing = true;
@@ -219,8 +239,25 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   if (holdHistory) await until(() => resumeHistory, 'Missing history check');
   else if (conflict && !nativeError) await until(() => toasts().some(item => item.dataset.status === 'failed'), 'Terminal warning missing');
   now += 31000;
+  const children = node => node.children.flatMap(child => [child, ...children(child)]);
+  const goTo = path => {
+    window.location.pathname = path;
+    sender.tab.url = sender.url = window.location.href;
+    window.emit('popstate');
+    fireTimers(0);
+  };
+  const confirmDeletion = async button => {
+    button.emit('click', { stopPropagation() {} });
+    await until(() => window.document.dialog?.className === 'codex-plugin-confirm', 'Missing deletion confirmation');
+    window.document.dialog.children[0].children.at(-1).children.at(-1).emit('click');
+  };
+  const list = window.querySelector('[data-session-list]');
+  const emptyList = () => !list.children.some(row => row.className === 'codex-session-row');
   return {
     record, toasts, probe, retained, fireTimers, session, reads,
+    workflow: () => window.querySelector('[data-run-events]').children.map(row => ({
+      kind: row.dataset.kind, text: [row, ...children(row)].map(node => node.textContent).join('')
+    })),
     get resumeHistory() { return resumeHistory; },
     pauseHistory() { holdHistory = true; },
     journal: () => session['codex-overleaf:run-journal:' + run.id],
@@ -252,26 +289,34 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
       await until(() => !this.journal() && record()?.status === 'interrupted', 'Peer did not replay and acknowledge the journal');
     },
     async deleteSession() {
-      const list = window.querySelector('[data-session-list]');
       const button = list.children.flatMap(row => row.children).find(item => item.className === 'codex-session-delete');
-      button.emit('click', { stopPropagation() {} });
-      await until(() => window.document.dialog?.className === 'codex-plugin-confirm', 'Missing deletion confirmation');
-      window.document.dialog.children[0].children.at(-1).children.at(-1).emit('click');
-      await until(() => !record() && !list.children.some(row => row.className === 'codex-session-row'), 'Session was not deleted');
+      await confirmDeletion(button);
+      await until(() => !record() && emptyList(), 'Session was not deleted');
+    },
+    async clearHistory(action) {
+      if (action === 'settings') {
+        await confirmDeletion(window.querySelector('[data-clear-all-history]'));
+      } else {
+        goTo('/project');
+        const dashboard = window.querySelector('[data-recent-projects-root]');
+        const button = () => children(dashboard).find(item => item.getAttribute(action) !== null);
+        await until(button, 'Dashboard action missing');
+        await confirmDeletion(button());
+        await until(() => !record(), 'Dashboard did not delete the session');
+        goTo('/project/' + projectId);
+      }
+      await until(() => !record() && emptyList() && window.__codexOverleafLifecycle.getActiveProjectId() === projectId,
+        'Cleared history still present in the editor');
     },
     async navigate(beforeHydration) {
       const next = 'abcdef0123456789abcdef01';
-      window.location.pathname = '/project/' + next;
-      sender.tab.url = sender.url = window.location.href;
-      window.emit('popstate');
-      fireTimers(0);
-      const list = window.querySelector('[data-session-list]');
+      goTo('/project/' + next);
       if (beforeHydration) {
         assert.ok(list.children.some(row => row.className === 'codex-session-row'));
         await beforeHydration();
       }
       await until(() => window.__codexOverleafLifecycle.getActiveProjectId() === next
-        && !list.children.some(row => row.className === 'codex-session-row'), 'New project did not hydrate');
+        && emptyList(), 'New project did not hydrate');
     },
     async stableProbe() { await probe(); now += 4000; return probe(); },
     async retrySave() {
@@ -444,6 +489,17 @@ test('malformed persisted runs, reports and journal bodies cannot release an ans
   assert.ok(h.copyAction());
 });
 
+test('a matching report dropped by reload normalization cannot retire the copy warning', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true });
+  const report = { kind: 'report', detailStructured: { conclusion: 'Full answer' } };
+  h.reads.malformed = [{ ...h.record(), status: 'interrupted', events: [report] }];
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+  report.title = 'Recovered answer';
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(!h.copyAction());
+});
+
 test('an eviction notice does not inspect a malformed surviving journal or reject asynchronously', async () => {
   const h = await runAnswer({ conflict: true });
   h.journal().final.assistantMessage = 42;
@@ -485,6 +541,24 @@ test('eviction during a history read leaves an actionable warning before the nex
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
 });
 
+for (const [eviction, locale] of [['peer', 'en'], ['local', 'zh']]) {
+  test(eviction + ' eviction during the initial read keeps copy-first guidance after dismissal', async () => {
+    const h = await runAnswer({ conflict: true, holdHistory: true, locale });
+    fillJournal(h);
+    if (eviction === 'peer') await h.peerList();
+    else h.fireTimers(900);
+    await until(() => !h.journal(), 'Journal was not evicted');
+    h.resumeHistory();
+    await until(h.copyAction, 'Missing copy action');
+    const warning = () => h.toasts().find(item => item.dataset.toastKey?.startsWith('bgsw-save-conflict:'));
+    const guidance = locale === 'en' ? /copy.*before.*reload/i : /(?:刷新.*前.*复制|先复制.*刷新)/;
+    assert.match(warning().dataset.baseText, guidance);
+    warning().children.find(item => item.className === 'codex-toast-close').emit('click');
+    assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+    assert.match(warning().dataset.baseText, guidance);
+  });
+}
+
 test('peer replay clears the copy warning despite the changed status and timestamps', async () => {
   const h = await runAnswer({ conflict: true, holdHistory: true });
   h.fireTimers(1500);
@@ -517,6 +591,19 @@ test('confirmed session deletion retires the full-answer copy warning', async ()
   assert.ok(!h.toasts().some(item => item.dataset.toastKey?.startsWith('bgsw-truncated:')));
 });
 
+for (const action of ['settings', 'data-session-delete-dash', 'data-project-clear']) {
+  test('confirmed history removal through ' + action + ' releases the deleted answer', async () => {
+    const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
+    assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+    await h.clearHistory(action);
+    const reads = h.reads.history;
+    const result = await h.stableProbe();
+    assert.ok(!result.blockers.includes('unsaved_answer'));
+    assert.equal(h.reads.history, reads);
+    assert.ok(!h.copyAction());
+  });
+}
+
 test('a replacement project does not display or count a previous project’s copy warning', async () => {
   const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
   const warning = () => h.toasts().find(item => item.dataset.toastKey?.startsWith('bgsw-truncated:'));
@@ -545,6 +632,37 @@ test('only a final assistant stream warrants a copy action after a Native failur
   const final = await runAnswer({ conflict: true, streamPhase: 'final_answer', nativeError });
   assert.ok((await final.stableProbe()).blockers.includes('unsaved_answer'));
   assert.ok(final.copyAction());
+});
+
+test('a final stream stays visible beside an error notice unless the report includes the answer', async () => {
+  const nativeError = { code: 'provider_auth_rejected', message: 'Access rejected' };
+  for (const conflict of [false, true]) {
+    const h = await runAnswer({ conflict, streamPhase: 'final_answer', nativeError });
+    const rows = h.workflow();
+    assert.deepEqual(rows.map(row => row.kind), ['message', 'notice']);
+    assert.equal(rows[0].text, 'Full answer');
+    assert.equal((await h.stableProbe()).blockers.includes('unsaved_answer'), conflict);
+    assert.equal(Boolean(h.copyAction()), conflict);
+  }
+  const answer = 'First paragraph.\n\nSecond paragraph.';
+  const success = await runAnswer({ streamPhase: 'final_answer', answer });
+  assert.ok(success.record().events.some(event => event.detailStructured?.conclusion === answer));
+  assert.ok(!success.workflow().some(row => row.kind === 'message'));
+});
+
+test('an empty commentary snapshot keeps its phase across unphased deltas on the same item', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true,
+    nativeError: { code: 'provider_auth_rejected', message: 'Access rejected' },
+    streamEvents: [
+      { method: 'item/started', params: { item: { type: 'agentMessage', id: 'note', phase: 'commentary', text: '' } } },
+      { method: 'item/agentMessage/delta', params: { itemId: 'note', delta: 'Checking ' } },
+      { method: 'item/agentMessage/delta', params: { itemId: 'note', delta: 'files' } }
+    ] });
+  assert.equal(h.workflow().find(row => row.kind === 'message')?.text, 'Checking files');
+  const reads = { ...h.reads };
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.deepEqual(h.reads, reads);
+  assert.ok(!h.copyAction());
 });
 
 async function updateCopy(locale) {

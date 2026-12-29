@@ -416,6 +416,7 @@
     normalizePanelState,
     openCustomInstructionsSettings: () => openCustomInstructionsSettings(),
     onHistoryRowJump: record => jumpToHistoryRun(record),
+    onHistoryCleared: accountScopeId => retireDeletedAnswers({ accountScopeId, allProjects: true }),
     resetProjectNameCache: scope => recentProjects.resetProjectNameCache(scope),
     clearHistoryComposer: () => {
       pendingRetryReplacement = null;
@@ -959,6 +960,7 @@
 
   const recentProjects = Modules.RecentProjects.create({
     ProjectSessionCleanup: Modules.ProjectSessionCleanup,
+    onSessionDeleted: retireDeletedAnswers,
     SessionPersistence: Modules.SessionPersistence,
     SessionState: Modules.SessionState,
     StorageDb: Modules.StorageDb,
@@ -3235,24 +3237,24 @@
       if (truncated && pending) {
         dismissRunSaveNotice(settledView.recordId);
         showUnsavedAnswer(pending, tx(
-          'This answer exceeds the history limit. Copy the full answer before closing this tab.',
-          '这条回答超过历史记录长度限制，请在关闭本标签页前复制完整回答。'));
+          'This answer exceeds the history limit. Copy the full answer before closing or reloading this tab.',
+          '这条回答超过历史记录长度限制，请在关闭或刷新本标签页前复制完整回答。'));
       } else if (saveError && !pending) {
         showRunSaveNotice(settledView, saveError);
       } else if (pending) Promise.resolve(receipt).then(async retained => {
         // Retention informs manual recovery guidance only. It never authorizes a Managed reload.
         if (!retained || settledView.retryUnverified) {
           showUnsavedAnswer(pending, tx(
-            'This answer could not be saved. Reload recovery is unavailable. Copy the answer before closing this tab.',
-            '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。'));
+            'This answer could not be saved. Copy it before closing or reloading this tab. Recovery is unavailable.',
+            '这条回答未能保存。请在关闭或刷新本标签页前复制回答，刷新后无法恢复。'));
           return;
         }
         const conflict = saveError.code === 'shared_session_conflict';
         const stored = conflict && await boundedRecoveryRead(Modules.StorageDb.getRecord('sessions', pending.sessionId, { adopt: false }));
         const hasRoom = Array.isArray(stored?.runs) && (stored.runs.length < 20 || stored.runs.some(run => run?.id === pending.runId));
         showUnsavedAnswer(pending, hasRoom ? tr('terminalSaveConflict') : tx(
-          'This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
-          '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'));
+          'This answer could not be saved. Copy it before closing or reloading this tab. Reloading may not recover it.',
+          '这条回答未能保存。请在关闭或刷新本标签页前复制回答，刷新后可能无法恢复。'));
       });
       if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
         try { await resumeOtWarmMirror('run-settled', getPendingMirrorRefresh?.()); }
@@ -3283,13 +3285,20 @@
     showPluginToast('', { key: pending.key, dismiss: true });
   }
 
+  // Dashboard deletes can target another project and can succeed only in part.
+  // Only Settings clears every project for the confirmed account.
+  function retireDeletedAnswers({ accountScopeId, projectId, sessionId, allProjects = false }) {
+    for (const pending of pendingTerminalSaves.values()) {
+      if (pending.accountScopeId === accountScopeId
+        && (allProjects || (pending.projectId === projectId && pending.sessionId === sessionId))) retireTerminalSave(pending);
+    }
+  }
+
   // SessionManager calls this reducer only after confirming deletion. Passive
   // refresh can roll back its entire view, so rendering never retires a warning.
   function deleteConfirmedSession(current, sessionId) {
     const next = deleteSession(current, sessionId);
-    for (const pending of pendingTerminalSaves.values()) {
-      if (pending.sessionId === sessionId && inAnswerScope(pending)) retireTerminalSave(pending);
-    }
+    retireDeletedAnswers({ accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId(), sessionId });
     return next;
   }
 
@@ -3351,9 +3360,11 @@
     if (session?.id !== pending.sessionId || session.accountScopeId !== pending.accountScopeId
       || session.projectId !== pending.projectId || session.accountScopeUnavailable || !Array.isArray(session.runs)) return;
     const run = session.runs.find(item => item?.id === pending.runId);
-    if (run && !run.forkSnapshot && run.runProjectId === pending.projectId
-      && (!run.runAccountScopeId || run.runAccountScopeId === pending.accountScopeId)
-      && containsAnswer(run, pending.assistant)) return run;
+    if (!run || run.forkSnapshot || run.runProjectId !== pending.projectId
+      || (run.runAccountScopeId && run.runAccountScopeId !== pending.accountScopeId)) return;
+    // Match only events a reloaded session keeps, including its title and event-limit checks.
+    const [restored] = Modules.SessionState.normalizeRuns([run]);
+    if (containsAnswer(restored, pending.assistant)) return run;
   }
 
   function protectsAnswer(pending) {
@@ -4332,6 +4343,7 @@
     }, compatibilityGate.compatibility));
     if (owner) {
       owner.nativeRequestId = tracked.id;
+      owner.messagePhases = new Map();
       // Keep the actual response separate from awaitRunStep's local abort race.
       owner.pendingNativeRun = tracked.promise;
       const record = findRunRecord(owner.recordId, owner.sessionId);
@@ -8118,6 +8130,7 @@
 
     const activity = mapAgentEventToActivity(event, {
       locale: getLocale(),
+      messagePhases: currentRunView?.messagePhases,
       providerId: owner?.executionSnapshot?.providerId || owner?.providerId,
       threadId: owner?.codexThreadId || event?.detail?.params?.threadId || ''
     });
