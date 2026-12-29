@@ -14,7 +14,7 @@ const { writeConvertedResponseAsSse } = require('./chatBridgeResponse');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
 const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -39,7 +39,7 @@ async function startAnthropicMessagesBridge({ launch, signal } = {}) {
     handleRequest({ req, res, launch, clientToken, activeRequests, history, continuationState }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, [launch.apiKey]) || 'The Anthropic provider bridge failed.';
+      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || 'The Anthropic provider bridge failed.';
       if (res.headersSent) {
         res.end(`event: response.failed\ndata: ${JSON.stringify({
           type: 'response.failed',
@@ -138,7 +138,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
     const upstream = await fetchWithRectification(launch, translated.body, controller.signal, lifecycle.touch);
     lifecycle.touch();
     if (!upstream.response.ok) {
-      forwardUpstreamError(upstream.response, upstream.errorText, res, launch.apiKey);
+      forwardUpstreamError(upstream.response, upstream.errorText, res, providerDiagnosticSecrets(launch));
       return;
     }
     const context = {
@@ -289,13 +289,13 @@ function buildAnthropicHeaders(launch = {}) {
   return headers;
 }
 
-function forwardUpstreamError(response, errorText, res, apiKey) {
+function forwardUpstreamError(response, errorText, res, secrets) {
   let message = `Provider returned HTTP ${response.status}.`;
   try {
     const parsed = JSON.parse(errorText || '{}');
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, response.status, 'provider_upstream_error', sanitizeProviderMessage(message, [apiKey]));
+  sendJsonError(res, response.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
 }
 
 function rememberHistory(history, responseId, messages, metadata = {}) {

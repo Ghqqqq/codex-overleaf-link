@@ -12,7 +12,7 @@ const { requiresReasoningContentReplay } = require('./providerReasoning');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
 const { fetchProvider, readProviderText, readProviderJson } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { isContextLimitError } = require('./providerContextError');
 const { logDebug } = require('./debugLog');
 const {
@@ -51,7 +51,7 @@ async function startChatCompletionsBridge({ launch, signal } = {}) {
     }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, [launch.apiKey]) || bridgeErrorMessage(code);
+      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -175,7 +175,7 @@ async function handleRequest({
     }, launch);
     lifecycle.touch();
     if (!upstream.ok) {
-      await forwardUpstreamError(upstream, res, launch.apiKey, lifecycle.touch, requestBody.stream !== false);
+      await forwardUpstreamError(upstream, res, providerDiagnosticSecrets(launch), lifecycle.touch, requestBody.stream !== false);
       return;
     }
     const context = {
@@ -257,7 +257,7 @@ async function handleRequest({
       throw providerError('provider_connection_timeout', 'The provider request was cancelled or timed out.');
     }
     if (error?.code === 'context_length_exceeded' && !res.headersSent) {
-      sendContextLimitError(res, sanitizeProviderMessage(error.message, [launch.apiKey]), requestBody.stream !== false);
+      sendContextLimitError(res, sanitizeProviderMessage(error.message, providerDiagnosticSecrets(launch)), requestBody.stream !== false);
       return;
     }
     throw error;
@@ -398,7 +398,7 @@ function bridgeErrorMessage(code) {
     : 'The local provider bridge failed.';
 }
 
-async function forwardUpstreamError(upstream, res, apiKey, onActivity, clientStream) {
+async function forwardUpstreamError(upstream, res, secrets, onActivity, clientStream) {
   const text = (await readProviderText(upstream, onActivity)).slice(0, MAX_ERROR_BYTES);
   let message = `Provider returned HTTP ${upstream.status}.`;
   let error;
@@ -408,10 +408,10 @@ async function forwardUpstreamError(upstream, res, apiKey, onActivity, clientStr
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
   if ([400, 413, 422].includes(upstream.status) && isContextLimitError(error || text)) {
-    sendContextLimitError(res, sanitizeProviderMessage(error ? message : text, [apiKey]), clientStream);
+    sendContextLimitError(res, sanitizeProviderMessage(error ? message : text, secrets), clientStream);
     return;
   }
-  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, [apiKey]));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
 }
 
 function sendContextLimitError(res, message, stream) {

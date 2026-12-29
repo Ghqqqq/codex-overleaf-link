@@ -1,53 +1,71 @@
 'use strict';
 
 const { providerError } = require('./providerProfile');
-const { sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
+const { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'];
-const MAX_ERROR_BYTES = 64 * 1024; // Same diagnostic window as the three bridges.
-// Match AgentTranscript's billing and plan limits plus balance errors.
-const QUOTA_MARKERS = /quota|billing|credits?(?![a-z])|balance(?![a-z])|(?:usage|credit|spend(?:ing)?)[_ -]?(?:hard[_ -]?)?limit|(?:^|[^a-z])plan.{0,40}(?:limit|exhausted)|余额不足|额度不足|配额不足/i;
+// Parse a complete error before the bridges' smaller forwarding window. Never
+// parse or display a byte-truncated JSON string or a partial credential.
+const MAX_ERROR_BYTES = 256 * 1024;
+const QUOTA_MARKERS = /\b(?:quota|credits?|balance|billing|payment required|top up)\b|余额|额度|配额/i;
+const LIMIT_REACHED = /\b(?:usage|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has been|is) )?(?:reached|exceeded)\b/i;
+// RESOURCE_EXHAUSTED also describes throttling, including on a named plan.
+const PLAN_EXHAUSTED = /\b(?:plan(?: (?:hard )?limit)?(?: is| has been)? exhausted|exhausted (?:your |the )?plan)\b/i;
 const errorContexts = new WeakMap();
 
 function isProviderQuotaError(status, evidence) {
-  return status === 402 || ([403, 429].includes(status) && QUOTA_MARKERS.test(evidence));
+  if (status === 402) return true;
+  if (status !== 403 && status !== 429) return false;
+  const normalized = evidence.replace(/[_ \t-]+/g, ' ');
+  return QUOTA_MARKERS.test(normalized) || LIMIT_REACHED.test(normalized) || PLAN_EXHAUSTED.test(normalized);
 }
 
-// The CLI may wrap an upstream error in a log line. Only display diagnostic
-// fields, never a serialized request, headers, or the entire CLI transcript.
-function providerErrorFields(text) {
+// Look only in diagnostic envelopes, including details[].reason. Metadata can
+// classify a failure but is never a substitute for a display message.
+function diagnosticEvidence(value, depth = 0) {
+  if (!value || depth > 5) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(item => diagnosticEvidence(item, depth + 1)).join('\n');
+  const fields = [value.code, value.error_code, value.type, value.status, value.reason, value.message,
+    value.description, value.msg, value.error_description].filter(item => typeof item === 'string');
+  for (const nested of [value.error, value.errors, value.detail, value.details]) {
+    if (nested) fields.push(diagnosticEvidence(nested, depth + 1));
+  }
+  return fields.join('\n');
+}
+
+function parseProviderError(text) {
+  if (typeof text !== 'string') return null;
   const start = text.indexOf('{');
   if (start === -1) return null;
   try {
-    const body = JSON.parse(text.slice(start, text.lastIndexOf('}') + 1));
-    const error = body.error || body.errors?.[0] || body;
-    return [error.message, body.message, error, error.detail, body.detail, error.reason,
-      error.description, body.error_description, error.msg, error.code, body.code,
-      error.error_code, body.error_code, error.type, body.type]
-      .filter(item => typeof item === 'string' && item.trim());
+    return JSON.parse(text.slice(start, text.lastIndexOf('}') + 1));
   } catch (_) {
     return null;
   }
 }
 
-function describeProviderFailure(status, value, secrets = []) {
-  const text = String(value || '').trim();
-  const fields = providerErrorFields(text);
+function describeProviderFailure(status, value, secrets = [], classify) {
+  const body = parseProviderError(value);
+  const evidence = body ? diagnosticEvidence(body) : String(value || '');
+  const quota = isProviderQuotaError(status, evidence);
+  const classification = classify?.(status, evidence);
   let reason;
-  let evidence;
-  if (fields) {
-    reason = fields[0];
-    evidence = fields.length ? fields.join('\n') : text;
+  if (body) {
+    const error = body.error || body.errors?.[0] || body;
+    reason = [error.message, body.message, error, error.detail, body.detail, error.description,
+      body.error_description, error.msg, error.reason].find(item => typeof item === 'string' && item.trim());
   } else {
     // Redact before selecting a line so a wrapped Authorization value cannot
     // lose its label. Avoid echoing fragments of malformed JSON.
-    evidence = text && sanitizeProviderMessage(text, secrets, Infinity);
-    const lines = evidence.split('{', 1)[0].trim().split(/\r?\n/);
+    const safe = evidence && sanitizeProviderMessage(evidence, secrets, Infinity);
+    const lines = safe.split('{', 1)[0].trim().split(/\r?\n/);
     reason = lines.findLast(line => /\berror:/i.test(line)) || lines.at(-1);
   }
   return {
     status,
-    quota: isProviderQuotaError(status, evidence),
+    quota,
+    classification,
     reason: reason ? sanitizeProviderReason(reason, secrets) : ''
   };
 }
@@ -77,7 +95,9 @@ async function fetchProvider(url, options, launch = {}) {
       if (!response.ok && (launch.connectionTest || [402, 403, 429].includes(response.status))) {
         const failure = { status: response.status, quota: response.status === 402 };
         if (launch.connectionTest) launch.connectionTest.failure = failure;
-        errorContexts.set(response, { failure, apiKey: launch.apiKey });
+        errorContexts.set(response, {
+          failure, classify: launch.connectionTest?.classify, secrets: providerDiagnosticSecrets(launch, headers)
+        });
       }
       return response;
     }
@@ -109,10 +129,16 @@ function providerResponseText(response, text) {
   const context = errorContexts.get(response);
   if (!context) return text;
   errorContexts.delete(response);
-  const { failure, apiKey } = context;
-  // Never take a partial credential from an oversized error body.
-  if (text.length > MAX_ERROR_BYTES) failure.quota = isProviderQuotaError(response.status, text);
-  else Object.assign(failure, describeProviderFailure(response.status, text, [apiKey]));
+  const { failure, secrets, classify } = context;
+  if (Buffer.byteLength(text) > MAX_ERROR_BYTES) {
+    const prefix = Buffer.from(text.slice(0, MAX_ERROR_BYTES)).subarray(0, MAX_ERROR_BYTES).toString('utf8');
+    failure.quota = isProviderQuotaError(response.status, prefix);
+    failure.classification = classify?.(response.status, prefix);
+    failure.reason = 'The provider returned an oversized error response.';
+  } else {
+    Object.assign(failure, describeProviderFailure(response.status, text, secrets, classify));
+  }
+  // Context recovery and Anthropic correction consume the original error.
   if (!failure.quota) return text;
   const reason = failure.reason || 'The provider quota or billing limit was reached.';
   return JSON.stringify({ error: { message: '[provider_quota_exceeded] ' + reason } });

@@ -5,7 +5,7 @@ const http = require('node:http');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
 const { fetchProvider, readProviderText } = require('./providerHttp');
-const { sanitizeProviderMessage } = require('./providerRedaction');
+const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -35,7 +35,7 @@ async function startResponsesPassthroughBridge({ launch, signal } = {}) {
     handleRequest({ req, res, launch, clientToken, activeRequests, history }).catch(error => {
       if (res.writableEnded) return;
       const code = normalizeBridgeErrorCode(error?.code);
-      const message = sanitizeProviderMessage(error?.message, [launch.apiKey]) || bridgeErrorMessage(code);
+      const message = sanitizeProviderMessage(error?.message, providerDiagnosticSecrets(launch)) || bridgeErrorMessage(code);
       if (res.headersSent) {
         const payload = {
           type: 'response.failed',
@@ -150,11 +150,11 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
     }, launch);
     lifecycle.touch();
     if (!upstream.ok) {
-      await forwardUpstreamError(upstream, res, launch.apiKey, lifecycle.touch);
+      await forwardUpstreamError(upstream, res, providerDiagnosticSecrets(launch), lifecycle.touch);
       return;
     }
     if (route === 'compact') {
-      await forwardCompactResponse(upstream, res, lifecycle.touch, launch.apiKey);
+      await forwardCompactResponse(upstream, res, lifecycle.touch, providerDiagnosticSecrets(launch));
       return;
     }
 
@@ -167,7 +167,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
           'The provider returned a non-streaming payload for a streaming Responses request.'
         );
       }
-      response = await forwardResponsesSse(upstream, res, lifecycle.touch, launch.apiKey);
+      response = await forwardResponsesSse(upstream, res, lifecycle.touch, providerDiagnosticSecrets(launch));
     } else {
       const text = await readProviderText(upstream, lifecycle.touch);
       try {
@@ -176,7 +176,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
         throw providerError('provider_response_invalid', 'The provider returned an invalid Responses JSON response.');
       }
       lifecycle.touch();
-      sanitizeProtocolErrors(response, launch.apiKey, hasDuplicateJsonKeys(text));
+      sanitizeProtocolErrors(response, providerDiagnosticSecrets(launch), hasDuplicateJsonKeys(text));
       if (requestBody.stream !== false) writeBufferedResponseAsSse(res, response);
       else sendJson(res, 200, response);
     }
@@ -485,7 +485,7 @@ function writeBufferedResponseAsSse(res, response) {
   res.end();
 }
 
-async function forwardResponsesSse(upstream, res, onActivity, apiKey) {
+async function forwardResponsesSse(upstream, res, onActivity, secrets) {
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-store',
@@ -498,7 +498,7 @@ async function forwardResponsesSse(upstream, res, onActivity, apiKey) {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const observer = { buffer: '', position: 0, lineStart: 0, terminalResponse: null };
   const forward = frame => {
-    const safeFrame = inspectSseFrame(observer, frame, apiKey);
+    const safeFrame = inspectSseFrame(observer, frame, secrets);
     if (!res.writableEnded) res.write(safeFrame);
   };
   let complete = false;
@@ -546,7 +546,7 @@ function forwardSseText(observer, text, forward, flush = false) {
   }
 }
 
-function inspectSseFrame(observer, frame, apiKey) {
+function inspectSseFrame(observer, frame, secrets) {
   if (Buffer.byteLength(frame, 'utf8') > MAX_STREAM_BUFFER_BYTES) {
     throw providerError('provider_stream_frame_too_large', 'Provider stream frame exceeded the local bridge limit.');
   }
@@ -571,7 +571,7 @@ function inspectSseFrame(observer, frame, apiKey) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw providerError('provider_response_invalid', 'The provider returned an invalid Responses stream event.');
   }
-  const changed = sanitizeProtocolErrors(payload, apiKey, failedEvent || hasDuplicateJsonKeys(data));
+  const changed = sanitizeProtocolErrors(payload, secrets, failedEvent || hasDuplicateJsonKeys(data));
   if (['response.completed', 'response.incomplete', 'response.failed'].includes(payload.type || event) && payload.response) {
     observer.terminalResponse = payload.response;
   }
@@ -581,11 +581,11 @@ function inspectSseFrame(observer, frame, apiKey) {
   return parts.join('');
 }
 
-function sanitizeProtocolErrors(payload, apiKey, failedEvent = false) {
+function sanitizeProtocolErrors(payload, secrets, failedEvent = false) {
   let changed = false;
   const clean = value => {
     if (typeof value === 'string' && value) {
-      const safe = sanitizeProviderMessage(value, [apiKey], MAX_ERROR_BYTES);
+      const safe = sanitizeProviderMessage(value, secrets, MAX_ERROR_BYTES);
       changed ||= safe !== value;
       return safe;
     }
@@ -648,7 +648,7 @@ function hasDuplicateJsonKeys(text) {
   return false;
 }
 
-async function forwardCompactResponse(upstream, res, onActivity, apiKey) {
+async function forwardCompactResponse(upstream, res, onActivity, secrets) {
   if (!upstream.body) {
     throw providerError('provider_response_invalid', 'The provider returned an empty compact response.');
   }
@@ -684,7 +684,7 @@ async function forwardCompactResponse(upstream, res, onActivity, apiKey) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw providerError('provider_response_invalid', 'The provider returned an invalid compact JSON response.');
   }
-  const changed = sanitizeProtocolErrors(payload, apiKey, hasDuplicateJsonKeys(text));
+  const changed = sanitizeProtocolErrors(payload, secrets, hasDuplicateJsonKeys(text));
   const contentType = upstream.headers.get('content-type') || 'application/json; charset=utf-8';
   res.writeHead(upstream.status, { 'content-type': contentType, 'cache-control': 'no-store' });
   if (!res.writableEnded) res.end(changed ? JSON.stringify(payload) : body);
@@ -733,14 +733,14 @@ function buildUpstreamHeaders(launch = {}) {
   return headers;
 }
 
-async function forwardUpstreamError(upstream, res, apiKey, onActivity) {
+async function forwardUpstreamError(upstream, res, secrets, onActivity) {
   const text = (await readProviderText(upstream, onActivity)).slice(0, MAX_ERROR_BYTES);
   let message = `Provider returned HTTP ${upstream.status}.`;
   try {
     const parsed = JSON.parse(text);
     message = parsed?.error?.message || parsed?.message || message;
   } catch (_error) {}
-  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, [apiKey]));
+  sendJsonError(res, upstream.status, 'provider_upstream_error', sanitizeProviderMessage(message, secrets));
 }
 
 function pruneHistory(history) {
