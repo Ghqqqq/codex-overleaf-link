@@ -434,7 +434,7 @@
     codex_context_limit: {
       stage: 'codex', severity: 'error', defaultRetryable: true,
       fallbackUserMessage: 'This run stopped because the model context limit was exceeded.',
-      fallbackNextAction: 'Retry the task. If the context limit is reached again, use /compact or start a new conversation with less context.'
+      fallbackNextAction: 'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'
     },
     codex_no_usable_result: {
       stage: 'codex', severity: 'error', defaultRetryable: true,

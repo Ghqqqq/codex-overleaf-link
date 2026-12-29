@@ -191,87 +191,13 @@
     };
   }
 
-  // Add "Match Overleaf" to the theme select and, when mounted, to the settings
-  // workbench's theme choices. Idempotent: existing options are left untouched.
-  function ensureOverleafThemeChoice(container, translate) {
-    const select = container?.querySelector?.('[data-theme-select]');
-    if (!select) {
-      return;
-    }
-    const doc = select.ownerDocument || (typeof document !== 'undefined' ? document : null);
-    const label = () => (typeof translate === 'function' ? translate('themeOverleaf') : '') || 'Match Overleaf';
-    const options = Array.from(select.options || select.querySelectorAll?.('option') || []);
-    if (!options.some(option => option.value === 'overleaf')) {
-      const option = doc.createElement('option');
-      option.value = 'overleaf';
-      option.dataset.i18n = 'themeOverleaf';
-      option.textContent = label();
-      select.append(option);
-    }
-    const group = container.querySelector('.codex-wb-themes');
-    if (!group || group.querySelector('[data-theme-choice="overleaf"]')) {
-      return;
-    }
-    const template = group.querySelector('[data-theme-choice="auto"]') || group.querySelector('[data-theme-choice]');
-    if (!template?.cloneNode) {
-      return;
-    }
-    const choice = template.cloneNode(true);
-    choice.dataset.themeChoice = 'overleaf';
-    choice.setAttribute('aria-checked', String(select.value === 'overleaf'));
-    choice.tabIndex = select.value === 'overleaf' ? 0 : -1;
-    const preview = choice.querySelector('[data-preview-theme]');
-    if (preview) {
-      preview.dataset.previewTheme = resolveTheme('overleaf', undefined, doc);
-    }
-    const caption = choice.querySelector('.codex-wb-theme-caption');
-    if (caption) {
-      caption.dataset.i18n = 'themeOverleaf';
-      caption.textContent = label();
-    }
-    choice.addEventListener('click', () => {
-      const EventCtor = doc?.defaultView?.Event || (typeof Event === 'function' ? Event : null);
-      select.value = 'overleaf';
-      if (EventCtor) {
-        select.dispatchEvent(new EventCtor('input', { bubbles: true }));
-        select.dispatchEvent(new EventCtor('change', { bubbles: true }));
-      }
-      for (const button of group.querySelectorAll('[data-theme-choice]')) {
-        const selected = button.dataset.themeChoice === select.value;
-        button.setAttribute('aria-checked', String(selected));
-        button.tabIndex = selected ? 0 : -1;
-      }
-    });
-    group.append(choice);
-  }
-
-  const api = {
+  return {
     THEMES,
     DEFAULT_THEME,
     normalizeThemePreference,
     resolveTheme,
     detectOverleafTheme,
     applyTheme,
-    watchAuto,
-    ensureOverleafThemeChoice
+    watchAuto
   };
-
-  // Global preferences own the theme. Session normalizers that predate
-  // 'overleaf' may coerce the runtime copy, so a readable global value wins.
-  function withPreferenceSource(readPreference) {
-    return Object.freeze({
-      ...api,
-      normalizeThemePreference(value) {
-        let preferred;
-        try {
-          preferred = typeof readPreference === 'function' ? readPreference() : undefined;
-        } catch (_error) {
-          preferred = undefined;
-        }
-        return normalizeThemePreference(THEMES.indexOf(preferred) !== -1 ? preferred : value);
-      }
-    });
-  }
-
-  return { ...api, withPreferenceSource };
 });

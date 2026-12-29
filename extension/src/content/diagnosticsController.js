@@ -177,8 +177,8 @@
       result = projectableResult(() => formatProjectSnapshotDiagnosticsResult(summary));
     } catch (error) {
       result = projectableResult(() => ({
-        title: tx('Project Read Failed', '项目读取失败'),
-        subtitle: tx('The extension did not receive Overleaf project content.', '插件没有拿到 Overleaf 项目内容。'),
+        title: tx('Project read failed', '项目读取失败'),
+        subtitle: tx('The extension did not receive Overleaf project content.', '扩展没有拿到 Overleaf 项目内容。'),
         status: 'failed',
         summary: tr('diagnosticsSnapshotErrorSummary'),
         nextStep: tx('Reload Overleaf, wait for the left file tree to finish loading, then retry.', '刷新 Overleaf 页面，等左侧文件树加载完成后重试。'),
@@ -214,10 +214,10 @@
     }
     if (!response?.ok) {
       return {
-        title: tx('Local Connection Problem', '本机连接异常'),
-        subtitle: tx('The extension could not connect to the local service.', '插件没有连上本机服务。'),
+        title: tx('Local connection problem', '本机连接异常'),
+        subtitle: tx('The extension could not connect to the local service.', '扩展没有连上本机服务。'),
         status: 'failed',
-        summary: tx('The extension is not connected to the local service, so it cannot run local Codex or sync the local workspace yet.', '插件没有连上本机服务，所以暂时不能调用本地 Codex 或同步本地 workspace。'),
+        summary: tx('The extension is not connected to the local service, so it cannot run local Codex or sync the local workspace yet.', '扩展没有连上本机服务，所以暂时不能调用本地 Codex 或同步本地 workspace。'),
         nextStep: tx('Make sure the native host is installed, reload the Chrome extension, then try again.', '确认 native host 已安装，并重新加载 Chrome 扩展后再试。'),
         installCommand: compatibility.installCommand ?? INSTALL_COMMAND,
         technical: response?.error?.message || tx('native host did not respond', 'native host 没有响应')
@@ -226,7 +226,7 @@
     const environment = response.result?.environment;
     if (!environment) {
       return {
-        title: tx('Local Connection Available', '本机连接可用'),
+        title: tx('Local connection available', '本机连接可用'),
         subtitle: tx('Native Host responded.', 'Native Host 已响应。'),
         status: 'completed',
         summary: tr('diagnosticsNativeEmptySummary'),
@@ -249,7 +249,7 @@
     ];
     if (codexOk && latexOk) {
       return {
-        title: tx('Local Connection OK', '本机连接正常'),
+        title: tx('Local connection OK', '本机连接正常'),
         subtitle: tx('Codex and LaTeX are available.', 'Codex 和 LaTeX 都可以使用。'),
         status: 'completed',
         summary: tx('Codex is connected and local LaTeX tools are available. Codex can read, edit, and locally check this Overleaf project.', 'Codex 已连接，本机 LaTeX 工具可用。你可以让 Codex 读取、修改并本地检查 Overleaf 项目。'),
@@ -261,7 +261,7 @@
     // note on a passing check rather than something needing attention.
     if (codexOk) {
       return {
-        title: tx('Local Connection OK', '本机连接正常'),
+        title: tx('Local connection OK', '本机连接正常'),
         subtitle: tx('Codex is available, but compile tools were not found (optional).', 'Codex 可用，但编译工具未找到（可选）。'),
         status: 'completed',
         summary: tx('Local Codex can run. Local LaTeX tools were not found; they are optional. File edits are unaffected and Overleaf still compiles the project; only local compile checks are skipped.', '本机 Codex 可以运行。没有找到本机 LaTeX 工具，它们是可选的：修改文件不受影响，Overleaf 仍会编译项目，只是跳过本地编译检查。'),
@@ -271,7 +271,7 @@
       };
     }
     return {
-      title: tx('Codex Unavailable', 'Codex 不可用'),
+      title: tx('Codex unavailable', 'Codex 不可用'),
       subtitle: tx('Local Codex was not found.', '没有找到本机 Codex。'),
       status: 'failed',
       summary: tx('The extension reached the native host, but local Codex was not found, so tasks cannot start.', '扩展已经连上 native host，但没有找到本机 Codex，所以不能启动任务。'),
@@ -301,10 +301,10 @@
     const statusValue = compatibility.status || 'unknown_native';
     if (statusValue === 'native_missing') {
       return {
-        title: tx('Local Connection Problem', '本机连接异常'),
-        subtitle: tx('The extension could not connect to the local service.', '插件没有连上本机服务。'),
+        title: tx('Local connection problem', '本机连接异常'),
+        subtitle: tx('The extension could not connect to the local service.', '扩展没有连上本机服务。'),
         status: 'failed',
-        summary: tx('The extension is not connected to the local service, so it cannot run local Codex or sync the local workspace yet.', '插件没有连上本机服务，所以暂时不能调用本地 Codex 或同步本地 workspace。'),
+        summary: tx('The extension is not connected to the local service, so it cannot run local Codex or sync the local workspace yet.', '扩展没有连上本机服务，所以暂时不能调用本地 Codex 或同步本地 workspace。'),
         nextStep: compatibility.installIdentity?.managed && !compatibility.installCommand
           ? tx('Repair Managed using the original managed root, browser and extension ID with install-managed.', '请使用原管理根目录、浏览器及扩展 ID，通过 install-managed 修复托管安装。')
           : tx('Make sure the native host is installed, reload the Chrome extension, then try again.', '确认 native host 已安装，并重新加载 Chrome 扩展后再试。'),
@@ -328,28 +328,28 @@
     switch (statusValue) {
       case 'native_too_old':
         return {
-          title: tx('Native Host Update Required', '需要更新 Native Host'),
+          title: tx('Native Host update required', '需要更新 Native Host'),
           subtitle: tx('The local native host is too old for this extension.', '本机 native host 版本太旧。'),
-          summary: tx('The extension reached the native host, but its version or capabilities do not match this extension. Update the native host before running Codex.', '插件已经连上 native host，但版本或能力与当前扩展不匹配。请先更新 native host 再运行 Codex。'),
+          summary: tx('The extension reached the native host, but its version or capabilities do not match this extension. Update the native host before running Codex.', '扩展已经连上 native host，但版本或能力与当前扩展不匹配。请先更新 native host 再运行 Codex。'),
           nextStep: tx('Run the installer command below, reload the Chrome extension, then check again.', '运行下面的安装命令，重新加载 Chrome 扩展后再检查。')
         };
       case 'protocol_unsupported':
         return {
-          title: tx('Protocol Mismatch', '协议不匹配'),
+          title: tx('Protocol mismatch', '协议不匹配'),
           subtitle: tx('The extension and native host do not support the same bridge protocol.', '扩展和 native host 支持的桥接协议不一致。'),
           summary: tx('The native host responded, but its protocol range is not compatible with this extension. Update the extension and native host together.', 'Native host 已响应，但协议范围与当前扩展不兼容。请同时更新扩展和 native host。'),
           nextStep: tx('Run the installer command below and make sure the Chrome extension is the matching release.', '运行下面的安装命令，并确认 Chrome 扩展是匹配的版本。')
         };
       case 'extension_too_old':
         return {
-          title: tx('Extension Update Required', '需要更新扩展'),
+          title: tx('Extension update required', '需要更新扩展'),
           subtitle: tx('The native host requires a newer Chrome extension.', 'Native host 需要更新的 Chrome 扩展。'),
           summary: tx('The installed native host is newer than this extension can safely use.', '已安装的 native host 比当前扩展更新，当前扩展不能安全使用。'),
           nextStep: tx('Update the Chrome extension, reload Overleaf, then check the local connection again.', '更新 Chrome 扩展，重新加载 Overleaf 后再检查本机连接。')
         };
       default:
         return {
-          title: tx('Native Host Not Compatible', 'Native Host 不兼容'),
+          title: tx('Native Host not compatible', 'Native Host 不兼容'),
           subtitle: tx('The local bridge did not match this extension.', '本机桥接服务与当前扩展不匹配。'),
           summary: tx('The native host response could not be accepted by this extension.', '当前扩展不能接受 native host 的响应。'),
           nextStep: tx('Update the native host and Chrome extension, then check again.', '更新 native host 和 Chrome 扩展后再检查。')
@@ -417,8 +417,8 @@
       result = projectableResult(() => formatPageStateDiagnosticsResult(probe, mode));
     } catch (error) {
       result = projectableResult(() => ({
-        title: tx('Overleaf Page Check Failed', 'Overleaf 页面检查失败'),
-        subtitle: tx('The extension did not read the current page state.', '插件没有读到当前页面状态。'),
+        title: tx('Overleaf page check failed', 'Overleaf 页面检查失败'),
+        subtitle: tx('The extension did not read the current page state.', '扩展没有读到当前页面状态。'),
         status: 'failed',
         summary: tx('This usually means Overleaf is still loading, or the page script is temporarily unavailable.', '这通常表示 Overleaf 页面还在加载，或者页面脚本暂时不可用。'),
         nextStep: tx('Reload Overleaf, open the .tex file you want to work on, then try again.', '刷新 Overleaf 页面，点开要处理的 .tex 文件后再试。'),
@@ -640,10 +640,10 @@
 
     if (readable && writable) {
       return {
-        title: tx('Overleaf Page Ready', 'Overleaf 页面可用'),
+        title: tx('Overleaf page ready', 'Overleaf 页面可用'),
         subtitle: formatProbeStatusBar(probe),
         status: reviewingOk || mode === 'ask' ? 'completed' : 'warning',
-        summary: tx('The current Overleaf file can be read and written. The extension still verifies before writing to avoid overwriting new user or collaborator edits.', '当前 Overleaf 文件可以读取和写入。写入前插件仍会再次验证，避免覆盖用户或协作者的新改动。'),
+        summary: tx('The current Overleaf file can be read and written. The extension still verifies before writing to avoid overwriting new user or collaborator edits.', '当前 Overleaf 文件可以读取和写入。写入前扩展仍会再次验证，避免覆盖用户或协作者的新改动。'),
         facts,
         nextStep: reviewingOk || mode === 'ask' ? '' : tx('If you need tracked writes, turn on Overleaf Reviewing/Track Changes first.', '如果需要留痕写入，请先在 Overleaf 开启 Reviewing/Track Changes。'),
         technical: formatPageDiagnosticsTechnicalDetails(probe)
@@ -651,12 +651,12 @@
     }
 
     return {
-      title: readable ? tx('Current File Read, Write Status Incomplete', '当前文件已读取，但写入状态不完整') : tx('Current File Not Verified Yet', '还没有确认当前文件'),
+      title: readable ? tx('Current file read, write status incomplete', '当前文件已读取，但写入状态不完整') : tx('Current file not verified yet', '还没有确认当前文件'),
       subtitle: formatProbeStatusBar(probe),
       status: 'warning',
       summary: readable
-        ? tx('The extension read the current Overleaf file, but has not verified that the current editor can be written.', '插件已读到当前 Overleaf 文件，但还没有确认当前编辑器可以写入。')
-        : tx('The extension has not verified that the current editor can be written. Usually this means no .tex file is open yet, or Overleaf is still loading.', '插件没有确认当前编辑器可以写入。通常是还没点开 .tex 文件，或者 Overleaf 页面仍在加载。'),
+        ? tx('The extension read the current Overleaf file, but has not verified that the current editor can be written.', '扩展已读到当前 Overleaf 文件，但还没有确认当前编辑器可以写入。')
+        : tx('The extension has not verified that the current editor can be written. Usually this means no .tex file is open yet, or Overleaf is still loading.', '扩展没有确认当前编辑器可以写入。通常是还没点开 .tex 文件，或者 Overleaf 页面仍在加载。'),
       facts,
       nextStep: tx('Open the target .tex file from the left Overleaf file tree, wait for the editor to load, then check again.', '在 Overleaf 左侧文件树点开要处理的 .tex 文件，等编辑器加载完成后重新检测。'),
       technical: formatPageDiagnosticsTechnicalDetails(probe)
@@ -695,12 +695,12 @@
         : '';
       const sizeLimited = unreadFiles.some(file => /^binary_(?:file|project)_too_large$/.test(file.reason || ''));
       return {
-        title: tx('Some Project Files Not Read', '部分项目文件未读取'),
+        title: tx('Some project files not read', '部分项目文件未读取'),
         subtitle: tx(`Read source: ${source}`, `读取来源：${source}`),
         status: 'warning',
         summary: list
-          ? tx(`The extension read the project's file list, but not the content of: ${list}.`, `插件读到了项目的文件列表，但没有读到这些文件的内容：${list}。`)
-          : tx("The extension read the project's file list, but not every file's content.", '插件读到了项目的文件列表，但没有读到所有文件的内容。'),
+          ? tx(`The extension read the project's file list, but not the content of: ${list}.`, `扩展读到了项目的文件列表，但没有读到这些文件的内容：${list}。`)
+          : tx("The extension read the project's file list, but not every file's content.", '扩展读到了项目的文件列表，但没有读到所有文件的内容。'),
         facts,
         notes: warningText,
         nextStep: sizeLimited
@@ -711,12 +711,12 @@
     }
     if (fullProject && files.length) {
       return {
-        title: tx('Project Read OK', '项目读取正常'),
+        title: tx('Project read OK', '项目读取正常'),
         subtitle: tx(`Read source: ${source}`, `读取来源：${source}`),
         status: 'completed',
         summary: tx(
           `The extension read the full Overleaf project: ${textCount} text file(s)${binaryCount ? `, ${binaryCount} asset file(s)` : ''}.`,
-          `插件已读到完整 Overleaf 项目：${textCount} 个文本文件${binaryCount ? `，${binaryCount} 个资源文件` : ''}。`
+          `扩展已读到完整 Overleaf 项目：${textCount} 个文本文件${binaryCount ? `，${binaryCount} 个资源文件` : ''}。`
         ),
         facts,
         notes: warningText,
@@ -725,7 +725,7 @@
     }
     const zipFailure = describeProjectZipFailure?.(project);
     return {
-      title: files.length ? tx('Full Project Not Read', '没有读到完整项目') : tx('No Project Files Read', '没有读到项目文件'),
+      title: files.length ? tx('Full project not read', '没有读到完整项目') : tx('No project files read', '没有读到项目文件'),
       subtitle: tx(`Read source: ${source}`, `读取来源：${source}`),
       status: 'warning',
       summary: zipFailure ? zipFailure.userMessage : files.length

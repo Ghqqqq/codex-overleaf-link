@@ -233,3 +233,109 @@ test('the header connection badge draws the alert icon instead of an invisible t
   assert.equal(button.textContent, '');
   assert.equal(button.dataset.tone, 'warn');
 });
+
+// ---------------------------------------------------------------------------
+// Read-only view fields (fromVersion, restoreVersion, nextCheckAt, snooze,
+// structured reload blockers). Every field is optional.
+
+const titleOf = notice => allNodes(notice.notice()).find(node => node.tag === 'strong')?.textContent || '';
+const detailOf = notice => notice.part('codex-update-notice-detail').textContent;
+const tomorrowNoon = () => { const date = new Date(); date.setDate(date.getDate() + 1); date.setHours(12, 0, 0, 0); return date.getTime(); };
+
+test('a rollback names the version it restores and the one it leaves, and falls back without them', async () => {
+  const fields = { latestVersion: '2.8.5', currentVersion: '2.8.4', fromVersion: '2.8.5', restoreVersion: '2.8.4' };
+  const rolling = loadNotice({ view: shownView({ state: 'rolling_back', ...fields }) });
+  await tick();
+  assert.equal(titleOf(rolling), 'Restoring v2.8.4');
+  assert.match(detailOf(rolling), /^Leaving v2\.8\.5 and returning to the previous version\./);
+  rolling.setLocale('zh');
+  assert.equal(titleOf(rolling), '正在恢复到 v2.8.4');
+  assert.match(detailOf(rolling), /v2\.8\.5/);
+
+  for (const code of ['update_user_rollback', 'update_rolled_back']) {
+    const restored = loadNotice({ view: shownView({ state: 'rolled_back', code, ...fields }) });
+    await tick();
+    assert.equal(titleOf(restored), 'Restored v2.8.4', code);
+    assert.match(detailOf(restored), /v2\.8\.5/, code);
+    restored.setLocale('zh');
+    assert.equal(titleOf(restored), '已恢复到 v2.8.4', code);
+    assert.match(detailOf(restored), /v2\.8\.5/, code);
+  }
+
+  // Without the fields the copy is unchanged.
+  const plainRolling = loadNotice({ view: shownView({ state: 'rolling_back', latestVersion: '2.8.5' }) });
+  await tick();
+  assert.equal(titleOf(plainRolling), '');
+  assert.match(detailOf(plainRolling), /^Returning to the previous version\./);
+  const plainRestored = loadNotice({ view: shownView({ state: 'rolled_back', code: 'update_user_rollback', currentVersion: '2.8.4' }) });
+  await tick();
+  assert.equal(titleOf(plainRestored), 'v2.8.4');
+  assert.match(detailOf(plainRestored), /^You restored the previous version\./);
+});
+
+test('a committed update says where it came from in Settings and in the one-time notice', async () => {
+  const committed = loadNotice({ view: idleView({ state: 'committed', currentVersion: '2.8.5', latestVersion: '2.8.5', fromVersion: '2.8.4' }) });
+  await tick();
+  assert.match(committed.settings.status.textContent, /^Updated from v2\.8\.4\. /);
+  committed.setLocale('zh');
+  assert.match(committed.settings.status.textContent, /^已从 v2\.8\.4 更新。/);
+  const plain = loadNotice({ view: idleView({ state: 'committed', currentVersion: '2.8.5', latestVersion: '2.8.5' }) });
+  await tick();
+  assert.equal(plain.settings.status.textContent, 'Both components passed the health check.');
+
+  const running = plain.running;
+  const once = loadNotice({ stored: '1.0.0',
+    view: idleView({ state: 'committed', currentVersion: running, latestVersion: running, fromVersion: '1.0.0' }) });
+  await tick();
+  assert.equal(once.notice().dataset.state, 'updated');
+  assert.equal(detailOf(once), 'Updated from v1.0.0. Sessions and settings were kept.');
+  const without = loadNotice({ stored: '1.0.0', view: idleView({ state: 'committed', currentVersion: running, latestVersion: running }) });
+  await tick();
+  assert.equal(detailOf(without), 'Sessions and settings were kept.');
+});
+
+test('Settings says when the next automatic check runs and until when reminders are paused', async () => {
+  const at = tomorrowNoon();
+  const idle = loadNotice({ view: idleView({ lastCheckedAt: Date.now(), nextCheckAt: at, snoozedVersion: '2.8.6', snoozedUntil: at }) });
+  await tick();
+  const english = idle.settings.status.textContent;
+  assert.match(english, /^You have the latest stable version\. Checked today at .+\. Next automatic check tomorrow at .+\./);
+  assert.match(english, / Reminders for v2\.8\.6 paused until tomorrow at .+\.$/);
+  idle.setLocale('zh');
+  assert.match(idle.settings.status.textContent, /下次自动检查：明天 .+。/);
+  assert.match(idle.settings.status.textContent, /v2\.8\.6 的更新提醒已暂停至明天 .+。$/);
+
+  // Unknown (0), past or expired values add nothing.
+  for (const fields of [{ nextCheckAt: 0 }, { nextCheckAt: Date.now() - 1000 }, { snoozedVersion: '2.8.6', snoozedUntil: Date.now() - 1000 }]) {
+    const quiet = loadNotice({ view: idleView({ lastCheckedAt: Date.now(), ...fields }) });
+    await tick();
+    assert.doesNotMatch(quiet.settings.status.textContent, /Next automatic check|Reminders for/, JSON.stringify(fields));
+  }
+  const nothingYet = loadNotice({ view: idleView({ nextCheckAt: at }) });
+  await tick();
+  assert.equal(nothingYet.settings.status.hidden, false);
+  assert.match(nothingYet.settings.status.textContent, /^Next automatic check tomorrow at /);
+});
+
+test('a reload that waits on Overleaf names each structured blocker in the panel language', async () => {
+  const blocked = { code: 'update_reload_required', message: 'Reload is waiting for Overleaf to be saved and idle (unsaved, busy).',
+    blocker: 'unsaved', blockers: ['unsaved', 'busy'] };
+  for (const state of ['reload_required', 'reload_tabs_required']) {
+    const notice = loadNotice({ view: shownView({ state, ...blocked }) });
+    await tick();
+    const expected = 'Overleaf has not confirmed that this document is saved. The extension or Native Host is still busy.';
+    assert.equal(detailOf(notice), expected, state);
+    assert.equal(notice.settings.status.textContent, expected, state);
+    notice.setLocale('zh');
+    assert.ok(CJK.test(detailOf(notice)), state);
+    assert.doesNotMatch(detailOf(notice), /Reload is waiting/, state);
+  }
+  // Structured blockers win even when the English message has another shape.
+  const reworded = loadNotice({ view: shownView({ state: 'reload_required', ...blocked, message: 'Reload waits: unsaved.' }) });
+  await tick();
+  assert.match(detailOf(reworded), /^Overleaf has not confirmed/);
+  // No blockers: today's copy.
+  const ready = loadNotice({ view: shownView({ state: 'reload_required', code: 'update_reload_required', message: '' }) });
+  await tick();
+  assert.match(detailOf(ready), /^The new version is installed\./);
+});

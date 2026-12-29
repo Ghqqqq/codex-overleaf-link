@@ -957,7 +957,7 @@ test('the project-read diagnostic reads assets like a run and never calls a proj
     assert.equal(params.includeBinaryFiles, true);
     assert.equal(params.projectId, 'p');
     assert.equal(complete.status, 'completed');
-    assert.equal(complete.title, locale === 'zh' ? '项目读取正常' : 'Project Read OK');
+    assert.equal(complete.title, locale === 'zh' ? '项目读取正常' : 'Project read OK');
 
     const quota = await check(zip([{ path: 'fig/huge.png', reason: 'binary_file_too_large' }], false));
     assert.equal(quota.status, 'warning');

@@ -225,7 +225,7 @@
     const lines = [
       notice ? formatUnsupportedLocalChangeReason(notice, locale) : isEnglish
         ? 'Codex generated these local files, but the extension did not sync them back to Overleaf:'
-        : 'Codex 在本地生成了这些文件，但插件没有同步回 Overleaf：',
+        : 'Codex 在本地生成了这些文件，但扩展没有同步回 Overleaf：',
       ...visibleChanges.map(change => {
         const path = change.path || (isEnglish ? 'unnamed file' : '未命名文件');
         const reason = formatUnsupportedLocalChangeReason(change, locale);

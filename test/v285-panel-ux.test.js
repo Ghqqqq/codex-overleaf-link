@@ -857,37 +857,11 @@ test('Match Overleaf follows the editor background and falls back to the system'
   assert.equal(Theme.detectOverleafTheme(doc), 'dark', 'a transparent editor defers to the page');
 });
 
-test('Match Overleaf joins the theme choices and the stored global theme wins over coerced copies', () => {
-  const doc = createDocument();
-  const container = doc.createElement('div');
-  container.innerHTML = `
-    <select data-theme-select><option value="dark">Dark</option><option value="light">Light</option><option value="auto">Auto</option></select>
-    <div class="codex-wb-themes" role="radiogroup">
-      <button data-theme-choice="light" aria-checked="false"><span class="codex-wb-theme-preview" data-preview-theme="light"></span><span class="codex-wb-theme-caption" data-i18n="themeLight">Light</span></button>
-      <button data-theme-choice="auto" aria-checked="true"><span class="codex-wb-theme-preview" data-preview-theme="auto"></span><span class="codex-wb-theme-caption" data-i18n="themeAuto">Auto</span></button>
-    </div>`;
-  doc.body.append(container);
-  const select = container.querySelector('[data-theme-select]');
-  let changes = 0;
-  select.addEventListener('change', () => { changes += 1; });
-  Theme.ensureOverleafThemeChoice(container, key => key);
-  Theme.ensureOverleafThemeChoice(container, key => key);
-  assert.deepEqual(select.options.map(option => option.value), ['dark', 'light', 'auto', 'overleaf']);
-  const choices = container.querySelectorAll('[data-theme-choice="overleaf"]');
-  assert.equal(choices.length, 1);
-  assert.equal(choices[0].querySelector('.codex-wb-theme-caption').dataset.i18n, 'themeOverleaf');
-  choices[0].click();
-  assert.equal(select.value, 'overleaf');
-  assert.equal(changes, 1);
-  assert.equal(choices[0].getAttribute('aria-checked'), 'true');
-  assert.equal(container.querySelector('[data-theme-choice="auto"]').getAttribute('aria-checked'), 'false');
-
-  let stored = 'overleaf';
-  const sourced = Theme.withPreferenceSource(() => stored);
-  assert.equal(sourced.normalizeThemePreference('dark'), 'overleaf');
-  stored = undefined;
-  assert.equal(sourced.normalizeThemePreference('light'), 'light');
+test('Match Overleaf is a first-class theme preference', () => {
+  assert.ok(Theme.THEMES.includes('overleaf'));
   assert.equal(Theme.normalizeThemePreference('overleaf'), 'overleaf');
+  assert.equal(Theme.ensureOverleafThemeChoice, undefined, 'Settings lists Match Overleaf itself');
+  assert.equal(Theme.withPreferenceSource, undefined, 'stored state keeps overleaf, so no global override is needed');
 });
 
 test('new profiles start matching Overleaf in the browser language; existing choices are kept', async () => {

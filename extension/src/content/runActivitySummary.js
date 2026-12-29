@@ -676,7 +676,7 @@
         })[state]);
         text(view.time, state === 'running' ? '' : clock(run.finishedAt));
         text(view.sub, state === 'running' ? tx('You can keep typing; messages send after compaction.', '可以继续输入，消息会在压缩完成后发送。')
-          : state === 'completed' ? tx('Earlier turns were summarized.', '此前的对话已整理为摘要。') : '');
+          : state === 'completed' ? tx('Earlier turns were summarized.', '此前的轮次已整理为摘要。') : '');
         view.sub.hidden = !view.sub.textContent;
         return;
       }
@@ -687,7 +687,7 @@
       text(view.title, tx('Context compacted automatically', '上下文已自动压缩'));
       text(view.time, clock(result.compactedAt));
       text(view.sub, brandTx(run, 'Codex summarized earlier turns partway through this turn, then continued.',
-        'Codex 在这一轮中途整理了此前的对话，然后继续处理。'));
+        'Codex 在这一轮中途整理了此前的轮次，然后继续处理。'));
       view.sub.hidden = false;
     }
     function mount(root, run) {

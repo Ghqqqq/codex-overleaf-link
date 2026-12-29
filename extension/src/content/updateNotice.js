@@ -602,11 +602,14 @@
     notice.setAttribute('aria-label', tx('Stable update', '稳定版更新'));
     notice.hidden = false;
     notice.dataset.state = 'updated';
+    const from = committedFrom(currentView?.state, updatedVersion);
     const body = buildNoticeBody({
       eyebrow: tx('Update complete', '更新完成'),
       title: tx(`Updated to v${updatedVersion}`, `已更新到 v${updatedVersion}`),
       link: updatedVersion,
-      detail: tx('Sessions and settings were kept.', '会话和设置均已保留。')
+      detail: from
+        ? tx(`Updated from v${from}. Sessions and settings were kept.`, `已从 v${from} 更新。会话和设置均已保留。`)
+        : tx('Sessions and settings were kept.', '会话和设置均已保留。')
     });
     const actions = document.createElement('div');
     actions.className = 'codex-update-notice-actions';
@@ -665,17 +668,27 @@
     return link;
   }
 
-  // "today at 11:02", "yesterday at 11:02" or "on Dec 27 at 11:02" in the panel language.
-  function formatCheckedAt(timestamp, now = Date.now()) {
+  // "today at 11:02", "yesterday at 11:02", "tomorrow at 11:02" or
+  // "on Dec 27 at 11:02" in the panel language.
+  function formatDayTime(timestamp, now = Date.now()) {
     const locale = getLocale() || undefined;
     const date = new Date(timestamp);
     const time = date.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' });
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
-    if (timestamp >= startOfToday.getTime()) return tx(`today at ${time}`, `今天 ${time}`);
+    const startOfTomorrow = new Date(startOfToday);
+    startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
+    const startOfDayAfter = new Date(startOfTomorrow);
+    startOfDayAfter.setDate(startOfDayAfter.getDate() + 1);
+    if (timestamp >= startOfTomorrow.getTime() && timestamp < startOfDayAfter.getTime()) {
+      return tx(`tomorrow at ${time}`, `明天 ${time}`);
+    }
+    if (timestamp >= startOfToday.getTime() && timestamp < startOfTomorrow.getTime()) return tx(`today at ${time}`, `今天 ${time}`);
     const startOfYesterday = new Date(startOfToday);
     startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-    if (timestamp >= startOfYesterday.getTime()) return tx(`yesterday at ${time}`, `昨天 ${time}`);
+    if (timestamp >= startOfYesterday.getTime() && timestamp < startOfToday.getTime()) {
+      return tx(`yesterday at ${time}`, `昨天 ${time}`);
+    }
     const sameYear = date.getFullYear() === startOfToday.getFullYear();
     const day = date.toLocaleDateString(locale, sameYear
       ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
@@ -720,7 +733,7 @@
       && (!latestVersion || !isNewerStableVersion(latestVersion, currentVersion))) {
       // A finished check with nothing newer still answers the user's question.
       // Checks run daily, so a bare time could be days old.
-      const checkedAt = formatCheckedAt(state.lastCheckedAt);
+      const checkedAt = formatDayTime(state.lastCheckedAt);
       statusText = tx(`You have the latest stable version. Checked ${checkedAt}.`, `已是最新稳定版本。检查时间：${checkedAt}。`);
     } else if (['reload_required', 'reload_tabs_required'].includes(stateName)) {
       summaryText = tx(`Installed v${latestVersion}; running extension v${currentVersion}.`, `已安装 v${latestVersion}；扩展当前运行 v${currentVersion}。`);
@@ -751,7 +764,13 @@
       buttonText = tx('Retry', '重试');
     } else if (stateName === 'committed') {
       summaryText = tx(`Current v${currentVersion}. Update completed successfully.`, `当前版本 v${currentVersion}。更新已成功完成。`);
-      statusText = tx('Both components passed the health check.', '两个组件均已通过健康检查。');
+      const from = committedFrom(state);
+      statusText = from
+        ? tx(`Updated from v${from}. Both components passed the health check.`, `已从 v${from} 更新。两个组件均已通过健康检查。`)
+        : tx('Both components passed the health check.', '两个组件均已通过健康检查。');
+    }
+    if (stateName === 'idle' || stateName === 'update_available') {
+      statusText = [statusText, ...scheduleNotes(state, stateName)].filter(Boolean).join(' ');
     }
 
     summary.textContent = summaryText;
@@ -778,6 +797,43 @@
       restore.disabled = actionInFlight || settingsActionInFlight;
     }
     renderSettingsReleaseNotes(button, settingsReleaseVersion(state, currentVersion));
+  }
+
+  // When the next automatic check runs, and until when reminders for a
+  // version stay paused. Both fields are optional; unknown means no note.
+  function scheduleNotes(state, stateName, now = Date.now()) {
+    const notes = [];
+    const nextCheckAt = Number(state.nextCheckAt || 0);
+    if (stateName === 'idle' && state.code !== 'update_cooldown' && Number.isFinite(nextCheckAt) && nextCheckAt > now) {
+      const at = formatDayTime(nextCheckAt, now);
+      notes.push(tx(`Next automatic check ${at}.`, `下次自动检查：${at}。`));
+    }
+    const snoozedVersion = String(state.snoozedVersion || '');
+    const snoozedUntil = Number(state.snoozedUntil || 0);
+    if (isStableVersion(snoozedVersion) && Number.isFinite(snoozedUntil) && snoozedUntil > now
+      && (stateName === 'idle' || snoozedVersion === state.latestVersion)) {
+      const until = formatDayTime(snoozedUntil, now);
+      notes.push(tx(`Reminders for v${snoozedVersion} paused until ${until}.`, `v${snoozedVersion} 的更新提醒已暂停至${until}。`));
+    }
+    return notes;
+  }
+
+  // The version a committed update came from, when the coordinator knows it.
+  // With a version, the commit must name it (the one-time "Updated to" notice).
+  function committedFrom(state, version = '') {
+    if (state?.state !== 'committed' || !isStableVersion(state.fromVersion)) return '';
+    if (version && state.latestVersion !== version && state.currentVersion !== version) return '';
+    return state.fromVersion;
+  }
+
+  function isStableVersion(value) {
+    return typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value);
+  }
+
+  // Structured reload blockers, localized; '' when the coordinator gave none.
+  function reloadBlockersCopy(state) {
+    const blockers = (Array.isArray(state.blockers) && state.blockers.length ? state.blockers : [state.blocker]).filter(Boolean);
+    return blockers.length ? blockersCopy(blockers) : '';
   }
 
   // The offered target when one is newer, otherwise the running release.
@@ -865,17 +921,22 @@
     const link = state.latestVersion || '';
     const installsWhenIdle = tx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs.',
       '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。');
+    // Rollback: fromVersion is the release being left, restoreVersion the one
+    // coming back. Commit: fromVersion is the release updated from.
+    const from = isStableVersion(state.fromVersion) ? state.fromVersion : '';
+    const restore = isStableVersion(state.restoreVersion) ? state.restoreVersion : '';
+    const reloadBlockers = reloadBlockersCopy(state);
     return {
       checking: { eyebrow: tx('Checking for updates', '正在检查更新'), title: target,
         detail: tx('Looking for a newer signed stable release.', '正在查找更新的签名稳定版本。') },
       reload_required: {
         eyebrow: tx('Installed, reload needed', '已安装，需要重新加载'), title: target, link,
-        detail: formatUpdateMessage(state) || tx('The new version is installed. Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.',
+        detail: reloadBlockers || formatUpdateMessage(state) || tx('The new version is installed. Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.',
           '新版本已安装。请在 Overleaf 已保存且空闲时重新加载扩展，随后会刷新已保存且空闲的 Overleaf 标签页。')
       },
       reload_tabs_required: {
         eyebrow: tx('Updated runtime is ready', '新版运行组件已就绪'), title: target, link,
-        detail: formatUpdateMessage(state) || tx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。')
+        detail: reloadBlockers || formatUpdateMessage(state) || tx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。')
       },
       manual_install_required: {
         eyebrow: tx('Reinstall needed for this update', '这次更新需要重新安装'),
@@ -918,20 +979,22 @@
       committed: {
         eyebrow: tx('Update complete', '更新完成'),
         title: target, link,
-        detail: tx('Both components passed their health check. Sessions and settings were kept.', '两个组件均已通过健康检查，会话和设置均已保留。')
+        detail: from
+          ? tx(`Updated from v${from}. Both components passed their health check. Sessions and settings were kept.`, `已从 v${from} 更新。两个组件均已通过健康检查，会话和设置均已保留。`)
+          : tx('Both components passed their health check. Sessions and settings were kept.', '两个组件均已通过健康检查，会话和设置均已保留。')
       },
       rolling_back: {
-        // The coordinator records the version being left here, not the one restored.
+        // latestVersion is the version being left; the view names the one restored.
         eyebrow: tx('Restoring previous version', '正在恢复上一版本'),
-        title: '',
-        detail: tx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。')
+        title: restore ? tx(`Restoring v${restore}`, `正在恢复到 v${restore}`) : '',
+        detail: from
+          ? tx(`Leaving v${from} and returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.`, `正在退出 v${from} 并恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。`)
+          : tx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。')
       },
       rolled_back: {
         eyebrow: tx('Previous version restored', '已恢复上一版本'),
-        title: state.currentVersion ? 'v' + state.currentVersion : '',
-        detail: state.code === 'update_user_rollback'
-          ? tx('You restored the previous version. Automatic reminders for this version are paused for 24 hours. Check for updates to install it again.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。点“检查更新”可以重新安装。')
-          : tx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。')
+        title: restore ? tx(`Restored v${restore}`, `已恢复到 v${restore}`) : state.currentVersion ? 'v' + state.currentVersion : '',
+        detail: rolledBackDetail(state.code, from)
       },
       failed: {
         eyebrow: tx('Update could not continue', '更新无法继续'),
@@ -939,6 +1002,20 @@
         detail: formatUpdateMessage(state) || tx('Review the update details and retry.', '请查看更新详情后重试。')
       }
     }[state.state] || { eyebrow: '', title: '', detail: '' };
+  }
+
+  // Why the previous version is back, naming the release left when known.
+  function rolledBackDetail(code, from) {
+    if (code === 'update_user_rollback') {
+      return from
+        ? tx(`You left v${from} and restored the previous version. Automatic reminders for v${from} are paused for 24 hours. Check for updates to install it again.`,
+          `你已退出 v${from} 并恢复到上一版本，v${from} 将暂停自动提醒 24 小时。点“检查更新”可以重新安装。`)
+        : tx('You restored the previous version. Automatic reminders for this version are paused for 24 hours. Check for updates to install it again.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。点“检查更新”可以重新安装。');
+    }
+    return from
+      ? tx(`The update to v${from} did not pass its health check, so the previous version was restored. Sessions and settings are kept.`,
+        `v${from} 更新未通过健康检查，已恢复上一版本。会话和设置都会保留。`)
+      : tx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。');
   }
 
   function manualUpdateCommand(state = {}) {

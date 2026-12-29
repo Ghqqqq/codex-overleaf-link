@@ -869,7 +869,7 @@ test('PanelMaintenance.clearAllHistoryWithConfirm calls native clear-all first a
   });
   await successHarness.maintenance.clearAllHistoryWithConfirm();
   assert.equal(successHarness.confirms.length, 1);
-  assert.match(successHarness.confirms[0].message, /conversations, run and change records, undo data, recent projects/i);
+  assert.match(successHarness.confirms[0].message, /saved sessions, run and change records, undo data, recent projects/i);
   assert.match(successHarness.confirms[0].message, /Codex and Antigravity session history/i);
   assert.match(successHarness.confirms[0].message, /Sign-in, keys, project settings, rules, and writing styles are kept/i);
   assert.deepEqual(successHarness.events.slice(0, 2), [
@@ -885,7 +885,7 @@ test('PanelMaintenance.clearAllHistoryWithConfirm calls native clear-all first a
     sendBackgroundNative: async () => ({ ok: true, result: { removed: [], scope: 'all' } })
   });
   await zhHarness.maintenance.clearAllHistoryWithConfirm();
-  assert.match(zhHarness.confirms[0].message, /对话、运行与修改记录、撤销数据、最近项目/);
+  assert.match(zhHarness.confirms[0].message, /会话、运行与修改记录、撤销数据、最近项目/);
   assert.match(zhHarness.confirms[0].message, /Codex 与 Antigravity 会话历史/);
   assert.match(zhHarness.confirms[0].message, /登录状态、密钥、项目设置、规则与写作风格均会保留/);
 

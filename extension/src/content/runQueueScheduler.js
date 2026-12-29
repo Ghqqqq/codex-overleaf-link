@@ -242,11 +242,20 @@
       codex_steer_too_large: 'queuedInputGuideTooLarge',
       antigravity_unsupported_operation: 'queuedInputGuideUnsupportedAntigravity'
     };
-    // Steer notices are always localized: a known code names the cause, any
-    // other failure uses the generic "could not be delivered" copy.
+    const resumeErrorKeys = {
+      shared_session_deleted: 'queuedInputResumeSessionDeleted'
+    };
+    // Steer and Resume notices are always localized: a known code names the
+    // cause, any other failure uses the generic copy for that action.
+    function formatQueueError(error, keys, fallbackKey) {
+      const key = keys[error?.code];
+      return (key && options.tr?.(key)) || options.tr?.(fallbackKey) || error?.message || '';
+    }
     function formatGuideError(error) {
-      const key = guideErrorKeys[error?.code];
-      return (key && options.tr?.(key)) || options.tr?.('queuedInputGuideFailed') || error?.message || '';
+      return formatQueueError(error, guideErrorKeys, 'queuedInputGuideFailed');
+    }
+    function formatResumeError(error) {
+      return formatQueueError(error, resumeErrorKeys, 'queuedInputResumeFailed');
     }
     function getQueueOwners() {
       const owners = [...startingClaims.values()];
@@ -510,7 +519,7 @@
     function resume() {
       const session = options.getActiveSession?.();
       if (session) {
-        scheduler.resume(session.id).catch(error => options.toast?.(error.message, 'warning'));
+        scheduler.resume(session.id).catch(error => options.toast?.(formatResumeError(error), 'warning'));
       }
     }
 

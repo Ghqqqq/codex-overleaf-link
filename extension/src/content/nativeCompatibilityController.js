@@ -347,7 +347,7 @@
       overlay.setAttribute(
         'aria-label',
         codexUnavailable
-          ? tx('Codex Unavailable', 'Codex 不可用')
+          ? tx('Codex unavailable', 'Codex 不可用')
           : nativeMissing
           ? tx('Set up the native host', '安装 Native host')
           : tx('Native host update available', 'Native host 可更新')
@@ -368,7 +368,7 @@
       const title = doc.createElement('div');
       title.className = 'codex-plugin-confirm-title';
       title.textContent = codexUnavailable
-        ? tx('Codex Unavailable', 'Codex 不可用')
+        ? tx('Codex unavailable', 'Codex 不可用')
         : nativeMissing
         ? tx('One step left: install the native host', '还差一步：安装 Native host')
         : tx('Native host update available', 'Native host 可更新');
@@ -408,7 +408,7 @@
         link.href = releaseUrl;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
-        link.textContent = tx('Open GitHub Release', '打开 GitHub Release');
+        link.textContent = tx('Open GitHub release', '打开 GitHub Release');
         body.append(link);
       }
       const status = doc.createElement('p');

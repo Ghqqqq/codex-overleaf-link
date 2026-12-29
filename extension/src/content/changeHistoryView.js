@@ -122,10 +122,10 @@
         footer.append(make('time', 'codex-history-when', when(row.createdAt) + fileCount));
         const jump = make('button', 'codex-history-jump');
         jump.type = 'button'; jump.disabled = !row.canJump;
-        jump.append(make('span', '', row.canJump ? tx('View conversation', '查看对应对话') : tx('Conversation unavailable', '对话不可用')));
+        jump.append(make('span', '', row.canJump ? tx('View session', '查看对应会话') : tx('Session unavailable', '会话不可用')));
         if (row.canJump) jump.append(icon('arrow'));
         jump.title = row.canJump ? tx('Open the original run', '定位到对应轮次')
-          : tx('The original run is no longer in the loaded conversation history.', '原轮次已不在当前可用的对话历史中。');
+          : tx('The original run is no longer in the loaded session history.', '原轮次已不在当前可用的会话历史中。');
         jump.setAttribute('aria-label', jump.textContent + ': ' + title(row));
         const snapshot = owner;
         jump.addEventListener('click', () => {

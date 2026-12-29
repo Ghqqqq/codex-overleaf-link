@@ -132,7 +132,7 @@
               <span class="codex-set-group-title">${codexSetIcon('history')}<span data-i18n="historyTitle">File changes</span><span class="codex-history-count" data-history-count aria-live="polite"></span></span>
             </summary>
             <div class="codex-set-card">
-              <p class="codex-set-row-help" data-i18n="historyHelp">Review recent file changes and open the matching conversation.</p>
+              <p class="codex-set-row-help" data-i18n="historyHelp">Review recent file changes and open the matching session.</p>
               <div class="codex-history-toolbar">
                 <label class="codex-history-search">
                   <span class="codex-history-search-mark" aria-hidden="true"></span>
@@ -227,7 +227,7 @@
             <div class="codex-set-card">
               <div class="codex-storage-data-row">
                 <div class="codex-storage-data-copy">
-                  <div class="codex-storage-data-label" data-i18n="storageSavedData">Saved conversations &amp; records</div>
+                  <div class="codex-storage-data-label" data-i18n="storageSavedData">Saved sessions &amp; records</div>
                   <p class="codex-set-row-help" data-storage-usage data-i18n="storageUsageLoading">Loading saved history…</p>
                 </div>
                 <button type="button" class="codex-set-btn codex-set-btn--danger" data-clear-all-history data-i18n="storageClearAll">Clear local history…</button>

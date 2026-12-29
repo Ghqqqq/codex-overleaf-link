@@ -11,7 +11,7 @@
     '.run-outcome', '.run-outcome-details', '.run-final-heading',
     '.run-final-answer__meta', '.run-final-answer__facts', '.run-system-label',
     '.run-change-summary', '.run-change-receipts',
-    'button', '[role="button"]', '.codex-line-reference'
+    'button', '[role="button"]', '.codex-line-reference', '[data-code-copy-status]'
   ].join(', ');
   const VERBATIM = 'pre, code, [data-quote-source="user"]';
   const tagOf = node => node.tagName?.toLowerCase();
@@ -48,6 +48,8 @@
       const selected = text.slice(Math.max(0, Math.min(start, text.length)), Math.max(0, Math.min(end, text.length)));
       return verbatim ? selected : selected.replace(/\s+/g, ' ');
     }
+    // A code block's "Copied" announcement is not part of the answer.
+    if (node.dataset && 'codeCopyStatus' in node.dataset) return '';
     const tag = tagOf(node);
     if (tag === 'br') return '\n';
     if (tag === 'pre' || tag === 'code') {

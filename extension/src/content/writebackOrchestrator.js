@@ -432,7 +432,7 @@
         unchangedReason: additionalSkippedEntries.find(item => item?.result?.reason)?.result.reason
           || (assistantMessage ? tx('No file changes need to sync back to Overleaf.', '没有产生需要同步回 Overleaf 的文件改动。') : formatUnsupportedLocalChangeSummary(unsupportedChanges)),
         mode: runMode,
-        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
+        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the session, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
       });
       return {
         summaryLine: transportSkips.length ? tr('runOutcomeNotWritten') : assistantMessage || tx('No changes to sync', '没有需要同步的改动'),
@@ -530,7 +530,7 @@
         unchangedReason: additionalSkippedEntries.find(item => item?.result?.reason)?.result.reason
           || tx('No approved file changes remain to sync back to Overleaf.', '没有剩余已确认的文件改动需要同步回 Overleaf。'),
         mode: runMode,
-        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the conversation, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
+        nextStep: additionalSkippedEntries.length ? formatWritebackSkippedNextStep(applied) : tx('You can continue the session, or adjust @context and run again.', '可以继续追问，或调整 @context 后重新运行。')
       });
       return {
         summaryLine: tx('No changes applied', '没有应用改动'),

@@ -2925,16 +2925,6 @@
   outline-offset: 2px;
 }
 
-#codex-overleaf-panel .codex-diagnostics-report-link {
-  display: inline-block;
-  margin-top: 4px;
-  color: var(--tl-accent);
-  text-decoration: none;
-}
-
-#codex-overleaf-panel .codex-diagnostics-report-link::after { content: " ↗"; }
-#codex-overleaf-panel .codex-diagnostics-report-link:hover { text-decoration: underline; }
-
 #codex-overleaf-panel .codex-diagnostics-notes {
   display: grid;
   gap: 4px;
