@@ -1120,7 +1120,7 @@
       ? options.running : Boolean(getCurrentRunView?.());
     button.title = tx('Edit & resend', '编辑后重发');
     button.setAttribute('aria-label', button.title);
-    button.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.8 3.2 4 4M3.5 16.5l4.2-.9 9-9a1.7 1.7 0 0 0 0-2.4l-.9-.9a1.7 1.7 0 0 0-2.4 0l-9 9z"/></svg>';
+    button.innerHTML = PanelIcons?.svg('pencil') || '';
     button.addEventListener('click', event => {
       event.stopPropagation();
       if (getCurrentRunView?.()) return;
