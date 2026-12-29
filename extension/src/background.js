@@ -124,6 +124,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
   const ManagedUpdateProjection = globalThis.CodexOverleafManagedUpdateProjection;
   const NativeRequestIdentity = globalThis.CodexOverleafNativeRequestIdentity;
   let port = null;
+  let ownerBoundForcePort = null;
   let managedUpdateExecutionLocked = false;
   const pending = new Map();
   const runJournals = new Map();
@@ -260,7 +261,9 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       return undefined;
     }
 
-    if (message.payload?.method === 'codex.cancel') {
+    // Ordinary Stop only waits for delivery. A force request needs Native's
+    // decision about the observed lock, so use the tracked request path below.
+    if (message.payload?.method === 'codex.cancel' && message.payload.params?.force !== true) {
       const compatibilityBlock = getNativeCompatibilityBlock(message.payload);
       if (compatibilityBlock) {
         sendResponse({
@@ -473,6 +476,16 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
       });
     }
     const request = sanitizeNativeRequest(requestWithEvidence);
+    const forceRelease = request.method === 'codex.cancel' && request.params?.force === true;
+    // A reconnect can replace a capable host with one that ignores the token.
+    // Require a successful capability ping from the exact port we will use.
+    if (forceRelease && (!port || port !== ownerBoundForcePort
+      || typeof request.params.lockOwnerToken !== 'string' || !request.params.lockOwnerToken.trim())) {
+      return Promise.resolve({ ok: false, error: {
+        code: 'codex_project_lock_owner_unavailable',
+        message: 'Cannot verify the original project lock. Wait for the active task to finish before retrying.'
+      } });
+    }
     if (managedUpdateExecutionLocked &&
         !request.method.startsWith('update.') &&
         request.method !== 'codex.cancel' &&
@@ -502,7 +515,7 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
         eventForwarded: false
       };
       pending.set(id, pendingRequest);
-      const timeoutMs = getNativeRequestTimeoutMs(request.method);
+      const timeoutMs = forceRelease ? NATIVE_REQUEST_TIMEOUT_MS : getNativeRequestTimeoutMs(request.method);
       if (timeoutMs) {
         pendingRequest.deadlineTimer = setTimeout(() => {
           expireNativeRequest(id, pendingRequest);
@@ -1011,6 +1024,10 @@ if (!globalThis.CodexOverleafBackgroundUpdateSafety) {
           );
         });
         return;
+      }
+      if (pendingRequest.method === 'bridge.ping') {
+        ownerBoundForcePort = message?.ok === true && message.result?.capabilities?.ownerBoundForceRelease === true
+          ? nativePort : null;
       }
       pendingRequest.finalResponseReceived = true;
       clearTimeout(pendingRequest.deadlineTimer);

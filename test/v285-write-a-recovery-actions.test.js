@@ -241,7 +241,7 @@ test('a stored or re-rendered blocked card never offers a live Force-release', a
   assert.deepEqual(actionsOf(recoveryHarness({ runs: [run] }).render(run, { code: 'codex_project_locked' })), ['edit-resend']);
 
   const live = { id: 'locked-live', status: 'failed' };
-  RunRecoveryActions.markLiveBlockedRun(live.id);
+  RunRecoveryActions.markLiveBlockedRun(live.id, 'owner-token');
   const h = recoveryHarness({ runs: [{ id: 'older' }, live] });
   assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), ['edit-resend', 'force-release']);
   // While its own run view finishes, the card is still the live one.
@@ -264,7 +264,7 @@ test('a stored or re-rendered blocked card never offers a live Force-release', a
 
 test('declining the Force-release confirmation restores the button without a result', async () => {
   const run = { id: 'locked-declined', status: 'failed' };
-  RunRecoveryActions.markLiveBlockedRun(run.id);
+  RunRecoveryActions.markLiveBlockedRun(run.id, 'owner-token');
   const h = recoveryHarness({ runs: [run], forceResult: { ok: false, reason: 'not_confirmed' } });
   const button = actionButton(h.render(run, { code: 'codex_project_locked' }), 'force-release');
   const label = button.textContent;
@@ -427,7 +427,7 @@ test('a live Force-release is hidden once a newer run starts', () => {
       errorMessage: 'project_locked', includeWriteResult: true, undoCount: 0 });
     const event = { kind: 'report', title: report.title, status: report.status, detail: report.text, detailStructured: report.structured, failure };
     const run = { id: 'locked-timeline', mode: 'auto', status: 'failed', events: [event] };
-    RunRecoveryActions.markLiveBlockedRun(run.id);
+    RunRecoveryActions.markLiveBlockedRun(run.id, 'owner-token');
     h.state = { runs: [run] };
     const root = h.card(run, event);
     assert.deepEqual(actionsOf(root), ['edit-resend', 'force-release']);

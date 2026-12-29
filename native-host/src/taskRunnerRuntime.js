@@ -6,7 +6,7 @@ const { runOwnedNativeHelper } = require('./nativeHelperLifecycle');
 const { stopCodexAppServer, throwIfAborted } = require('./codexSessionTiming');
 const { spawn } = require('node:child_process');
 const { normalizeSafeProjectPath } = require('../../extension/src/shared/projectFiles');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const ChatQuotes = require('../../extension/src/shared/chatQuotes');
 const NativeRequestIdentity = require('../../extension/src/shared/nativeRequestIdentity');
 const { buildOperationSummary, splitDeletePlan } = require('../../extension/src/shared/summary');
@@ -92,6 +92,7 @@ async function handleRequest(request, env = process.env, emit = () => {}) {
       supportedProtocol: { ...SUPPORTED_NATIVE_PROTOCOL },
       capabilities: {
         ...Object.fromEntries(REQUIRED_CAPABILITIES.map(capability => [capability, true])),
+        ownerBoundForceRelease: true,
         literalProjectPaths: true,
         threadCompact: true,
         antigravityRuntime: true,
@@ -291,7 +292,11 @@ async function handleCodexRun(request, env, emit) {
   const projectKey = resolveProjectKey(params);
   const lockToken = acquireProjectLock(projectKey);
   if (!lockToken) {
-    return errorResponse(request.id, 'project_locked', `Project ${projectKey} is currently in use by codex.run`);
+    // Keep the live recovery token out of the error saved in run history.
+    return {
+      ...errorResponse(request.id, 'project_locked', `Project ${projectKey} is currently in use by codex.run`),
+      lockOwnerToken: activeProjectLocks.get(projectKey)
+    };
   }
   const abortController = new AbortController();
   const lifetime = runLifecycle.register({ controller: abortController, projectKey, rootDir: env.CODEX_OVERLEAF_MIRROR_ROOT });
@@ -494,23 +499,28 @@ function findActiveRunEntry(params = {}) {
   return projectKey ? activeRunByProject.get(projectKey) : null;
 }
 
-// Cancel paths, in priority order:
-//   1. By requestId (legacy + primary, when the caller still has it)
-//   2. By projectKey (after page refresh — requestId is lost but projectKey
-//      is derivable from the Overleaf URL)
-//   3. Force-release the project lock when no controller is registered for
-//      the given projectKey. Covers the zombie-lock case where a previous
-//      run leaked the lock (unhandled error path, process bug, etc.) and
-//      the user otherwise has no way to recover short of restarting Chrome.
-//      Only fires when `force: true` is explicitly set so accidental calls
-//      can't punch through a real live run.
+// Ordinary Stop targets a request ID, with the legacy ID-less project fallback.
+// Force-release is bound to the exact lock observed by a blocked codex.run.
 function handleCodexCancel(request, env = process.env) {
   const params = request.params || {};
   const targetId = params.requestId ?? params.id;
   const projectKey = typeof params.projectKey === 'string' ? params.projectKey : '';
   const force = params.force === true;
 
-  if (activeRunControllers.has(targetId)) {
+  // Check before either abort path or orphan-lock removal. Request IDs can
+  // be reused, so a forced abort always uses the controller for this project.
+  if (force && (typeof params.lockOwnerToken !== 'string' || !params.lockOwnerToken.trim())) {
+    // Legacy callers expect a cancellation receipt. A request without an
+    // observed owner is always a no-op, even if its request ID is active.
+    return okResponse(request.id, { cancelled: false, reason: 'codex_project_lock_owner_unavailable' });
+  }
+  if (force && (!projectKey || activeProjectLocks.get(projectKey) !== params.lockOwnerToken
+    || (targetId != null && activeRunByProject.get(projectKey)?.id !== targetId))) {
+    return errorResponse(request.id, 'codex_project_lock_owner_changed',
+      'The original project lock could not be matched. Nothing was stopped.');
+  }
+
+  if (!force && activeRunControllers.has(targetId)) {
     activeRunControllers.get(targetId).abort(createCancellationError());
     return okResponse(request.id, {
       cancelled: true,
@@ -1215,7 +1225,7 @@ function acquireProjectLock(projectKey) {
   if (activeProjectLocks.has(projectKey)) {
     return null;
   }
-  const token = Symbol(projectKey);
+  const token = randomUUID();
   activeProjectLocks.set(projectKey, token);
   return token;
 }

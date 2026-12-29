@@ -134,10 +134,11 @@ async function runtime({ answer = ANSWER, write } = {}) {
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const observedLock = { lockOwnerToken: 'owner-token' };
 
 test('Force-release asks first, Cancel is the default, and declining sends nothing', async () => {
   const h = await runtime({ write: async () => { throw new Error('no write expected'); } });
-  const pending = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject();
+  const pending = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject(observedLock);
   await tick();
   const dialog = h.confirm.dialog();
   assert.ok(dialog, 'the confirmation opens before anything is sent');
@@ -153,11 +154,11 @@ test('Force-release asks first, Cancel is the default, and declining sends nothi
   assert.deepEqual(JSON.parse(JSON.stringify(await pending)), { ok: false, reason: 'not_confirmed' });
   assert.equal(h.sent.length, 0, 'Cancel sends no cancel request');
 
-  const confirmed = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject();
+  const confirmed = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject(observedLock);
   await tick();
   h.confirm.buttons()[1].click();
   assert.equal((await confirmed).ok, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.sent)), [{ method: 'codex.cancel', params: { projectKey: h.projectId, force: true } }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.sent)), [{ method: 'codex.cancel', params: { projectKey: h.projectId, force: true, ...observedLock } }]);
 });
 
 test('the Force-release confirmation names a task running in another tab', async () => {
@@ -165,7 +166,7 @@ test('the Force-release confirmation names a task running in another tab', async
   const elsewhere = { id: 'other-tab-run', runProjectId: h.projectId, mode: 'auto', status: 'running', events: [] };
   h.setSessions([{ id: 's', runs: [h.run()] }, { id: 'shared', runs: [elsewhere] }]);
   assert.equal(h.callbacks.sessions.getState().sessions.find(session => session.id === 'shared').runs[0].status, 'running');
-  const pending = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject();
+  const pending = h.callbacks.timeline.forceCancelStuckTaskForCurrentProject(observedLock);
   await tick();
   const message = h.confirm.dialog().children[0].children[1].textContent;
   assert.ok(message.startsWith(I18n.t('en', 'runOutcomeLockedOtherTab')), message);
