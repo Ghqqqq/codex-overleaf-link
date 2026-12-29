@@ -75,6 +75,8 @@
   const VALID_REASONING = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
   const VALID_SPEED_TIERS = new Set(['standard', 'fast']);
   const VALID_LOCALES = new Set(['en', 'zh']);
+  // 'overleaf' follows the Overleaf editor beside the panel (themeController).
+  const VALID_THEMES = new Set(['dark', 'light', 'auto', 'overleaf']);
   const VALID_EVENT_STATUSES = new Set(['info', 'running', 'completed', 'failed', 'warning', 'blocked', 'skipped', 'pending']);
   const VALID_TITLE_SOURCES = new Set(['auto', 'manual']);
   // `needs_review` is the §7 settlement state surfaced when Accept/Undo cannot
@@ -93,6 +95,9 @@
   // Sessions a project keeps. A new or forked session that would exceed it
   // first deletes one the user picks (sessionManager); nothing is dropped silently.
   const SESSION_LIMIT = 20;
+  // A session changed in shared storage this recently may be open in another
+  // tab, so it is never offered for deletion to make room.
+  const RECENT_SHARED_CHANGE_MS = 10 * 60 * 1000;
   const BUSY_RUN_STATUSES = new Set(['running', 'queued']);
   const BUSY_INPUT_STATUSES = new Set(['queued', 'claimed', 'executing', 'steering']);
   const SESSION_AUTO_TITLE_CHARS = 24;
@@ -167,7 +172,7 @@
     state.loadCodexOverleafSkills = state.loadCodexOverleafSkills !== false;
     state.codexOverleafSkillEnabled = normalizeCodexOverleafSkillEnabled(state.codexOverleafSkillEnabled);
     state.codexLocalSkillEnabled = normalizeCodexLocalSkillEnabled(state.codexLocalSkillEnabled);
-    state.theme = ['dark', 'light', 'auto'].includes(state.theme) ? state.theme : 'dark';
+    state.theme = VALID_THEMES.has(state.theme) ? state.theme : 'dark';
     state.panelWidth = normalizePanelWidth(state.panelWidth);
     state.task = typeof state.task === 'string' ? state.task : '';
     state.model = typeof state.model === 'string' && state.model ? state.model : DEFAULT_PANEL_STATE.model;
@@ -204,7 +209,9 @@
     if (sessions.length) {
       // Never drop a session here: a dropped record stayed in storage and on
       // the dashboard. SESSION_LIMIT is enforced when a session is created or
-      // forked, through the normal delete path (sessionManager).
+      // forked, through the normal delete path (sessionManager). A store that
+      // already holds more (older versions hid them) keeps them all until the
+      // user agrees to a one-time cleanup that names each one.
       return sessions;
     }
 
@@ -564,24 +571,33 @@
       || (Array.isArray(session?.pendingInputs) ? session.pendingInputs : []).some(item => BUSY_INPUT_STATUSES.has(item?.status));
   }
 
-  // The least recently used session that may be deleted to make room: never
-  // an excluded one (the active or fork source), and never one with running,
-  // queued or undo work. Ties keep creation order.
-  function pickSessionToEvict(sessions, options = {}) {
-    const excluded = new Set((options.excludeIds || []).filter(Boolean));
+  // The least recently used sessions that may be deleted to make room, oldest
+  // first: never an excluded one (the active or fork source), the session
+  // another tab last opened in this project (options.activeSessionByProject),
+  // one changed in shared storage in the last ten minutes (options.shared),
+  // or one with running, queued or undo work. Ties keep creation order.
+  function pickSessionsToEvict(sessions, count, options = {}) {
+    const peerActiveId = options.projectId && options.activeSessionByProject
+      && typeof options.activeSessionByProject === 'object'
+      ? options.activeSessionByProject[options.projectId] : '';
+    const excluded = new Set([...(options.excludeIds || []), peerActiveId]
+      .filter(id => typeof id === 'string' && id));
     const isBusy = typeof options.isBusy === 'function' ? options.isBusy : () => false;
-    let candidate = null;
-    let candidateTime = Infinity;
-    for (const session of Array.isArray(sessions) ? sessions : []) {
-      if (!session?.id || excluded.has(session.id) || !isDisplayableSession(session)
-        || hasActiveSessionWork(session) || isBusy(session)) continue;
-      const time = getSessionActivityTime(session);
-      if (time < candidateTime) {
-        candidate = session;
-        candidateTime = time;
-      }
-    }
-    return candidate;
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    const changedRecently = session => options.shared === true
+      && now - Date.parse(session.updatedAt || '') < RECENT_SHARED_CHANGE_MS;
+    return (Array.isArray(sessions) ? sessions : [])
+      .map((session, index) => ({ session, index }))
+      .filter(({ session }) => session?.id && !excluded.has(session.id) && isDisplayableSession(session)
+        && !hasActiveSessionWork(session) && !isBusy(session) && !changedRecently(session))
+      .map(entry => ({ ...entry, time: getSessionActivityTime(entry.session) }))
+      .sort((a, b) => a.time - b.time || a.index - b.index)
+      .slice(0, Math.max(0, Number(count) || 0))
+      .map(entry => entry.session);
+  }
+
+  function pickSessionToEvict(sessions, options = {}) {
+    return pickSessionsToEvict(sessions, 1, options)[0] || null;
   }
 
   // Native keeps Antigravity's own history (`agy:` threads). Decide from the
@@ -1268,7 +1284,7 @@
       loadCodexOverleafSkills: source.loadCodexOverleafSkills !== false,
       codexOverleafSkillEnabled: normalizeCodexOverleafSkillEnabled(source.codexOverleafSkillEnabled),
       codexLocalSkillEnabled: normalizeCodexLocalSkillEnabled(source.codexLocalSkillEnabled),
-      theme: ['dark', 'light', 'auto'].includes(source.theme) ? source.theme : 'dark',
+      theme: VALID_THEMES.has(source.theme) ? source.theme : 'dark',
       panelWidth: normalizePanelWidth(source.panelWidth),
       task: summarizeTextForStorage(active?.task || source.task || '', 'task'),
       focusFiles: normalizeFocusFiles(active?.focusFiles || source.focusFiles),
@@ -1910,6 +1926,7 @@
     SESSION_LIMIT,
     getSessionActivityTime,
     pickSessionToEvict,
+    pickSessionsToEvict,
     isAntigravitySession,
       normalizePanelState,
       deriveSessionTitle,

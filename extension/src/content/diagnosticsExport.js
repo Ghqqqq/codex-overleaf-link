@@ -201,25 +201,13 @@
     // Name the file and its place, state the redaction, and offer the next step.
     showPluginToast(tr(omitted ? 'diagnosticsExportWithoutHistory' : 'diagnosticsExportDone', { file: fileName }), {
       status: omitted ? 'warning' : 'success', sticky: true, key: 'diagnostics-export',
-      title: tr('diagnosticsExportDoneTitle')
+      title: tr('diagnosticsExportDoneTitle'),
+      action: { label: tr('diagnosticsReportIssue'), onClick: openIssueReports }
     });
-    appendReportIssueLink(fileName);
   }
 
-  // Toasts carry text only; the export notice gains its issue link in place.
-  function appendReportIssueLink(fileName) {
-    const region = document?.querySelector?.('#codex-overleaf-panel [data-toast-region]');
-    const toast = Array.from(region?.children || []).reverse()
-      .find(item => String(item?.textContent || '').includes(fileName));
-    if (!toast || toast.querySelector?.('[data-diagnostics-report-issue]')) return;
-    const issueLink = document.createElement('a');
-    issueLink.className = 'codex-diagnostics-report-link';
-    issueLink.dataset.diagnosticsReportIssue = 'true';
-    issueLink.href = ISSUE_URL;
-    issueLink.target = '_blank';
-    issueLink.rel = 'noopener noreferrer';
-    issueLink.textContent = tr('diagnosticsReportIssue');
-    (toast.querySelector?.('.codex-toast-body') || toast).append(issueLink);
+  function openIssueReports() {
+    window?.open?.(ISSUE_URL, '_blank', 'noopener,noreferrer');
   }
 
   function redactDiagnosticString(value) {

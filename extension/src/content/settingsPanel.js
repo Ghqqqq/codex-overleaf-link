@@ -168,9 +168,10 @@
                   <option value="dark" data-i18n="themeDark">Dark</option>
                   <option value="light" data-i18n="themeLight">Light</option>
                   <option value="auto" data-i18n="themeAuto">Follow system</option>
+                  <option value="overleaf" data-i18n="themeOverleaf">Match Overleaf</option>
                 </select>
               </label>
-              <p class="codex-set-row-help" data-i18n="themeHelp">Switch the Codex panel between dark, light, or following your operating system.</p>
+              <p class="codex-set-row-help" data-i18n="themeHelp">Switch the Codex panel between dark, light, following your operating system, or matching the Overleaf editor.</p>
               <label class="codex-project-settings-row codex-project-settings-row--select">
                 <span class="codex-project-settings-row-label" data-i18n="languageLabel">Language</span>
                 <select class="codex-set-select" data-language-select>

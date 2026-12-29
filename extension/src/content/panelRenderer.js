@@ -65,12 +65,12 @@
       <div class="codex-vscode-head" data-panel-header>
         <div class="codex-vscode-title">CODEX</div>
         <div class="codex-thread-title codex-head-session" data-session-label>
-          <button type="button" class="codex-thread-title-trigger" data-session-menu-trigger aria-haspopup="menu" aria-expanded="false">
+          <button type="button" class="codex-thread-title-trigger" data-session-menu-trigger aria-haspopup="dialog" aria-expanded="false">
             <span class="codex-thread-title-text" data-session-label-text></span>
             <span class="codex-thread-title-chevron">${codexIcon('chevronDown')}</span>
           </button>
           <input type="text" class="codex-thread-title-input" data-session-rename-input maxlength="80" hidden>
-          <div class="codex-session-menu" data-session-menu role="menu" hidden></div>
+          <div class="codex-session-menu" data-session-menu role="dialog" hidden></div>
         </div>
         <div class="codex-vscode-head-actions" aria-label="Codex actions">
           <div data-diagnostics-slot></div>

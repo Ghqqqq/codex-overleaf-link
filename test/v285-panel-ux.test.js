@@ -799,9 +799,9 @@ test('the export notice names the file, stays until dismissed and links to issue
   panel.id = 'codex-overleaf-panel';
   panel.append(region);
   doc.body.append(panel);
-  const toasts = [];
+  const toasts = [], opened = [];
   const exporter = DiagnosticsExport.create({
-    AuditRecords, window: { setTimeout() {} }, document: doc,
+    AuditRecords, window: { setTimeout() {}, open: (...args) => opened.push(args) }, document: doc,
     Blob: class { constructor(parts) { this.parts = parts; } },
     URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
     getState: () => ({ sessions: [], runs: [] }), getCurrentRunView: () => null, findRunRecord: () => null,
@@ -823,9 +823,10 @@ test('the export notice names the file, stays until dismissed and links to issue
   const [{ text, options }] = toasts;
   assert.match(text, /codex-overleaf-diagnostics-.+\.json/);
   assert.equal(options.sticky, true);
-  const link = region.querySelector('[data-diagnostics-report-issue]');
-  assert.equal(link?.href, 'https://github.com/Ghqqqq/codex-overleaf-link/issues');
-  assert.equal(link.rel, 'noopener noreferrer');
+  // The issue link is the toast's own action (TOAST action API), opened without an opener.
+  assert.equal(options.action.label, 'diagnosticsReportIssue');
+  options.action.onClick();
+  assert.deepEqual(opened, [['https://github.com/Ghqqqq/codex-overleaf-link/issues', '_blank', 'noopener,noreferrer']]);
 });
 
 // ---------------------------------------------------------------------------

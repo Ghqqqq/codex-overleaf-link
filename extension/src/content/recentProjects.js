@@ -794,7 +794,7 @@
       }
     }
     assertCurrent();
-    showPluginToast(tr('recentProjects_cleanup_done', { count: String(removed) }), { status: 'info' });
+    showPluginToast(tr('recentProjects_cleanup_done', { count: String(removed) }), { status: 'success' });
     await renderRecentProjectsVariant();
   }
 
@@ -878,6 +878,8 @@
       if (cleanupScopeChanged(error)) throw error;
     }
     assertCurrent();
+    // The panel's delete outcomes: one success message and one replaceable key per session.
+    const toastKey = 'delete-session:' + id;
     try {
       var response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',
@@ -885,18 +887,17 @@
       }, { assertCurrent });
       assertCurrent();
       if (!response || !response.ok) {
-        showPluginToast(tr('deleteSessionHistoryFailedToast', { message: (response && response.error && response.error.message) || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true });
+        showPluginToast(tr('deleteSessionHistoryFailedToast', { message: (response && response.error && response.error.message) || tr('deleteSessionNativeFailureDetail') }), { status: 'warning', sticky: true, key: toastKey });
       } else if (response.result && response.result.skipped && response.result.reason === 'external_agent_history') {
-        showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'info' });
-      } else if (response.result && response.result.skipped) {
-        showPluginToast(tr('deleteSessionNoThreadToast'), { status: 'info' });
+        showPluginToast(tr('deleteSessionExternalAgentHistoryToast'), { status: 'success', key: toastKey });
       } else {
-        showPluginToast(tr('deleteSessionDoneToast'), { status: 'completed' });
+        // missing_thread_id (a brand-new or draft-only session) is a plain success.
+        showPluginToast(tr('deleteSessionDeletedToast'), { status: 'success', key: toastKey });
       }
     } catch (error) {
       if (cleanupScopeChanged(error)) throw error;
       assertCurrent();
-      showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true });
+      showPluginToast(tr('deleteSessionHistoryFailedToast', { message: error.message }), { status: 'warning', sticky: true, key: toastKey });
     }
     await refreshDashboardView();
   }

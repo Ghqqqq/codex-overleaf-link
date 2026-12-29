@@ -84,7 +84,8 @@
     main.append(body, footer);
     layout.append(sidebar, main);
     // The modal dialog covers the panel's toast region, so toasts raised while it
-    // is open render here; hide() hands any that remain back to the panel.
+    // is open render here: show() brings live toasts in, hide() hands any that
+    // remain back to the panel.
     const toastRegion = make('div', 'codex-toast-region codex-wb-toast-region');
     toastRegion.dataset.settingsToastRegion = '';
     toastRegion.setAttribute('aria-live', 'polite');
@@ -180,7 +181,7 @@
       themeSelect.hidden = true;
       themeChoices = make('div', 'codex-wb-themes');
       themeChoices.setAttribute('role', 'radiogroup');
-      for (const [value, key] of [['light', 'themeLight'], ['dark', 'themeDark'], ['auto', 'themeAuto']]) {
+      for (const [value, key] of [['light', 'themeLight'], ['dark', 'themeDark'], ['auto', 'themeAuto'], ['overleaf', 'themeOverleaf']]) {
         const choice = button('codex-wb-theme-choice');
         choice.dataset.themeChoice = value;
         choice.setAttribute('role', 'radio');
@@ -216,6 +217,12 @@
         const selected = choice.dataset.themeChoice === themeSelect.value;
         choice.setAttribute('aria-checked', String(selected));
         choice.tabIndex = selected ? 0 : -1;
+        // Match Overleaf previews the look the editor has now.
+        const preview = choice.dataset.themeChoice === 'overleaf' && choice.querySelector('[data-preview-theme]');
+        if (preview) {
+          const resolved = instance.callbacks?.resolveThemePreview?.('overleaf');
+          preview.dataset.previewTheme = ['dark', 'light'].includes(resolved) ? resolved : 'auto';
+        }
       }
     }
     function hasProject() {
@@ -352,6 +359,8 @@
         returnFocus = doc.activeElement;
         dialog.showModal();
         panel.dataset.settingsWorkbenchOpen = 'true';
+        // Toasts already showing would stay behind the modal backdrop.
+        moveToasts(panel.querySelector('[data-toast-region]'), toastRegion);
         navButtons.get(active)?.focus();
       }
       requestProviders();
@@ -362,8 +371,16 @@
       if (dialog.contains(doc.activeElement)) doc.activeElement?.blur?.();
       dialog.close();
       delete panel.dataset.settingsWorkbenchOpen;
-      panel.querySelector('[data-toast-region]')?.append(...toastRegion.children);
+      moveToasts(toastRegion, panel.querySelector('[data-toast-region]'));
       if (returnFocus?.isConnected) returnFocus.focus?.();
+    }
+    // Toasts keep their timers when they move; the receiving region then
+    // applies its usual limit (onToastsMoved trims it).
+    function moveToasts(from, to) {
+      const toasts = Array.from(from?.children || []).filter(node => node.classList?.contains('codex-toast'));
+      if (!to || !toasts.length) return;
+      to.append(...toasts);
+      instance.callbacks?.onToastsMoved?.(to);
     }
     const syncView = () => {
       refresh();

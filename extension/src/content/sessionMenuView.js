@@ -124,8 +124,12 @@
       }
     }
 
+    // A popover dialog: the title filter and the footer actions sit beside a
+    // role="menu" list of sessions, never inside it.
     function renderSessionMenu(menu) {
       menu.replaceChildren();
+      menu.setAttribute('role', 'dialog');
+      menu.setAttribute('aria-label', tr('sessionMenuOpen'));
       const state = getState();
       // Latest run time, not updatedAt: renames and draft keystrokes bump it.
       const sessions = (state?.sessions || [])
@@ -134,13 +138,21 @@
         .sort((a, b) => b.time - a.time || b.index - a.index)
         .map(entry => entry.session);
       const filter = sessions.length > FILTER_THRESHOLD ? renderFilter(menu) : null;
+      const list = document.createElement('div');
+      list.className = 'codex-session-menu-list';
+      list.id = 'codex-session-menu-list';
+      list.setAttribute('role', 'menu');
+      list.setAttribute('aria-label', tr('sessionsHead'));
+      list.hidden = sessions.length === 0;
       for (const session of sessions) {
-        menu.append(renderSessionRow(session, state));
+        list.append(renderSessionRow(session, state));
       }
+      menu.append(list);
       if (filter) {
+        filter.setAttribute('aria-controls', list.id);
         const empty = document.createElement('div');
         empty.className = 'codex-session-menu-empty';
-        empty.setAttribute('role', 'none');
+        empty.setAttribute('role', 'status');
         empty.textContent = tr('sessionMenuFilterEmpty');
         empty.hidden = true;
         menu.append(empty);
@@ -166,7 +178,6 @@
     function renderFilter(menu) {
       const wrap = document.createElement('div');
       wrap.className = 'codex-session-menu-filter';
-      wrap.setAttribute('role', 'none');
       const input = document.createElement('input');
       input.type = 'search';
       input.dataset.sessionMenuFilter = 'true';

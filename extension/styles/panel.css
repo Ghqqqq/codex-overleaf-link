@@ -3678,7 +3678,9 @@
   text-align: left;
 }
 
-#codex-overleaf-panel :is(.codex-session-menu-item, .codex-session-menu-empty)[hidden] { display: none; }
+/* The role="menu" list of sessions; the filter and footer stay outside it. */
+#codex-overleaf-panel .codex-session-menu-list { display: grid; gap: 2px; min-width: 0; }
+#codex-overleaf-panel :is(.codex-session-menu-list, .codex-session-menu-item, .codex-session-menu-empty)[hidden] { display: none; }
 #codex-overleaf-panel .codex-session-menu-item:hover { background: var(--tl-hover); }
 #codex-overleaf-panel .codex-session-menu-switch { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 0; padding: 5px 8px; border: 0; background: transparent; text-align: left; }
 #codex-overleaf-panel .codex-session-menu-item-delete { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: inline-grid; place-items: center; width: 22px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--tl-r-sm, 4px); background: transparent; color: var(--tl-fg-3); opacity: 0; pointer-events: none; }
