@@ -80,8 +80,13 @@
     if (status) { status.setAttribute('aria-live', 'polite'); footer.append(status); }
     main.append(body, footer);
     layout.append(sidebar, main);
+    // The modal dialog covers the panel's toast region, so toasts raised while it
+    // is open render here; hide() hands any that remain back to the panel.
+    const toastRegion = make('div', 'codex-toast-region codex-wb-toast-region');
+    toastRegion.dataset.settingsToastRegion = '';
+    toastRegion.setAttribute('aria-live', 'polite');
     // The close button floats over the content's top-right corner.
-    dialog.append(layout, closeButton);
+    dialog.append(layout, closeButton, toastRegion);
     const pages = new Map(), navButtons = new Map(), pageScopes = new Map(), sectionLabels = new Map(), groups = [];
     let active = 'writing', returnFocus = null, destroyed = false;
     let providerRequested = false, providerCloseGuard = null, closing = null;
@@ -368,6 +373,7 @@
       if (dialog.contains(doc.activeElement)) doc.activeElement?.blur?.();
       dialog.close();
       delete panel.dataset.settingsWorkbenchOpen;
+      panel.querySelector('[data-toast-region]')?.append(...toastRegion.children);
       if (returnFocus?.isConnected) returnFocus.focus?.();
     }
     const syncView = () => {

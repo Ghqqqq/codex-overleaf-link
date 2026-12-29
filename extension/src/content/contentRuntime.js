@@ -682,6 +682,8 @@
   });
   const writingStyleSettings = Modules.WritingStyleSettings.create({
     tx,
+    toast: (...args) => showPluginToast(...args),
+    openWritingSettings: () => { openCustomInstructionsSettings(); settingsPanelInstance?.revealGroup?.('writing-style'); },
     getScope: () => {
       const projectId = getCurrentProjectId();
       return cachedAccountScopeId && projectId ? { accountScopeId: cachedAccountScopeId, projectId } : null;
@@ -1528,11 +1530,11 @@
           onModelConfigToggle: () => { contextUsageView?.close(); toggleModelConfigPopover(); },
           onModelConfigChoiceClick: event => {
             handleModelConfigChoiceClick(event).catch(error => {
-              appendPlainLog(tx(`Failed to update model settings: ${error.message}`, `更新模型设置失败：${error.message}`));
+              appendPlainLog(tx(`Failed to update model settings: ${error.message}`, `更新模型设置失败：${error.message}`), 'failed');
             });
           },
           onModeChoice: mode => {
-            selectMode(mode).catch(error => appendPlainLog(tr('modeSwitchFailedToast', { message: error.message })));
+            selectMode(mode).catch(error => appendPlainLog(tr('modeSwitchFailedToast', { message: error.message }), 'failed'));
           },
           onInputChange: event => persistPanelInputs(event)
         }
@@ -1749,7 +1751,8 @@
     const files = input?.files ? [...input.files] : [];
     if (files.length) {
       Promise.resolve(composerAttachmentController.addFiles(files)).catch(error => {
-        appendPlainLog(tx(`Could not attach files: ${error.message}`, `附件添加失败：${error.message}`));
+        appendPlainLog(tx(`Could not attach files: ${error.message}`, `附件添加失败：${error.message}`),
+          String(error?.code || '').startsWith('attachment_') ? 'warning' : 'failed');
       });
     }
     if (input) {
@@ -6604,6 +6607,7 @@
             // A newer input revision keeps its own timer, even if this save finishes later.
             resetDraftSave();
           }
+          clearStorageNotice('save-failed');
           const retentionUpdates = StorageDb.projectRetentionUpdates?.({ liveState: state, capturedState: stateSnapshot, written,
             capturedScope: retentionScope, currentScope: { accountScopeId: typeof cachedAccountScopeId === 'string' ? cachedAccountScopeId : '',
               projectId: getCurrentProjectId(), generation: typeof spaRouteGeneration === 'number' ? spaRouteGeneration : null } }) || [];
@@ -6713,7 +6717,14 @@
       return;
     }
     storageNoticeKeys.add(key);
-    showPluginToast(text, { status: 'warning', sticky: true });
+    showPluginToast(text, { status: 'warning', sticky: true, key: `storage-notice:${key}` });
+  }
+
+  // The notice's condition cleared (for example a later save succeeded): remove
+  // its stale sticky toast and let the notice show again if the problem returns.
+  function clearStorageNotice(key) {
+    if (!storageNoticeKeys.delete(key)) return;
+    showPluginToast('', { key: `storage-notice:${key}`, dismiss: true });
   }
 
   function saveStateSoon(delayMs = 120, persistenceOptions = null) {
@@ -6822,7 +6833,7 @@
           emitStorageQuotaFailure(error, null);
         }
         if (persistenceOptions?.requireDurable || persistenceOptions?.reviewRunIds?.length) throw error;
-        appendPlainLog(tx(`Failed to save session state: ${formatStateSaveError(error)}`, `保存会话状态失败：${formatStateSaveError(error)}`));
+        appendPlainLog(tx(`Failed to save session state: ${formatStateSaveError(error)}`, `保存会话状态失败：${formatStateSaveError(error)}`), 'failed');
       })
       .finally(() => {
         if (saveStateInFlightPromise === runPromise) {
@@ -6912,6 +6923,7 @@
     if (state) state[name] = value;
     try {
       await Modules.StorageMigration.savePanelPreference(name, value, cachedAccountScopeId, getCurrentProjectId());
+      clearStorageNotice('panel-preference-save-failed');
     } catch (error) {
       appendStorageNoticeOnce('panel-preference-save-failed', tx(
         `Failed to save panel preferences: ${formatStateSaveError(error)}`,
@@ -9047,86 +9059,82 @@
     appendPlainLog(text);
   }
 
-  function appendPlainLog(text) {
-    showPluginToast(text, { status: 'info' });
+  function appendPlainLog(text, status = 'info') {
+    showPluginToast(text, { status });
   }
 
+  // Toast contract: showPluginToast(text, { status: 'info'|'success'|'warning'|'failed',
+  // sticky, key, title, groupKey, groupItem, groupSummary, action: { label, onClick },
+  // dismiss }). A later toast with the same `key` replaces the earlier one in place
+  // (text, status, title, stickiness, action and timer); `dismiss: true` with a key
+  // removes that toast. While the modal Settings dialog is open, toasts show inside it.
   function showPluginToast(text, options = {}) {
-    const region = panel?.querySelector('[data-toast-region]');
+    const regions = getToastRegions();
+    const region = regions.active;
     if (!region) {
+      return;
+    }
+    const key = String(options.key || '');
+    const keyed = key ? findToast(regions.all, item => item.dataset.toastKey === key) : null;
+    if (options.dismiss) {
+      if (keyed) removeToast(keyed);
       return;
     }
     const value = String(text || '').trim();
     if (!value) {
       return;
     }
+    const status = normalizeToastStatus(options.status);
 
     const groupKey = String(options.groupKey || '');
-    const grouped = groupKey && Array.from(region.children).find(item => item.dataset.groupKey === groupKey);
+    const grouped = !keyed && groupKey && findToast([region], item => item.dataset.groupKey === groupKey);
     if (grouped) {
       updateToastGroup(grouped);
+      restartToastTimer(grouped);
+      return;
+    }
+    if (keyed) {
+      if (groupKey) keyed.dataset.groupKey = groupKey;
+      else delete keyed.dataset.groupKey;
+      renderToast(keyed, value, status, options);
+      if (groupKey) updateToastGroup(keyed);
+      if (keyed.parentElement !== region) {
+        region.append(keyed);
+        trimToastRegion(region, keyed);
+      }
+      restartToastTimer(keyed);
       return;
     }
     const last = region.lastElementChild;
-    if (!groupKey && !last?.dataset.groupKey && last?.classList?.contains('codex-toast') && last.dataset.baseText === value) {
+    if (!groupKey && !last?.dataset.groupKey && !last?.dataset.toastKey && last?.classList?.contains('codex-toast')
+      && last.dataset.baseText === value && last.dataset.status === status) {
       const repeatCount = Number(last.dataset.repeatCount || '1') + 1;
       last.dataset.repeatCount = String(repeatCount);
       const textNode = last.querySelector('[data-toast-text]');
       if (textNode) {
         textNode.textContent = `${value}${tr('repeatCountSuffix', { count: repeatCount })}`;
       }
+      if (options.sticky) last.dataset.sticky = 'true';
+      restartToastTimer(last);
       return;
     }
 
     const item = document.createElement('div');
     item.className = 'codex-toast';
-    item.dataset.baseText = value;
-    item.dataset.repeatCount = '1';
-    item.dataset.status = options.status || 'info';
-
-    const body = document.createElement('div');
-    body.className = 'codex-toast-body';
-    if (options.title) {
-      const title = document.createElement('div');
-      title.className = 'codex-toast-title';
-      title.textContent = options.title;
-      body.append(title);
-    }
-    const textNode = document.createElement('div');
-    textNode.dataset.toastText = 'true';
-    textNode.textContent = value;
-    body.append(textNode);
-    if (groupKey) {
-      item.dataset.groupKey = groupKey;
-      const details = document.createElement('details');
-      details.className = 'codex-toast-group';
-      const summary = document.createElement('summary');
-      const list = document.createElement('ul');
-      list.dataset.toastGroupItems = 'true';
-      details.append(summary, list);
-      body.append(details);
-    }
-    item.append(body);
+    if (key) item.dataset.toastKey = key;
+    if (groupKey) item.dataset.groupKey = groupKey;
+    renderToast(item, value, status, options);
     if (groupKey) updateToastGroup(item);
-
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'codex-toast-close';
-    close.setAttribute('aria-label', tr('dismissNotification'));
-    close.innerHTML = Modules.PanelIcons.svg('close', 'codex-close-glyph');
-    close.addEventListener('click', () => item.remove());
-    item.append(close);
-
+    // Reading or using a toast pauses its timer.
+    item.addEventListener('mouseenter', () => holdToast(item, 'hover', true));
+    item.addEventListener('mouseleave', () => holdToast(item, 'hover', false));
+    item.addEventListener('focusin', () => holdToast(item, 'focus', true));
+    item.addEventListener('focusout', event => {
+      if (!item.contains(event?.relatedTarget)) holdToast(item, 'focus', false);
+    });
     region.append(item);
-    while (region.children.length > 3) {
-      region.firstElementChild?.remove();
-    }
-
-    if (!options.sticky) {
-      setTimeout(() => {
-        item.remove();
-      }, 5200);
-    }
+    trimToastRegion(region, item);
+    restartToastTimer(item);
 
     function updateToastGroup(toast) {
       const list = toast.querySelector('[data-toast-group-items]');
@@ -9141,6 +9149,163 @@
       toast.querySelector('.codex-toast-group summary').textContent =
         options.groupSummary?.(list.children.length) || String(list.children.length);
     }
+  }
+
+  function getToastRegions() {
+    const main = panel?.querySelector('[data-toast-region]') || null;
+    const settings = panel?.querySelector('[data-settings-toast-region]') || null;
+    // The Settings dialog sits in the top layer and would hide the panel's region.
+    const active = settings && panel.dataset.settingsWorkbenchOpen === 'true' ? settings : main;
+    return { active, all: [main, settings].filter(Boolean) };
+  }
+
+  function findToast(regions, matches) {
+    for (const region of regions) {
+      const found = Array.from(region.children).find(item => item.classList?.contains('codex-toast') && matches(item));
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function normalizeToastStatus(status) {
+    const value = String(status || 'info');
+    if (value === 'success' || value === 'completed') return 'success';
+    if (value === 'error') return 'failed';
+    return value === 'warning' || value === 'failed' ? value : 'info';
+  }
+
+  // Longer text stays longer; warnings and errors stay at least ten seconds.
+  function toastDuration(status, text) {
+    const urgent = status === 'warning' || status === 'failed';
+    const extra = Math.max(0, String(text || '').trim().length - 60) * 50;
+    return Math.min((urgent ? 10000 : 5200) + extra, urgent ? 30000 : 15000);
+  }
+
+  function renderToast(item, value, status, options = {}) {
+    item.dataset.baseText = value;
+    item.dataset.repeatCount = '1';
+    item.dataset.status = status;
+    if (options.sticky) item.dataset.sticky = 'true';
+    else delete item.dataset.sticky;
+    const title = String(options.title || '').trim();
+    item.dataset.duration = String(toastDuration(status, `${title} ${value}`));
+    const parts = [];
+    if (status === 'warning' || status === 'failed') {
+      // Status is never colour alone: warnings and errors carry a labelled glyph.
+      const glyph = document.createElement('span');
+      glyph.className = 'codex-toast-glyph';
+      glyph.setAttribute('role', 'img');
+      glyph.setAttribute('aria-label', status === 'failed' ? tx('Error', '错误') : tx('Warning', '警告'));
+      glyph.innerHTML = Modules.PanelIcons.svg('alert');
+      parts.push(glyph);
+    }
+    const body = document.createElement('div');
+    body.className = 'codex-toast-body';
+    if (title) {
+      const titleNode = document.createElement('div');
+      titleNode.className = 'codex-toast-title';
+      titleNode.textContent = title;
+      body.append(titleNode);
+    }
+    const textNode = document.createElement('div');
+    textNode.dataset.toastText = 'true';
+    textNode.textContent = value;
+    body.append(textNode);
+    if (item.dataset.groupKey) {
+      const details = document.createElement('details');
+      details.className = 'codex-toast-group';
+      const summary = document.createElement('summary');
+      const list = document.createElement('ul');
+      list.dataset.toastGroupItems = 'true';
+      details.append(summary, list);
+      body.append(details);
+    }
+    const action = options.action;
+    const actionLabel = String(action?.label || '').trim();
+    if (actionLabel && typeof action.onClick === 'function') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'codex-toast-action';
+      button.textContent = actionLabel;
+      button.addEventListener('click', () => {
+        removeToast(item);
+        action.onClick();
+      });
+      body.append(button);
+    }
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'codex-toast-close';
+    close.setAttribute('aria-label', tr('dismissNotification'));
+    close.innerHTML = Modules.PanelIcons.svg('close', 'codex-close-glyph');
+    close.addEventListener('click', () => removeToast(item));
+    item.replaceChildren(...parts, body, close);
+  }
+
+  // At most three toasts. The oldest non-sticky one leaves first; sticky toasts
+  // are dropped only when all are sticky, so a transient toast may briefly be a
+  // fourth rather than push out a notice that needs action.
+  function trimToastRegion(region, newest) {
+    let toasts = Array.from(region.children).filter(item => item.classList?.contains('codex-toast'));
+    while (toasts.length > 3) {
+      const older = toasts.filter(item => item !== newest);
+      const victim = older.find(item => item.dataset.sticky !== 'true')
+        || (newest?.dataset.sticky === 'true' ? older[0] : null);
+      if (!victim) break;
+      removeToast(victim);
+      toasts = toasts.filter(item => item !== victim);
+    }
+  }
+
+  function toastTimerState(item) {
+    if (!item.codexToastTimer) item.codexToastTimer = { id: null, deadline: 0, remaining: null, holds: new Set() };
+    return item.codexToastTimer;
+  }
+
+  function restartToastTimer(item) {
+    const timer = toastTimerState(item);
+    if (timer.id !== null) clearTimeout(timer.id);
+    timer.id = null;
+    timer.remaining = null;
+    // A re-render can drop the focused control without a focusout.
+    if (timer.holds.has('focus') && !item.contains(document.activeElement)) timer.holds.delete('focus');
+    if (item.dataset.sticky === 'true') return;
+    startToastTimer(item, Number(item.dataset.duration) || 5200);
+  }
+
+  function startToastTimer(item, duration) {
+    const timer = toastTimerState(item);
+    if (timer.holds.size) {
+      timer.remaining = duration;
+      return;
+    }
+    timer.deadline = Date.now() + duration;
+    timer.id = setTimeout(() => removeToast(item), duration);
+  }
+
+  function holdToast(item, reason, held) {
+    const timer = toastTimerState(item);
+    if (held) {
+      if (!timer.holds.size && timer.id !== null) {
+        clearTimeout(timer.id);
+        timer.id = null;
+        timer.remaining = Math.max(0, timer.deadline - Date.now());
+      }
+      timer.holds.add(reason);
+      return;
+    }
+    if (!timer.holds.delete(reason) || timer.holds.size || timer.remaining === null) return;
+    const remaining = timer.remaining;
+    timer.remaining = null;
+    // Leave a moment to finish reading once the pointer or focus moves away.
+    startToastTimer(item, Math.max(remaining, 2000));
+  }
+
+  function removeToast(item) {
+    const timer = item.codexToastTimer;
+    if (timer && timer.id !== null) clearTimeout(timer.id);
+    if (timer) timer.id = null;
+    item.remove();
   }
 
   function updateProbeNotice(text) {
