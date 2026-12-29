@@ -3637,6 +3637,7 @@
   text-align: left;
 }
 
+#codex-overleaf-panel :is(.codex-session-menu-item, .codex-session-menu-empty)[hidden] { display: none; }
 #codex-overleaf-panel .codex-session-menu-item:hover { background: var(--tl-hover); }
 #codex-overleaf-panel .codex-session-menu-switch { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 0; padding: 5px 8px; border: 0; background: transparent; text-align: left; }
 #codex-overleaf-panel .codex-session-menu-item-delete { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: inline-grid; place-items: center; width: 22px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--tl-r-sm, 4px); background: transparent; color: var(--tl-fg-3); opacity: 0; pointer-events: none; }
@@ -3687,6 +3688,76 @@
   white-space: nowrap;
 }
 
+/* Needs-attention dot: the dashboard's rule and colour (failed / needs review /
+   interrupted); a live run shows the spinner instead. */
+#codex-overleaf-panel .codex-session-menu-item-attention {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tl-review);
+}
+
+/* Title filter (more than 7 sessions); sticky so it stays while the list scrolls.
+   The -4px offsets cancel the menu's padding. */
+#codex-overleaf-panel .codex-session-menu-filter {
+  position: sticky;
+  top: -4px;
+  z-index: 1;
+  margin-top: -4px;
+  padding: 4px 0 2px;
+  background: inherit;
+}
+
+#codex-overleaf-panel .codex-session-menu-filter input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 26px;
+  margin: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--tl-border);
+  border-radius: var(--tl-r-sm);
+  background: var(--tl-surface-1);
+  color: var(--tl-fg-1);
+  font-size: var(--tl-text-sm, 12px);
+}
+
+#codex-overleaf-panel .codex-session-menu-filter input::placeholder { color: var(--tl-fg-3); }
+#codex-overleaf-panel .codex-session-menu-filter input:focus-visible { border-color: transparent; outline: 2px solid var(--tl-accent); outline-offset: -2px; }
+#codex-overleaf-panel[data-theme="light"] .codex-session-menu-filter input { background: var(--tl-surface-0); }
+
+#codex-overleaf-panel .codex-session-menu-empty {
+  padding: 6px 8px;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-sm, 12px);
+}
+
+/* Forked session: marks where the copied runs end (sessionMenuView). */
+#codex-overleaf-panel .codex-fork-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-xs, 11px);
+}
+
+#codex-overleaf-panel .codex-fork-divider::before,
+#codex-overleaf-panel .codex-fork-divider::after {
+  content: "";
+  flex: 1 1 16px;
+  height: 1px;
+  background: var(--tl-border);
+}
+
+#codex-overleaf-panel .codex-fork-divider span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #codex-overleaf-panel .codex-session-menu-new {
   border-top: 1px solid var(--tl-border);
   border-radius: 0 0 var(--tl-r-sm) var(--tl-r-sm);
@@ -3713,7 +3784,9 @@
 #codex-overleaf-panel .codex-head-session .codex-session-menu { top: calc(100% + 6px); left: -6px; right: auto; width: min(320px, calc(var(--codex-overleaf-panel-width) - 24px)); }
 #codex-overleaf-panel[data-theme="light"] .codex-session-menu { background: var(--tl-surface-1); }
 #codex-overleaf-panel .codex-session-menu-item-title { font-size: var(--tl-text-md, 13px); }
-#codex-overleaf-panel .codex-session-menu-footer { display: flex; gap: 2px; margin-top: 2px; padding-top: 4px; border-top: 1px solid var(--tl-border); }
+/* Sticky so Rename/New/Delete never scroll out of view. The -4px offsets cancel
+   the menu's padding; inherit keeps the menu's background in both themes. */
+#codex-overleaf-panel .codex-session-menu-footer { position: sticky; bottom: -4px; z-index: 1; display: flex; gap: 2px; margin: 2px 0 -4px; padding: 4px 0; border-top: 1px solid var(--tl-border); background: inherit; }
 #codex-overleaf-panel .codex-session-menu-footer button { display: inline-flex; flex: 1 1 0; align-items: center; justify-content: center; gap: 5px; min-width: 0; margin: 0; padding: 6px 4px; border: 0; border-top: 0; border-radius: var(--tl-r-sm); color: var(--tl-fg-2); font-size: var(--tl-text-sm, 12px); white-space: nowrap; }
 #codex-overleaf-panel .codex-session-menu-footer button span { overflow: hidden; text-overflow: ellipsis; }
 #codex-overleaf-panel .codex-session-menu-footer button:hover:not(:disabled) { background: var(--tl-hover); color: var(--tl-fg-1); }

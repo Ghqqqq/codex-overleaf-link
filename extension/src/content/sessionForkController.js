@@ -47,6 +47,10 @@
       if (run.status === 'running' || !sourceThreadId || !run.codexTurnId) {
         return failFork('session_fork_unavailable', tr('forkRunUnavailable'));
       }
+      // A fork is one more session: the same cap dialog as "New session",
+      // before any Native thread exists. The source is never offered.
+      if (deps.ensureSessionRoom && !await deps.ensureSessionRoom({ excludeIds: [session.id] })) return null;
+      if (!sameScope() || !currentSource()) return null;
       let response;
       try {
         const resolveLocalSkills = deps.captureLocalSkillIdsForFork || deps.getEnabledCodexLocalSkillIds;
@@ -85,7 +89,8 @@
       const copiedRuns = session.runs.slice(0, runIndex + 1).map(copyRunSnapshot);
       const titleBase = String(session.title || copiedRuns[0]?.task || tr('newSessionFallback')).trim();
       const mergeBase = getState();
-      const forkTitle = buildUniqueForkTitle(mergeBase.sessions, titleBase);
+      const forkTitle = buildUniqueForkTitle(mergeBase.sessions, titleBase,
+        (title, n) => tr(n > 1 ? 'forkSessionTitleNumbered' : 'forkSessionTitle', { title, n }));
       const forked = SessionState.createSession({
         title: forkTitle,
         titleSource: 'manual',
@@ -165,16 +170,31 @@
     return Array.isArray(value) ? [...value] : undefined;
   }
 
-  function buildUniqueForkTitle(sessions = [], sourceTitle = '') {
+  const FORK_TITLE_MAX_CHARS = 80; // the manual-title limit in sessionState
+
+  // "<title> (fork)", then "(fork 2)"… A fork of a fork keeps one suffix;
+  // the thread divider names the direct source. Legacy "<title> (n)" forks
+  // lose their number too.
+  function buildUniqueForkTitle(sessions = [], sourceTitle = '', format = defaultForkTitle) {
     const fallback = String(sourceTitle || 'New Session').trim() || 'New Session';
     const baseTitle = fallback
-      .replace(/\s+\(fork\)$/i, '')
+      .replace(/\s*\((?:fork|分叉)(?:\s*\d+)?\)$/i, '')
+      .replace(/\s*（分叉(?:\s*\d+)?）$/, '')
       .replace(/\s+\(\d+\)$/, '')
       .trim() || fallback;
     const usedTitles = new Set((sessions || []).map(session => String(session?.title || '').trim()));
-    let index = 1;
-    while (usedTitles.has(`${baseTitle} (${index})`)) index += 1;
-    return `${baseTitle} (${index})`;
+    for (let index = 1; ; index += 1) {
+      let title = String(format(baseTitle, index)).trim();
+      const overflow = title.length - FORK_TITLE_MAX_CHARS;
+      if (overflow > 0) {
+        title = String(format(`${baseTitle.slice(0, Math.max(1, baseTitle.length - overflow - 1))}…`, index)).trim();
+      }
+      if (!usedTitles.has(title)) return title;
+    }
+  }
+
+  function defaultForkTitle(title, n) {
+    return n > 1 ? `${title} (fork ${n})` : `${title} (fork)`;
   }
 
   function findSource(state, runId) {
@@ -199,5 +219,5 @@
   }
 
   function codedError(code, message) { const error = new Error(message); error.code = code; return error; }
-  return { copyRunSnapshot, create };
+  return { buildUniqueForkTitle, copyRunSnapshot, create };
 });

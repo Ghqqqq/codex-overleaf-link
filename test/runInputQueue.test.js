@@ -675,7 +675,7 @@ test('resuming the oldest of 21 shared sessions preserves that selection through
   const check = () => {
     assert.equal(state.activeSessionId, selected);
     assert.equal(state.task, records[0].task);
-    assert.deepEqual(state.sessions.map(session => session.id), [selected, ...records.slice(-19).map(record => record.id)]);
+    assert.deepEqual(state.sessions.map(session => session.id), records.map(record => record.id));
   };
   check();
   ViewSync.applySnapshot({ getState: () => state, setState: next => { state = next; }, getScope: () => scope,
