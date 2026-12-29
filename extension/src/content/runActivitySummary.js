@@ -26,7 +26,7 @@
     };
     const cards = new WeakMap();
     const choices = new Map();
-    // contentRuntime MAX_RUN_EVENTS: a run holding this many events has dropped its earliest ones.
+    // contentRuntime MAX_RUN_EVENTS: the most events a run keeps.
     const MAX_RUN_EVENTS = deps.maxRunEvents || 300;
     const storageKey = 'codex-overleaf:workflow-disclosure:v1';
     try {
@@ -886,8 +886,10 @@
         }
       }
     }
+    // The code that drops a run's earliest events records eventsTrimmed. A run
+    // saved before that fact existed counts as trimmed only above the cap.
     function isTrimmed(run) {
-      return (run?.events || []).length >= MAX_RUN_EVENTS;
+      return run?.eventsTrimmed === true || (run?.events || []).length > MAX_RUN_EVENTS;
     }
     // Header tooltip: how the run was configured, with localized labels.
     function runFactsTitle(run) {

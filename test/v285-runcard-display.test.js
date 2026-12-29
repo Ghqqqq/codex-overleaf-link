@@ -428,7 +428,7 @@ test('run details move from the card-wide tooltip to the localized run header', 
 
 test('a trimmed run keeps its trim note through mount, also while live, and counts N+ steps', () => {
   const events = Array.from({ length: 300 }, (_, index) => readOk('r' + index));
-  const finished = { id: 'trimmed', mode: 'ask', status: 'completed', task: 'Long run', events };
+  const finished = { id: 'trimmed', mode: 'ask', status: 'completed', task: 'Long run', events, eventsTrimmed: true };
   const card = timelineHarness([finished]).querySelector('[data-run-id="trimmed"]');
   const note = card.querySelector('.run-workflow-trimmed');
   assert.ok(note, 'mounting the workflow view keeps the note');

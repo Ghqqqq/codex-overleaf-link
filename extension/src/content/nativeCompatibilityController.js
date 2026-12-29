@@ -51,6 +51,7 @@
     let lastCompatibility = null;
     // Per page load: one automatic dialog and one notice per unavailable feature.
     let automaticGuidanceShown = false;
+    let nativeEverOkMarked = false;
     const announcedFeatures = new Set();
     let activeGuidance = null;
     let guidanceSequence = 0;
@@ -134,7 +135,7 @@
         requiredVersion: compatibility.requiredVersion || Compatibility?.BUILD_TARGET_VERSION || '',
         releaseUrl: compatibility.releaseUrl || ''
       };
-      notifyBlocked(error, compatibility, method, userInitiated === true || USER_ACTION_METHODS.has(method));
+      await notifyBlocked(error, compatibility, method, userInitiated === true || USER_ACTION_METHODS.has(method));
       return { ok: false, compatibility, response: { ok: false, error } };
     }
 
@@ -149,46 +150,90 @@
       };
     }
 
-    function notifyBlocked(error, compatibility = {}, method, userInitiated = false) {
+    async function notifyBlocked(error, compatibility = {}, method, userInitiated = false) {
       const message = error?.message || String(error || '');
       // The status pill always reflects the blocked connection.
       const classification = options.getNativeCompatibilityClassification?.(compatibility);
       options.setDiagnosticsHealth?.(classification === 'update-available' ? 'warn' : 'fail');
       const runView = options.getCurrentRunView?.();
       if (runView) options.appendRunEvent?.({ title: message, status: 'failed' });
-      if (userInitiated || claimAutomaticGuidance(compatibility)) showUpdateGuidance(compatibility);
+      if (userInitiated || await claimAutomaticGuidance(compatibility)) showUpdateGuidance(compatibility);
       if (!runView) announceUnavailableFeature(compatibility, method, userInitiated);
     }
 
     // Background reads may open the guidance once per page load. A profile
     // whose host was never installed follows the first-run prompt instead:
     // it opens once automatically and its dismissal is final.
-    function claimAutomaticGuidance(compatibility = {}) {
+    async function claimAutomaticGuidance(compatibility = {}) {
       if (automaticGuidanceShown) return false;
-      if (isFirstRunSetup(compatibility) && !claimFirstRunPrompt()) return false;
+      // Reserved before the storage reads, so concurrent calls open one dialog.
       automaticGuidanceShown = true;
+      if (await isFirstRunSetup(compatibility) && !await claimFirstRunPrompt()) {
+        automaticGuidanceShown = false;
+        return false;
+      }
       return true;
     }
 
-    function isFirstRunSetup(compatibility = {}) {
-      const storage = options.localStorage;
-      if (!storage || nativeVersionOf(compatibility)) return false;
+    // The first-run prompt and the "host has worked" mark belong to the browser
+    // profile, so they live in extension storage, shared by every Overleaf
+    // origin. A mark saved in page localStorage by an earlier version still
+    // counts, and is still written there for an older version after a restore.
+    function hasProfileStorage() {
+      return Boolean(options.localStorage || options.chromeApi?.storage?.local);
+    }
+
+    async function readProfileFlag(key) {
       try {
-        return storage.getItem(NATIVE_EVER_OK_KEY) !== 'true';
+        if (options.localStorage?.getItem(key) === 'true') return true;
+      } catch (_storageError) {}
+      try {
+        const stored = await options.chromeApi?.storage?.local?.get?.([key]);
+        return stored?.[key] === true;
       } catch (_storageError) {
         return false;
       }
     }
 
-    function claimFirstRunPrompt() {
+    function writeProfileFlag(key) {
       try {
-        const storage = options.localStorage;
-        if (!storage || storage.getItem(FIRST_RUN_PROMPT_KEY) === 'true') return false;
-        storage.setItem(FIRST_RUN_PROMPT_KEY, 'true');
-        return true;
-      } catch (_storageError) {
-        return false;
-      }
+        options.localStorage?.setItem(key, 'true');
+      } catch (_storageError) {}
+      try {
+        Promise.resolve(options.chromeApi?.storage?.local?.set?.({ [key]: true })).catch(() => {});
+      } catch (_storageError) {}
+    }
+
+    // Copy marks an earlier version kept in this origin's localStorage into
+    // extension storage, so the other Overleaf origins of the profile see them.
+    function migrateProfileFlags() {
+      const local = options.chromeApi?.storage?.local;
+      if (typeof local?.get !== 'function' || typeof local.set !== 'function') return;
+      const keys = [FIRST_RUN_PROMPT_KEY, NATIVE_EVER_OK_KEY].filter(key => {
+        try {
+          return options.localStorage?.getItem(key) === 'true';
+        } catch (_storageError) {
+          return false;
+        }
+      });
+      if (!keys.length) return;
+      Promise.resolve().then(() => local.get(keys)).then(stored => {
+        const missing = keys.filter(key => stored?.[key] !== true);
+        if (missing.length) return local.set(Object.fromEntries(missing.map(key => [key, true])));
+        return undefined;
+      }).catch(() => {});
+    }
+    migrateProfileFlags();
+
+    async function isFirstRunSetup(compatibility = {}) {
+      if (!hasProfileStorage() || nativeVersionOf(compatibility)) return false;
+      return !await readProfileFlag(NATIVE_EVER_OK_KEY);
+    }
+
+    async function claimFirstRunPrompt() {
+      if (!hasProfileStorage() || await readProfileFlag(FIRST_RUN_PROMPT_KEY)) return false;
+      writeProfileFlag(FIRST_RUN_PROMPT_KEY);
+      return true;
     }
 
     function nativeVersionOf(compatibility = {}) {
@@ -250,9 +295,10 @@
       options.setDiagnosticsHealth?.('ok');
       // A later breakage is announced again.
       announcedFeatures.clear();
-      try {
-        options.localStorage?.setItem(NATIVE_EVER_OK_KEY, 'true');
-      } catch (_storageError) {}
+      if (!nativeEverOkMarked) {
+        nativeEverOkMarked = true;
+        writeProfileFlag(NATIVE_EVER_OK_KEY);
+      }
     }
 
     async function refreshBadge() {
@@ -273,7 +319,7 @@
           tooltip: tr(badgeTooltipKey(compatibility, classification)),
           onClick: () => showUpdateGuidance(compatibility)
         });
-        if (!compatibility?.native?.version) maybePromptFirstRunSetup();
+        if (!compatibility?.native?.version) await maybePromptFirstRunSetup();
       } catch (_error) {
         options.setDiagnosticsHealth?.('fail');
         options.setBadge?.(renderer.headerEl, {
@@ -282,7 +328,7 @@
           tooltip: tr('nativeBadgeNotResponding'),
           onClick: () => showUpdateGuidance(options.fallbackNativeCompatibility({ ok: false }))
         });
-        maybePromptFirstRunSetup();
+        await maybePromptFirstRunSetup().catch(() => {});
       }
     }
 
@@ -296,9 +342,9 @@
       return 'nativeBadgeIncompatible';
     }
 
-    function maybePromptFirstRunSetup() {
+    async function maybePromptFirstRunSetup() {
       const compatibility = options.fallbackNativeCompatibility({ ok: false });
-      if (!isFirstRunSetup(compatibility) || !claimAutomaticGuidance(compatibility)) return;
+      if (!await isFirstRunSetup(compatibility) || !await claimAutomaticGuidance(compatibility)) return;
       showUpdateGuidance(compatibility);
     }
 

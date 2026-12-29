@@ -651,7 +651,9 @@
     rename.setAttribute('aria-label', rename.textContent);
     if (running) rename.disabled = true;
     var del = createViewButton(tr('deleteSession'), function () {
-      deleteDashboardSession(cleanupScope, projectId, record).catch(showCleanupFailure);
+      deleteDashboardSession(cleanupScope, projectId, record).catch(function (error) {
+        showCleanupFailure(error, deleteSessionToastKey(record.id));
+      });
     }, 'data-session-delete-dash');
     del.title = running ? tr('recentProjects_zombieRunningNote') : del.textContent;
     del.setAttribute('aria-label', del.textContent);
@@ -717,14 +719,26 @@
     return error?.code === 'history_cleanup_scope_changed' || error?.code === 'account_scope_unavailable';
   }
 
-  function showCleanupFailure(error) {
+  // One replaceable notice per session delete, shared with its success message.
+  function deleteSessionToastKey(sessionId) {
+    return 'delete-session:' + sessionId;
+  }
+
+  // A session delete passes its key: refusals that need no action (busy, or
+  // changed elsewhere) then expire, and a later outcome replaces them.
+  function showCleanupFailure(error, toastKey) {
     var message = cleanupScopeChanged(error) || error?.code === 'shared_session_conflict'
       ? tx('History view or account changed. Reopen the history list before deleting sessions.',
         '历史视图或账号已变化，请重新打开历史列表后再清理会话。')
       : error?.code === 'history_clear_busy'
         ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
         : tr('recentProjects_loadFailed');
-    showPluginToast(message, { status: 'warning', sticky: true });
+    if (!toastKey) {
+      showPluginToast(message, { status: 'warning', sticky: true });
+      return;
+    }
+    var refusal = error?.code === 'shared_session_conflict' || error?.code === 'history_clear_busy';
+    showPluginToast(message, { status: 'warning', sticky: !refusal, key: toastKey });
   }
 
   function assertCleanupScope(scope) {
@@ -848,8 +862,9 @@
         sessionRecordDisplayTitle(record),
         '',
         // The dashboard has no active agent; the record says what Native can clear.
-        storedRunning ? tr('recentProjects_zombieDeleteConfirm')
-          : tr(SessionState?.isAntigravitySession?.(record) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')
+        SessionState?.isAntigravitySession?.(record)
+          ? tr(storedRunning ? 'recentProjects_zombieDeleteConfirmAntigravity' : 'deleteSessionMessageAntigravity')
+          : tr(storedRunning ? 'recentProjects_zombieDeleteConfirm' : 'deleteSessionMessage')
       ].join('\n'),
       confirmLabel: tr('deleteSessionConfirm'),
       cancelLabel: tr('confirmDefaultCancel'),
@@ -863,7 +878,7 @@
     verifyRecord(latest);
     if (latest.runs?.some(run => ['running', 'queued'].includes(run?.status) || run?.undoStatus === 'running' || run?.retryingWriteback)
       || latest.pendingInputs?.some(item => ['queued', 'claimed', 'executing', 'steering'].includes(item?.status))) {
-      showCleanupFailure({ code: 'history_clear_busy' });
+      showCleanupFailure({ code: 'history_clear_busy' }, deleteSessionToastKey(id));
       return;
     }
     await StorageDb.deleteRecord('sessions', id, { accountScopeId: scope.accountScopeId, projectId, expectedRevision, assertCurrent });
@@ -879,7 +894,7 @@
     }
     assertCurrent();
     // The panel's delete outcomes: one success message and one replaceable key per session.
-    const toastKey = 'delete-session:' + id;
+    const toastKey = deleteSessionToastKey(id);
     try {
       var response = await sendBackgroundNative({
         method: 'codex.history.clearPlugin',

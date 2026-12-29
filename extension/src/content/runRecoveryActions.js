@@ -1,14 +1,38 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./runCompletionMeta'));
-  else root.CodexOverleafModuleRegistry.define('RunRecoveryActions', ['RunCompletionMeta'], factory);
-})(typeof window !== 'undefined' ? window : globalThis, function (RunCompletionMeta) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./runCompletionMeta'), require('../shared/writebackIntent'));
+  else root.CodexOverleafModuleRegistry.define('RunRecoveryActions', ['RunCompletionMeta', 'WritebackIntent'], factory);
+})(typeof window !== 'undefined' ? window : globalThis, function (RunCompletionMeta, WritebackIntent) {
   'use strict';
 
-  // Runs that this page saw blocked by a project lock. Only these can offer a
-  // live Force-release; a card restored from storage or history never does.
-  const liveBlockedRuns = new Set();
+  // The one run this page most recently saw blocked by the project lock. Only
+  // it can offer a live Force-release: a newer blocked run replaces it, a newly
+  // started run clears it, and a card restored from storage or history never
+  // has it.
+  let liveBlockedRunId = '';
   function markLiveBlockedRun(runId) {
-    if (typeof runId === 'string' && runId) liveBlockedRuns.add(runId);
+    if (typeof runId === 'string' && runId) liveBlockedRunId = runId;
+  }
+  function clearLiveBlockedRun() {
+    liveBlockedRunId = '';
+  }
+
+  // Toast status for a Force-release outcome: a failed request is an error, a
+  // release that is not confirmed is a warning.
+  function forceCancelOutcomeStatus(response) {
+    if (response?.ok !== true) return 'failed';
+    const result = response.result || response;
+    if (result.lockReleased === true) return 'success';
+    return result.cancelled === true ? 'info' : 'warning';
+  }
+
+  // The edits a Retry sync will actually send: older (v1) intents withhold
+  // ambiguous repeated operations (writebackIntent.partitionRetry).
+  function retrySyncEditCount(run) {
+    const operations = run?.retryWriteback?.operations;
+    if (!Array.isArray(operations)) return 0;
+    const intent = WritebackIntent?.normalize?.(run.retryWriteback);
+    if (!intent || typeof WritebackIntent.partitionRetry !== 'function') return operations.length;
+    return WritebackIntent.partitionRetry(intent).operations.length;
   }
 
   function formatForceCancelOutcome(response, tx) {
@@ -92,14 +116,18 @@
   // with the same availability rules as the Next text (runCompletionMeta).
   function appendWritebackAction(report, run) {
     if (typeof retryWriteback !== 'function' || !run?.id) return '';
-    const count = RunCompletionMeta?.canRetrySync?.(run) ? run.retryWriteback.operations.length : 0;
-    if (!count && !RunCompletionMeta?.canCheckSave?.(run)) return '';
-    const button = count
-      ? buildRecoveryButton('retry_sync', tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`),
+    const retry = Boolean(RunCompletionMeta?.canRetrySync?.(run));
+    if (!retry && !RunCompletionMeta?.canCheckSave?.(run)) return '';
+    // The label counts only the edits the retry will send; when every saved
+    // edit is withheld, the retry only records that and the label has no count.
+    const count = retry ? retrySyncEditCount(run) : 0;
+    const button = retry
+      ? buildRecoveryButton('retry_sync', count
+        ? tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`) : tx('Retry sync', '重试同步'),
         tx('Write the skipped edits to Overleaf again. Edits that were already written are not repeated.', '把跳过的修改重新写入 Overleaf，已写入的修改不会重复写入。'))
       : buildRecoveryButton('save_check', tx('Check save', '检查保存状态'),
         tx('Check whether Overleaf saved the written files. Nothing is uploaded again.', '检查 Overleaf 是否已保存写入的文件，不会重复上传。'));
-    button.dataset.recoveryAction = count ? 'retry-sync' : 'check-save';
+    button.dataset.recoveryAction = retry ? 'retry-sync' : 'check-save';
     button.disabled = Boolean(getCurrentRunView?.());
     button.addEventListener('click', clickEvent => {
       clickEvent.stopPropagation();
@@ -110,10 +138,10 @@
   }
 
   // Force-release cancels whatever holds this project's lock, in any tab. Offer
-  // it only on the newest run of the session, right after this page saw it
-  // blocked, and while no other run here is active.
+  // it only on the newest run of the session, when it is the run this page
+  // most recently saw blocked, and while no other run here is active.
   function canOfferForceRelease(run) {
-    if (!run?.id || !liveBlockedRuns.has(run.id) || typeof forceCancelStuckTaskForCurrentProject !== 'function') return false;
+    if (!run?.id || run.id !== liveBlockedRunId || typeof forceCancelStuckTaskForCurrentProject !== 'function') return false;
     const runs = getState?.()?.runs;
     if (!Array.isArray(runs) || runs.at(-1)?.id !== run.id) return false;
     const active = getCurrentRunView?.();
@@ -135,10 +163,16 @@
       }
       button.disabled = true;
       button.textContent = tx('Releasing…', '正在释放…');
-      forceCancelStuckTaskForCurrentProject().then(result => {
+      // The card can go stale while the confirmation is open; the runtime
+      // checks again after it closes and then sends nothing.
+      forceCancelStuckTaskForCurrentProject({ isStillEligible: () => canOfferForceRelease(run) }).then(result => {
         if (result?.reason === 'not_confirmed') {
           button.disabled = false;
           button.textContent = tx('Force-release the stuck task', '强制释放卡住的任务');
+          return;
+        }
+        if (result?.reason === 'stale') {
+          button.hidden = true;
           return;
         }
         button.textContent = formatForceCancelOutcome(result, tx);
@@ -226,6 +260,6 @@
 
     return { buildRecoveryButton, appendRecoveryActionForFailure, canOfferForceRelease };
   }
-  return { create, formatForceCancelOutcome, markLiveBlockedRun,
+  return { create, formatForceCancelOutcome, forceCancelOutcomeStatus, markLiveBlockedRun, clearLiveBlockedRun, retrySyncEditCount,
     mergeRetryReport: (...args) => RunCompletionMeta.mergeRetryReport(...args) };
 });

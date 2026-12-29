@@ -105,11 +105,13 @@
           'Writeback recovery: ' + applied.length + ' confirmed changed, ' + untouched.length + ' unchanged, ' + unknown.length + ' require inspection.',
           '写入核对：' + applied.length + ' 项已确认修改，' + untouched.length + ' 项未修改，' + unknown.length + ' 项需要检查。'
         );
-        run.events = [...(run.events || []).filter(event => event.recoveryIntentId !== intent.id), {
+        const events = [...(run.events || []).filter(event => event.recoveryIntentId !== intent.id), {
           kind: 'activity', title: text, status: unknown.length ? 'warning' : 'completed',
           timestamp: new Date().toISOString(), recoveryIntentId: intent.id,
           activity: { v: 1, kind: 'notice', id: 'writeback-recovery:' + intent.id, state: unknown.length ? 'warning' : 'info' }
-        }].slice(-300);
+        }];
+        if (events.length > 300) run.eventsTrimmed = true;
+        run.events = events.slice(-300);
         session.updatedAt = new Date().toISOString();
       }
       await deps.save();

@@ -730,6 +730,7 @@
       codexThreadId: normalizeTextField(run.codexThreadId, 160), codexTurnId: normalizeTextField(run.codexTurnId, 160),
       contextUsage: run.forkSnapshot === true ? null : ContextUsage.normalize(run.contextUsage),
       nativeEventSeq: Number.isFinite(Number(run.nativeEventSeq)) ? Number(run.nativeEventSeq) : 0,
+      ...(run.eventsTrimmed === true ? { eventsTrimmed: true } : {}),
       queueItemId: normalizeTextField(run.queueItemId, 160)
     };
     if (run.interruptedDraft && typeof run.interruptedDraft === 'object') {

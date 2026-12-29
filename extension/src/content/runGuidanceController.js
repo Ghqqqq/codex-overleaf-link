@@ -68,7 +68,11 @@
       const event = { title: String(text || '').trim(), status: target.status || 'completed', kind: 'guidance', guidanceId,
         timestamp: existing?.timestamp || target.timestamp || pending.get(keyOf(target))?.event.timestamp || nextTimestamp() };
       if (existing) Object.assign(existing, event);
-      else record.events = [...(record.events || []), event].slice(-(deps.maxRunEvents || 300));
+      else {
+        const events = [...(record.events || []), event];
+        if (events.length > (deps.maxRunEvents || 300)) record.eventsTrimmed = true;
+        record.events = events.slice(-(deps.maxRunEvents || 300));
+      }
       // A late ACK still belongs to the captured run, even if another run is
       // now active. The coordinator saves it together with queue removal.
       deps.onRecordChanged?.(target);
