@@ -534,6 +534,40 @@ test('fenced code blocks get a copy control beside the block with the same copie
   assert.deepEqual(plain(toasts), [['Could not copy the code.', { status: 'failed' }]]);
 });
 
+test('a code block copy announces Copied through a polite status that never joins the answer text', async () => {
+  const PanelIcons = require('../extension/src/shared/panelIcons');
+  const doc = createDocument();
+  const timers = [];
+  let locale = 'en';
+  const markdown = loadMarkdownText(doc, { tx: (en, zh) => locale === 'zh' ? zh : en, PanelIcons, showPluginToast() {} }, {
+    navigator: { clipboard: { writeText: async () => {} } },
+    setTimeout: fn => timers.push(fn), clearTimeout() {}
+  });
+  const answer = doc.createElement('div');
+  answer.className = 'run-final-answer';
+  markdown.renderMarkdownBlockText(answer, 'Use this:\n\n```tex\n\\section{Intro}\n```', { streaming: false });
+  const wrap = answer.querySelector('.run-code-block-wrap');
+  const button = wrap.querySelector('button.run-code-copy');
+  const status = wrap.querySelector('[data-code-copy-status]');
+  assert.ok(status, 'the status exists before any click');
+  assert.equal(status.previousSibling, button, 'it sits right after the button');
+  assert.equal(status.getAttribute('role'), 'status');
+  assert.equal(status.getAttribute('aria-live'), 'polite');
+  assert.ok(status.classList.contains('codex-sr-only'));
+  assert.equal(status.textContent, '');
+  const before = RunResultActions.extractNodeText(answer);
+
+  await button.dispatch('click');
+  assert.equal(status.textContent, 'Copied');
+  assert.equal(button.innerHTML, PanelIcons.svg('check'), 'the shared check icon');
+  assert.equal(RunResultActions.extractNodeText(answer), before, 'Copy answer never copies the announcement');
+  timers.at(-1)();
+  assert.equal(status.textContent, '', 'cleared so the next copy is announced again');
+  locale = 'zh';
+  await button.dispatch('click');
+  assert.equal(status.textContent, '已复制');
+});
+
 test('line-reference pills are localized and a failed jump says why', async () => {
   const doc = createDocument();
   let locale = 'en';

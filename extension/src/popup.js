@@ -576,6 +576,12 @@
       '可在 Overleaf 的 Codex 面板中处理：设置 > 软件更新。');
     const installsWhenIdle = utx('Installs once Overleaf is saved and idle, then refreshes saved, idle Overleaf tabs.',
       '会在 Overleaf 已保存且空闲时安装，随后刷新已保存且空闲的 Overleaf 标签页。');
+    // Optional view fields. Rollback: fromVersion is the release being left,
+    // restoreVersion the one coming back. Commit: fromVersion is the source.
+    const stable = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : '';
+    const from = stable(state.fromVersion);
+    const restore = stable(state.restoreVersion);
+    const reloadBlockers = formatBlockers(Array.isArray(state.blockers) && state.blockers.length ? state.blockers : [state.blocker]);
     if (state.cancelRequested) {
       return { title: utx('Cancelling update', '正在取消更新'),
         detail: utx('Stopping this update and clearing its authorization.', '正在停止本次更新并清理更新授权。') };
@@ -611,21 +617,28 @@
           detail: utx('The extension restarts and saved, idle Overleaf tabs are refreshed, then both components are checked.', '扩展正在重启，已保存且空闲的 Overleaf 标签页会被刷新，随后检查两个组件。') };
       case 'committed':
         return { title: utx(`Updated to ${target}`, `已更新到 ${target}`), link: version,
-          detail: utx('Sessions and settings were kept.', '会话和设置均已保留。') };
+          detail: from ? utx(`Updated from v${from}. Sessions and settings were kept.`, `已从 v${from} 更新。会话和设置均已保留。`)
+            : utx('Sessions and settings were kept.', '会话和设置均已保留。') };
       case 'rolling_back':
-        return { title: utx('Restoring previous version', '正在恢复上一版本'),
-          detail: utx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。') };
+        return { title: restore ? utx(`Restoring v${restore}`, `正在恢复到 v${restore}`) : utx('Restoring previous version', '正在恢复上一版本'),
+          detail: from
+            ? utx(`Leaving v${from} and returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.`, `正在退出 v${from} 并恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。`)
+            : utx('Returning to the previous version. The extension then reloads, and saved, idle Overleaf tabs are refreshed.', '正在恢复到上一版本，随后扩展会重新加载，已保存且空闲的 Overleaf 标签页会被刷新。') };
       case 'rolled_back':
-        return { title: utx('Previous version restored', '已恢复上一版本'),
+        return { title: restore ? utx(`Restored v${restore}`, `已恢复到 v${restore}`) : utx('Previous version restored', '已恢复上一版本'),
           detail: state.code === 'update_user_rollback'
-            ? utx('You restored the previous version. Automatic reminders for this version are paused for 24 hours.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。')
-            : utx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。') };
+            ? from
+              ? utx(`You left v${from} and restored the previous version. Automatic reminders for v${from} are paused for 24 hours.`, `你已退出 v${from} 并恢复到上一版本，v${from} 将暂停自动提醒 24 小时。`)
+              : utx('You restored the previous version. Automatic reminders for this version are paused for 24 hours.', '已恢复到上一版本，刚才退出的版本将暂停自动提醒 24 小时。')
+            : from
+              ? utx(`The update to v${from} did not pass its health check, so the previous version was restored. Sessions and settings are kept.`, `v${from} 更新未通过健康检查，已恢复上一版本。会话和设置都会保留。`)
+              : utx('The update did not pass its health check, so the previous version was restored. Sessions and settings are kept.', '更新未通过健康检查，已恢复上一版本。会话和设置都会保留。') };
       case 'reload_required':
         return { title: utx(`${target} installed, reload needed`, `${target} 已安装，需要重新加载`), link: version,
-          detail: utx('Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.', '请在 Overleaf 已保存且空闲时重新加载扩展，随后会刷新已保存且空闲的 Overleaf 标签页。'), hint: panelHint };
+          detail: reloadBlockers || utx('Reload the extension when Overleaf is saved and idle; saved, idle Overleaf tabs are then refreshed.', '请在 Overleaf 已保存且空闲时重新加载扩展，随后会刷新已保存且空闲的 Overleaf 标签页。'), hint: panelHint };
       case 'reload_tabs_required':
         return { title: utx(`${target} is ready`, `${target} 已就绪`), link: version,
-          detail: utx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。'), hint: panelHint };
+          detail: reloadBlockers || utx('Refresh the saved, idle Overleaf tabs to load the updated panel.', '刷新已保存且空闲的 Overleaf 标签页以加载新版面板。'), hint: panelHint };
       case 'failed':
         return view.showPanel ? { title: utx('Update could not continue', '更新无法继续'),
           detail: formatUpdateFailure(state) || utx('Review the update details and retry.', '请查看更新详情后重试。'), hint: panelHint } : null;
@@ -662,11 +675,24 @@
       dialog_open: utx('A confirmation dialog is open.', '确认对话框仍处于打开状态。'),
       dialog: utx('A confirmation dialog is open.', '确认对话框仍处于打开状态。'),
       recent_user_activity: utx('Waiting briefly after the latest editor activity.', '正在等待最近一次编辑操作稳定下来。'),
+      save_state_not_stable: utx('The saved state is being confirmed.', '正在确认稳定的已保存状态。'),
+      save_state_unverified: utx('An Overleaf tab has not verified its saved state yet.', '某个 Overleaf 标签页尚未验证已保存状态。'),
+      tab_probe_timeout: utx('An Overleaf tab did not answer the safety check. Reload that tab if this persists.', '某个 Overleaf 标签页未响应安全检查；若持续出现，请刷新该标签页。'),
+      tab_probe_unavailable: utx('An Overleaf tab needs to be reloaded before it can join the safety check.', '某个 Overleaf 标签页需要刷新后才能参与安全检查。'),
+      tab_unavailable: utx('An Overleaf tab is unavailable for the safety check.', '某个 Overleaf 标签页当前无法完成安全检查。'),
+      idle_probe_failed: utx('The Overleaf safety check failed. Reload the affected tab and retry.', 'Overleaf 安全检查失败；请刷新受影响的标签页后重试。'),
       native_project_locked: utx('Native Host still holds a project lock.', 'Native Host 仍持有项目锁。'),
+      native_process_stop_unconfirmed: utx('A previous Codex process has not yet confirmed its exit.', '前一次 Codex 进程尚未确认退出。'),
       native_run_active: utx('Native Host is still processing a task.', 'Native Host 仍在处理任务。'),
+      busy: utx('The extension or Native Host is still busy.', '扩展或 Native Host 仍在忙碌。'),
       overleaf_tab_required: utx('Open Overleaf (the project list or a project). The update installs once every open project is saved and idle.', '请打开 Overleaf（项目列表或任一项目）。所有已打开的项目都保存并空闲后，即会安装更新。')
     };
     return labels[blocker] || utx('Waiting until every Overleaf tab is saved and idle.', '正在等待所有 Overleaf 标签页完成保存并进入空闲状态。');
+  }
+
+  // Every structured blocker, each said once; '' when there are none.
+  function formatBlockers(blockers = []) {
+    return [...new Set(blockers.filter(Boolean).map(formatBlocker))].join(' ');
   }
 
   function refreshPopupCopy(element) {

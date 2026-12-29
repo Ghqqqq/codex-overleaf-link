@@ -28,7 +28,8 @@
       callPageBridge, getCurrentProjectId,
       getCurrentProjectReferenceFiles,
       getCurrentProjectMathSources,
-      showPluginToast
+      showPluginToast,
+      PanelIcons
     } = deps;
 
   function renderMarkdownInlineText(target, value) {
@@ -405,23 +406,39 @@
 
   // Hover copy control for a fenced code block; same copied feedback as Copy answer.
   const CODE_COPY_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true"><g transform="translate(.75 .75)"><rect x="6.5" y="6.5" width="9" height="9" rx="2"/><path d="M13.5 6.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h1.5"/></g></svg>';
-  const CODE_COPIED_ICON = '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
+  const codeCopyStatus = new WeakMap();
+  // A polite status beside the button announces "Copied", as Copy answer does.
+  // It is placed once the button is in its block, before any click.
+  function attachCodeCopyStatus(button) {
+    const status = codeCopyStatus.get(button);
+    if (status && !status.parentNode && button.parentNode) button.after(status);
+    return status || null;
+  }
   function createCodeCopyButton(code) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'run-code-copy';
+    const status = document.createElement('span');
+    status.className = 'codex-sr-only';
+    status.dataset.codeCopyStatus = '';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    codeCopyStatus.set(button, status);
     let timer = null;
     const idle = () => {
       delete button.dataset.copied;
       button.title = tx('Copy code', '复制代码');
       button.setAttribute('aria-label', button.title);
       button.innerHTML = CODE_COPY_ICON;
+      // Cleared between copies, so a second copy is announced again.
+      status.textContent = '';
     };
     idle();
     button.addEventListener('click', async event => {
       event?.preventDefault?.();
       event?.stopPropagation?.();
       clearTimeout(timer);
+      attachCodeCopyStatus(button);
       try {
         if (!globalThis.navigator?.clipboard?.writeText) throw new Error('clipboard_unavailable');
         await globalThis.navigator.clipboard.writeText(code.textContent || '');
@@ -433,7 +450,8 @@
       button.dataset.copied = 'true';
       button.title = tx('Copied', '已复制');
       button.setAttribute('aria-label', button.title);
-      button.innerHTML = CODE_COPIED_ICON;
+      button.innerHTML = PanelIcons?.svg?.('check') || '';
+      status.textContent = button.title;
       timer = setTimeout(idle, 1500);
     });
     return button;
@@ -774,6 +792,7 @@
         for (const parent of parents) {
           parent.replaceChildren(...groupLineReferenceNodes(Array.from(parent.childNodes)));
         }
+        for (const button of target.querySelectorAll('button.run-code-copy')) attachCodeCopyStatus(button);
         return;
       } catch (error) {
         recordRenderingDiagnostic({

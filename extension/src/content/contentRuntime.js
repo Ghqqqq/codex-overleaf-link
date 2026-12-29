@@ -201,6 +201,7 @@
     getCurrentProjectReferenceFiles,
     getCurrentProjectMathSources,
     showPluginToast,
+    PanelIcons: Modules.PanelIcons,
     recordRenderingDiagnostic: detail => appendTechnicalEvent({ type: 'rendering.diagnostic', detail })
   });
   const {
@@ -214,8 +215,7 @@
   } = markdownText;
 
   const projectSettingsCoordinator = Modules.ProjectSettingsCoordinator.create({
-    // Global preferences own the theme, including values older session normalizers drop.
-    CodexOverleafTheme: Modules.Theme?.withPreferenceSource?.(() => getGlobalPreferences().overlay?.({})?.theme) || Modules.Theme,
+    CodexOverleafTheme: Modules.Theme,
     GovernanceRules,
     SettingsPanel,
     closeContextTray: () => closeContextTray(),
@@ -6763,7 +6763,7 @@
         speedTier: prefs.speedTier || '',
         mode: prefs.mode || '',
         locale: prefs.locale || '',
-        theme: ['dark', 'light', 'auto'].includes(prefs.theme) ? prefs.theme : 'dark',
+        theme: ['dark', 'light', 'auto', 'overleaf'].includes(prefs.theme) ? prefs.theme : 'dark',
         requireReviewing: prefs.requireReviewing !== false,
         autoRecompile: prefs.autoRecompile !== false,
         loadCodexLocalSkills: prefs.loadCodexLocalSkills !== false,
@@ -6827,7 +6827,7 @@
           reasoningEffort: fallback.reasoningEffort || '',
           speedTier: fallback.speedTier || '',
           locale: fallback.locale || '',
-          theme: ['dark', 'light', 'auto'].includes(fallback.theme) ? fallback.theme : 'dark',
+          theme: ['dark', 'light', 'auto', 'overleaf'].includes(fallback.theme) ? fallback.theme : 'dark',
           requireReviewing: fallback.requireReviewing !== false,
           autoOpen: fallback.autoOpen !== false,
           loadCodexLocalSkills: fallback.loadCodexLocalSkills !== false,

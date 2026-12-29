@@ -294,7 +294,11 @@
         if (projectFiles.length) {
           const check = await deps.preflightProjectReferences({ project: { files: projectFiles }, assertCurrent: stillActive });
           stillActive();
-          if (check.blocked) throw new Error(tx('Blocked: sensitive content review required', '已阻止：需要处理敏感内容'));
+          // The scan flagged the reference text and it was not approved, so nothing was sent.
+          if (check.blocked) {
+            throw new Error(tx('Style generation stopped before anything was sent: a reference project contains possible sensitive content, such as a key or token.',
+              '参考项目中可能含有敏感内容（如密钥或令牌），风格生成已在发送前停止。'));
+          }
         }
         operation.phase = 'learning'; operation.sourceName = ''; render();
         const tracked = await deps.startBuild({ ...settings, ...target, mode: 'ask',
