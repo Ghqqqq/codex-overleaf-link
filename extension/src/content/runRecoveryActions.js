@@ -185,6 +185,8 @@
         }
         button.textContent = formatForceCancelOutcome(result, tx);
         button.disabled = result?.ok === true;
+        // The lock this card observed is gone: a redraw must not offer it again.
+        if (result?.ok === true && liveBlockedRun === blocked) clearLiveBlockedRun();
       }).catch(() => {
         button.disabled = false;
         button.textContent = tx('Release failed — refresh the tab, then try again.', '释放失败，请刷新页面后重试。');

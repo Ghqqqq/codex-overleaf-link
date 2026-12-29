@@ -187,6 +187,9 @@ test('Force-release reaches the same peer and displays Native acceptance instead
   assert.equal(response.result.requestId, 'unchanged');
   assert.ok(card.blocked.lockOwnerToken);
   assert.equal(connection.cancellations()[0].params.lockOwnerToken, card.blocked.lockOwnerToken);
+  await settle();
+  assert.equal(button.disabled, true);
+  assert.equal(card.render(), null, 'a released lock is not offered again after a redraw');
 });
 
 test('an older host gets no force request, including from a stale or legacy caller', async t => {
