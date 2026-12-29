@@ -361,6 +361,8 @@
     }
     return new Promise(resolve => {
       host.querySelector('[data-undo-file-select]')?.remove();
+      // Closing returns focus to the control that opened the picker.
+      const returnFocus = document.activeElement;
       const overlay = document.createElement('div');
       overlay.className = 'codex-plugin-confirm codex-undo-file-select';
       overlay.setAttribute('data-undo-file-select', '');
@@ -422,8 +424,33 @@
       confirm.className = 'codex-plugin-confirm-confirm';
       confirm.dataset.destructive = 'true';
       confirm.textContent = confirmLabel;
+      let settled = false;
+      // Keyboard like the generic confirmation (panelRenderer): Escape cancels,
+      // and Tab / Shift+Tab cycle through the checkboxes and buttons.
+      const onKeydown = event => {
+        if (!overlay.isConnected) {
+          document.removeEventListener?.('keydown', onKeydown, true);
+          return;
+        }
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          finish(null);
+        } else if (event.key === 'Tab') {
+          event.preventDefault();
+          const order = [allInput, ...boxes, cancel, confirm].filter(control => !control.disabled);
+          const index = order.indexOf(event.target);
+          const next = index < 0
+            ? (event.shiftKey ? order.length - 1 : 0)
+            : (index + (event.shiftKey ? order.length - 1 : 1)) % order.length;
+          order[next]?.focus();
+        }
+      };
       const finish = value => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener?.('keydown', onKeydown, true);
         overlay.remove();
+        returnFocus?.focus?.();
         resolve(value);
       };
       cancel.addEventListener('click', () => finish(null));
@@ -435,6 +462,7 @@
       box.append(heading, taskLine, list, actions);
       overlay.append(box);
       host.append(overlay);
+      document.addEventListener('keydown', onKeydown, true);
       cancel.focus();
     });
   }

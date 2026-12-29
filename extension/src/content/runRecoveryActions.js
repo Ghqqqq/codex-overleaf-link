@@ -154,11 +154,20 @@
       '停止此项目中正在运行的任何任务，包括其他标签页中的任务；请求已发送不代表任务已经停止。'
     ));
     button.dataset.recoveryAction = 'force-release';
+    // A stale card hides the button. Focus on it (or already lost to <body>
+    // after the disabled button's confirmation closed) moves to the card.
+    const retire = () => {
+      const active = document?.activeElement;
+      button.hidden = true;
+      if (active && active !== button && active !== document.body) return;
+      if (!report.hasAttribute?.('tabindex')) report.setAttribute?.('tabindex', '-1');
+      report.focus?.({ preventScroll: true });
+    };
     button.addEventListener('click', event => {
       event.stopPropagation();
       // A newer run or session event makes this card stale; never act from it.
       if (!canOfferForceRelease(run)) {
-        button.hidden = true;
+        retire();
         return;
       }
       button.disabled = true;
@@ -172,7 +181,7 @@
           return;
         }
         if (result?.reason === 'stale') {
-          button.hidden = true;
+          retire();
           return;
         }
         button.textContent = formatForceCancelOutcome(result, tx);
