@@ -777,11 +777,17 @@
   // One summary line for the meta rows: what was written, whether it can be
   // undone, and a pending save. The rows themselves stay behind the disclosure,
   // which opens by itself only when something needs the user's attention.
-  // `changeSummary` says the answer already shows the synced-files header.
-  function summarizeCompletionMeta(rows, run, { tx, failed = false, unconfirmed = false, changeSummary = false } = {}) {
+  // `changeSummary` says the answer already shows the synced-files header;
+  // `reviewed` says the suggestions were accepted or rejected in Overleaf.
+  function summarizeCompletionMeta(rows, run, { tx, failed = false, unconfirmed = false, changeSummary = false, reviewed = false } = {}) {
     const find = key => String(rows.find(row => row?.key === key)?.value || '').trim();
     const counts = find('writeResult').match(/wrote (\d+) items?, skipped (\d+)|已写入 (\d+) 项，跳过 (\d+) 项/);
     const wrote = Number(counts?.[1] ?? counts?.[3] ?? 0), skipped = Number(counts?.[2] ?? counts?.[4] ?? 0);
+    // Declining an upload or a deletion is the user's choice, not an incomplete write.
+    const settledFailures = (run?.settlement || run?.settlementFacts)?.failures;
+    const declined = failed && !unconfirmed && skipped > 0 && Array.isArray(settledFailures) && settledFailures.length > 0
+      && settledFailures.every(item => FailureReasons.isUserDeclinedFailure?.(item));
+    if (declined) failed = false;
     const reason = find('unchangedReason');
     const undone = run?.undoStatus === 'applied' || run?.trackedChangeStatus === 'rejected';
     const retentionOmitted = hasOmittedRecoveryRetention(run);
@@ -796,11 +802,14 @@
     else if (find('alreadyPresent')) facts.push({ key: 'write', text: tx(I18n.t('en', 'writeAlreadyPresent'), I18n.t('zh', 'writeAlreadyPresent')) });
     else if (reason && !GENERIC_UNCHANGED_REASONS.has(reason)) facts.push({ key: 'write', text: tx('Not written: ', '未写入：') + reason.replace(/[.。]$/, '') });
     else facts.push({ key: 'write', text: tx('No files written', '未写入文件') });
-    if (skipped) facts.push({ key: 'skip', tone: 'warn', text: tx(`${skipped} skipped`, `跳过 ${skipped} 项`) });
+    if (skipped) facts.push(declined ? { key: 'skip', text: tx(`${skipped} skipped by you`, `已按你的选择跳过 ${skipped} 项`) }
+      : { key: 'skip', tone: 'warn', text: tx(`${skipped} skipped`, `跳过 ${skipped} 项`) });
     const undoable = Number(find('undo').match(/(\d+)/)?.[1] || 0);
     const undo = run?.undoStatus === 'running' || /^(?:Undoing changes\.\.\.|正在撤销修改…)$/.test(find('undo')) ? tx('Undoing…', '正在撤销…')
       : run?.undoStatus === 'applied' || run?.trackedChangeStatus === 'rejected' ? tx('Changes undone', '已撤销本轮修改')
         : run?.trackedChangeStatus === 'accepted' ? tx('Changes accepted', '修改已接受')
+          // Accepted or rejected in Overleaf's Review panel: nothing is left to undo here.
+          : reviewed ? tx(I18n.t('en', 'runReviewedInOverleaf'), I18n.t('zh', 'runReviewedInOverleaf'))
           : pendingFileUndo || run?.undoStatus === 'partial'
             ? (hasUndoProgress(run) ? tx('Partly undone', '已撤销部分修改') : tx('Undo incomplete', '撤销未完成'))
             // The undo count uses another unit than the write count; the details keep it.
@@ -817,8 +826,8 @@
     if (savePending) facts.push({ key: 'save', tone: 'warn', text: tx('Save pending', '保存待确认') });
     // The synced-files header already counts a clean write; keep one count in view.
     if (changeSummary && !failed && wrote && facts[0]?.key === 'write' && facts.length > 1) facts.shift();
-    const attention = failed || skipped > 0 || retentionOmitted || undoUnavailable;
-    const warnKeys = new Set([...(failed || skipped > 0 ? ['writeResult', 'nextStep'] : []),
+    const attention = failed || (skipped > 0 && !declined) || retentionOmitted || undoUnavailable;
+    const warnKeys = new Set([...(failed || (skipped > 0 && !declined) ? ['writeResult', 'nextStep'] : []),
       ...(retentionOmitted || undoUnavailable ? ['recoveryRetention'] : []), ...(savePending ? ['saveState'] : [])]);
     return { facts, open: attention, warnKeys };
   }

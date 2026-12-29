@@ -626,8 +626,14 @@
           result = { ok: false, code: 'file_open_failed' };
         }
         if (result?.ok === false && RECEIPT_OPEN_FAILURES.has(result.code)) {
+          // Like a failed line reference: say why in a warning, not only in the tooltip.
+          // The path is filled in after translation so a file name is never rebranded.
+          const message = (result.code === 'path_not_found'
+            ? tx('{path} was not found in this Overleaf project.', '当前 Overleaf 项目中找不到 {path}。')
+            : tx('Could not open {path} in the editor.', '无法在编辑器中打开 {path}。')).replace('{path}', () => target.path);
           button.dataset.status = 'failed';
-          button.title = tx(`Could not open ${target.path} in the editor.`, `无法在编辑器中打开 ${target.path}。`);
+          button.title = message;
+          options.showToast?.(message, { status: 'warning', key: 'run-change-receipt-open' });
         }
       });
       receipt.item.replaceChildren(button);

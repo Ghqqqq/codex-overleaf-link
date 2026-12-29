@@ -1,7 +1,7 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./runCompletionMeta'));
-  else root.CodexOverleafModuleRegistry.define('RunResultActions', ['RunCompletionMeta'], factory);
-})(typeof window !== 'undefined' ? window : globalThis, function (RunCompletionMeta) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./runCompletionMeta'), require('../shared/panelIcons'));
+  else root.CodexOverleafModuleRegistry.define('RunResultActions', ['RunCompletionMeta', 'PanelIcons'], factory);
+})(typeof window !== 'undefined' ? window : globalThis, function (RunCompletionMeta, SharedPanelIcons) {
   'use strict';
 
   const { splitFlatCompletionReport, projectNotStartedRun, projectFinishedRun, projectCompletionConclusion, projectCompletionBody, projectCompletionMeta, summarizeCompletionMeta } = RunCompletionMeta;
@@ -116,7 +116,7 @@
       tr,
       forkRunFromNode,
       getActiveProviderId,
-      PanelIcons,
+      PanelIcons = SharedPanelIcons,
       showPluginToast,
       document: documentRef = globalThis.document,
       navigator: navigatorRef = globalThis.navigator,
@@ -124,10 +124,10 @@
       clearTimeout: clearTimer = globalThis.clearTimeout
     } = deps;
     const COPY_ICON = '<svg viewBox="0 0 20 20" aria-hidden="true"><g transform="translate(.75 .75)"><rect x="6.5" y="6.5" width="9" height="9" rx="2"/><path d="M13.5 6.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h1.5"/></g></svg>';
-    const COPIED_ICON = () => PanelIcons?.svg?.('check')
-      || '<svg class="codex-glyph" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m3.5 8 3 3 6-6"/></svg>';
+    const COPIED_ICON = () => PanelIcons.svg('check');
     const COPIED_MS = 1500;
     const copiedTimers = new WeakMap();
+    const copyStatus = new WeakMap();
 
     function configureResultActions(root, run) {
       const actions = root.querySelector('.run-result-actions');
@@ -196,6 +196,18 @@
       const available = Boolean(readConclusionText(root).trim());
       button.hidden = false;
       button.disabled = !available;
+      // A polite status beside the button announces "Copied"; it exists before
+      // any click so screen readers report the change.
+      let status = button.parentElement?.querySelector?.('[data-run-copy-status]');
+      if (!status && button.parentElement) {
+        status = documentRef.createElement('span');
+        status.className = 'codex-sr-only';
+        status.dataset.runCopyStatus = '';
+        status.setAttribute('role', 'status');
+        status.setAttribute('aria-live', 'polite');
+        button.after(status);
+      }
+      copyStatus.set(button, status || null);
       showCopyIdle(button);
       if (!available) return;
       button.addEventListener('click', async event => {
@@ -220,6 +232,9 @@
       button.title = tr('copyConclusionTitle');
       button.setAttribute('aria-label', button.title);
       button.innerHTML = COPY_ICON;
+      // Cleared between copies, so a second copy is announced again.
+      const status = copyStatus.get(button);
+      if (status) status.textContent = '';
     }
 
     // A check and "Copied" for a moment, then the copy icon again.
@@ -229,6 +244,8 @@
       button.title = tr('copied');
       button.setAttribute('aria-label', button.title);
       button.innerHTML = COPIED_ICON();
+      const status = copyStatus.get(button);
+      if (status) status.textContent = tr('copied');
       copiedTimers.set(button, setTimer(() => {
         copiedTimers.delete(button);
         if (button.dataset.copied === 'true') showCopyIdle(button);

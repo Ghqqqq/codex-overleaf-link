@@ -26,8 +26,25 @@
     // buttons; reloads re-derive the projection when the card renders again.
     const overleafReviews = new Map();
     const REVIEW_SYNC_INTERVAL_MS = 4000;
+    const MAX_REVIEW_ENTRIES = 64;
+    // Runs whose own Accept or Undo request may have accepted or rejected some
+    // suggestions before it failed. Their absence then proves nothing about a
+    // Review-panel decision, so they are never shown as reviewed in Overleaf.
+    // The result event keeps the same fact for reloads.
+    const ownReviewChanges = new Set();
     const reviewSignature = run => JSON.stringify((Array.isArray(run?.undoTrackedChanges) ? run.undoTrackedChanges : [])
       .map(ref => [ref?.path || '', ref?.key || '']).sort());
+    function reviewRequestStarted(result) {
+      return (Array.isArray(result?.applied) && result.applied.length > 0)
+        || (Array.isArray(result?.skipped) ? result.skipped : []).some(item => {
+          const outcome = item?.result || {}, failure = outcome.failure || {};
+          return outcome.changedDocument === true || failure.changedDocument === true || failure.evidence?.writeStarted === true;
+        });
+    }
+    function hasOwnReviewChange(run) {
+      return ownReviewChanges.has(run.id)
+        || (run.events || []).some(event => event?.failure?.evidence?.reviewRequestStarted === true);
+    }
     function reviewSyncEligible(run) {
       const refs = Array.isArray(run?.undoTrackedChanges) ? run.undoTrackedChanges : [];
       // Created-file Undo can still work after a Review-panel decision; keep those buttons.
@@ -35,11 +52,33 @@
         && isTrackedChangeLifecycleRun(run) && run.undoStatus !== 'applied' && run.undoStatus !== 'running'
         && refs.length && refs.every(ref => ref?.path && /^native(?:-merge)?:/.test(ref.key || ''))
         && !Modules.UndoOperations?.getFileUndoOperations?.(run)?.length
-        && run.runProjectId && run.runProjectId === getCurrentProjectId?.());
+        && run.runProjectId && run.runProjectId === getCurrentProjectId?.() && !hasOwnReviewChange(run));
     }
+    // While this run's own Accept or Undo is in flight, only that action may check:
+    // a render-time check could see the suggestions it is removing.
+    const reviewCheckAllowed = (run, options = {}) => reviewSyncEligible(run)
+      && (options.during === true || !trackedChangeInFlight?.has?.(run.id));
     function isReviewedInOverleaf(run) {
       const entry = run?.id ? overleafReviews.get(run.id) : null;
       return Boolean(entry?.reviewed && entry.signature === reviewSignature(run) && reviewSyncEligible(run));
+    }
+    // Entries are per run; drop those whose run left this view or can no longer
+    // be reviewed, and keep the newest ones when many cards were checked.
+    function pruneReviewState() {
+      for (const [runId, entry] of overleafReviews) {
+        if (!entry.pending && !reviewSyncEligible(findRunRecord(runId))) overleafReviews.delete(runId);
+      }
+      for (const runId of [...overleafReviews.keys()]) {
+        if (overleafReviews.size < MAX_REVIEW_ENTRIES) break;
+        if (!overleafReviews.get(runId).pending) overleafReviews.delete(runId);
+      }
+      for (const runId of ownReviewChanges) if (!findRunRecord(runId)) ownReviewChanges.delete(runId);
+    }
+    function markReviewRequestStarted(runId, result, failure) {
+      if (!reviewRequestStarted(result)) return failure;
+      ownReviewChanges.add(runId);
+      overleafReviews.delete(runId);
+      return failure ? { ...failure, evidence: { ...failure.evidence, reviewRequestStarted: true } } : failure;
     }
     function hasReviewedEvent(run) {
       const titles = new Set(['en', 'zh'].map(locale => Modules.I18n?.t?.(locale, 'runReviewedInOverleafEvent'))
@@ -49,14 +88,17 @@
     // Render calls are throttled; Accept/Undo clicks force a fresh check.
     function syncReviewedInOverleaf(runId, options = {}) {
       const run = findRunRecord(runId);
-      if (typeof checkTrackedChangePresence !== 'function' || !reviewSyncEligible(run)) return Promise.resolve(false);
+      if (typeof checkTrackedChangePresence !== 'function' || !reviewCheckAllowed(run, options)) return Promise.resolve(false);
       const signature = reviewSignature(run);
       let entry = overleafReviews.get(runId);
       if (!entry || entry.signature !== signature) {
+        pruneReviewState();
         entry = { signature, absent: new Set(), reviewed: false, checkedAt: 0, pending: null };
         overleafReviews.set(runId, entry);
       }
-      if (entry.pending) return entry.pending;
+      // The action's own check never reuses one started before the action.
+      if (entry.pending) return options.during === true
+        ? entry.pending.then(() => syncReviewedInOverleaf(runId, options)) : entry.pending;
       if (options.force !== true && Date.now() - entry.checkedAt < REVIEW_SYNC_INTERVAL_MS) return Promise.resolve(entry.reviewed);
       entry.checkedAt = Date.now();
       const current = entry;
@@ -67,7 +109,7 @@
             trackedChanges: run.undoTrackedChanges.map(ref => ({ key: ref.key, id: ref.id, path: ref.path })) });
         } catch (_error) { result = null; }
         const live = findRunRecord(runId);
-        if (overleafReviews.get(runId) !== current || !reviewSyncEligible(live) || reviewSignature(live) !== signature
+        if (overleafReviews.get(runId) !== current || !reviewCheckAllowed(live, options) || reviewSignature(live) !== signature
           || result?.ok !== true || !Array.isArray(result.files)) return current.reviewed;
         // Only the active file can be read; earlier proofs for other files stay valid.
         for (const file of result.files) {
@@ -85,7 +127,7 @@
       return current.pending;
     }
     async function stopIfReviewedInOverleaf(runId) {
-      if (!(await syncReviewedInOverleaf(runId, { force: true }))) return false;
+      if (!(await syncReviewedInOverleaf(runId, { force: true, during: true }))) return false;
       inform?.(tr('runAcceptTrackedReviewedReason'));
       return true;
     }
@@ -310,6 +352,13 @@ function undoOwner(run) {
   // Overleaf review refuses a file with other tracked changes before any edit
   // (trackedChangesLifecycle native_reject_mixed_changes /
   // native_untracked_undo_pending_changes), so only that path states it.
+  // A merged insertion's Undo keeps the file's other tracked changes
+  // (rejectPlanWithMergedInsertions), so a run of only those does not.
+  function mixedChangesStopUndo(textRun) {
+    const refs = Array.isArray(textRun?.undoTrackedChanges) ? textRun.undoTrackedChanges : [];
+    return !refs.length || refs.some(ref => !String(ref?.key || '').startsWith('native-merge:'));
+  }
+
   function undoConfirmationMessage(run, files, textReview = false) {
     return [undoConfirmationTask(run), '', [tr('undoConfirmMessage', { files }),
       ...(textReview ? [tr('undoConfirmMixedNote')] : [])].join(' ')].join('\n');
@@ -466,7 +515,7 @@ async function executeTrackedUndo(runId, run) {
     ].filter(Boolean))].join(', ');
     const approved = await showPluginConfirm({
       title: tr('undoConfirmTitle'),
-      message: undoConfirmationMessage(run, undoFiles, hasTextUndo),
+      message: undoConfirmationMessage(run, undoFiles, hasTextUndo && mixedChangesStopUndo(textRun)),
       confirmLabel: tr('undoRun'),
       cancelLabel: tr('confirmDefaultCancel'),
       destructive: true
@@ -541,7 +590,8 @@ async function executeTrackedUndo(runId, run) {
         title: fileUndoOperations.length || trackedUndo
           ? tr('undoResult', { applied: result.applied?.length || 0, skipped: result.skipped?.length || 0 })
           : tr('undoNativeResult', { applied: result.applied?.length || 0, skipped: result.skipped?.length || 0 }),
-        failure: reviewEventFailure(run, result),
+        failure: lifecycleReject && (result.ok !== true || result.skipped?.length)
+          ? markReviewRequestStarted(runId, result, reviewEventFailure(run, result)) : reviewEventFailure(run, result),
         status: result.ok === true && !result.skipped?.length ? 'completed' : 'failed',
         detail: {
           [tr('detailUndone')]: (result.applied || []).map(item => ({
@@ -561,7 +611,9 @@ async function executeTrackedUndo(runId, run) {
           postFiles: trackedUndoPostFilesAtDispatch
         });
         await applyTrackedChangeSettlement(runId, 'reject', result, { assertCurrent });
-        if (result.ok !== true || result.skipped?.length) void syncReviewedInOverleaf(runId, { force: true });
+        // Only an Undo that changed nothing can show a Review-panel decision.
+        if ((result.ok !== true || result.skipped?.length) && !reviewRequestStarted(result))
+          void syncReviewedInOverleaf(runId, { force: true, during: true });
         return;
       }
       await applyLegacyUndoSettlement(runId, result.ok === true && !result.skipped?.length ? 'applied' : 'partial', result);
@@ -632,7 +684,8 @@ async function executeAcceptRun(runId) {
       appendAcceptDiagnosticEvents(runId, Array.isArray(result.diagnostics) ? result.diagnostics : []);
       appendRunRecordEvent(runId, {
         title: tr('runAcceptTrackedResult', { applied: result.applied?.length || 0, skipped: result.skipped?.length || 0 }),
-        failure: reviewEventFailure(run, result),
+        failure: result.ok !== true || result.skipped?.length
+          ? markReviewRequestStarted(runId, result, reviewEventFailure(run, result)) : reviewEventFailure(run, result),
         status: result.ok === true && !result.skipped?.length ? 'completed' : 'failed',
         detail: {
           [tr('detailAccepted')]: (result.applied || []).map(item => ({
@@ -649,13 +702,16 @@ async function executeAcceptRun(runId) {
       if (result.ok === false) {
         // The Page opened the run's files, so the read-only check can now tell
         // whether the suggestions were already handled in Overleaf's Review panel.
-        const reviewed = await syncReviewedInOverleaf(runId, { force: true });
+        // Once Codex's own request started, missing suggestions prove nothing.
+        const started = reviewRequestStarted(result);
+        const reviewed = !started && await syncReviewedInOverleaf(runId, { force: true, during: true });
         run = assertInputs();
         appendRunRecordEvent(runId, {
           title: tr('runAcceptTrackedFailed'),
           status: 'failed',
           detail: {
-            [tr('detailReason')]: tr(reviewed ? 'runAcceptTrackedReviewedReason' : 'runAcceptTrackedFailedReason')
+            [tr('detailReason')]: tr(started ? 'runAcceptTrackedUnverifiedReason'
+              : reviewed ? 'runAcceptTrackedReviewedReason' : 'runAcceptTrackedFailedReason')
           }
         });
         if (!WritebackSettlement.isSuccessfulTrackedChangeSettlement(result)) {

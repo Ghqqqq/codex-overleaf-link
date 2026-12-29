@@ -121,6 +121,12 @@
       fallbackUserMessage: 'Sensitive content was found before sending, so Codex did not receive this request.',
       fallbackNextAction: 'Remove the sensitive content, narrow @context, or enable explicit sensitive confirmation in Project Settings.'
     },
+    // The check itself could not run; nothing was found and nothing was sent, so sending again retries it.
+    sensitive_scan_unavailable: {
+      stage: 'preflight', severity: 'blocked', defaultRetryable: true,
+      fallbackUserMessage: 'The sensitive content check could not scan the local workspace, so nothing was sent.',
+      fallbackNextAction: 'Send the task again to retry the check.'
+    },
     governance_blocked: {
       stage: 'preflight', severity: 'blocked', defaultRetryable: false,
       fallbackUserMessage: 'Project file rules blocked this write. Codex did not write the affected path.',
