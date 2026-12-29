@@ -158,25 +158,39 @@
     return (getState().sessions || []).filter(isDisplayableSession).length;
   }
 
-  // Forks waiting for Native, by token: each will add a session (never deleted
-  // to make room meanwhile: its source session id is kept here).
+  // Forks waiting for Native, by token: each will add a session to the scope
+  // it was reserved in (its source session is never deleted to make room
+  // meanwhile).
   const pendingForks = new Map();
+
+  function captureScope() {
+    const { accountScopeId, projectId, generation } = getScope?.() || {};
+    return { accountScopeId, projectId, generation };
+  }
+
+  // A fork reserved in another account, project or route generation is
+  // dropped when Native answers, so it never takes a place here.
+  function scopedPendingForks() {
+    const current = captureScope();
+    return [...pendingForks.values()].filter(fork => ['accountScopeId', 'projectId', 'generation']
+      .every(key => fork.scope[key] === current[key]));
+  }
 
   // Taken places: displayable sessions, the empty active session (the user
   // types into it next) and, for a new session, every fork still waiting for
-  // Native. A fork's own checks do not count other pending forks: each fork
-  // checks again when Native answers.
+  // Native in this scope. A fork's own checks do not count other pending
+  // forks: each fork checks again when Native answers.
   function countSessionSlots({ fork = false } = {}) {
     const active = getActiveSession(getState());
     const activeEmpty = active && !isDisplayableSession(active) ? 1 : 0;
-    return countDisplayableSessions() + activeEmpty + (fork ? 0 : pendingForks.size);
+    return countDisplayableSessions() + activeEmpty + (fork ? 0 : scopedPendingForks().length);
   }
 
   // A fork that passed its first check holds a place until it is added or
   // dropped; call the returned function to release it.
   function reserveSessionSlot(sourceSessionId = '') {
     const token = {};
-    pendingForks.set(token, String(sourceSessionId || ''));
+    pendingForks.set(token, { sourceSessionId: String(sourceSessionId || ''), scope: captureScope() });
     return () => { pendingForks.delete(token); };
   }
 
@@ -199,18 +213,27 @@
     const state = getState();
     const needed = count - SESSION_LIMIT + 1;
     const { shared, stored } = exclusions;
-    const victims = pickSessionsToEvict(state.sessions, needed, {
+    const candidates = pickSessionsToEvict(state.sessions, (state.sessions || []).length, {
       projectId: exclusions.projectId,
       activeSessionByProject: exclusions.activeSessionByProject,
       shared,
       storedUpdatedAt: exclusions.storedUpdatedAt,
-      // A stored record that is not the version this view shows changed
-      // elsewhere: never offered, like a session changed in the last ten minutes.
-      excludeIds: [state.activeSessionId, ...(options.excludeIds || []), ...pendingForks.values(),
-        ...(state.sessions || []).filter(session => stored?.records.has(session.id)
-          && !sameStoredVersion(session, stored.records.get(session.id))).map(session => session.id)],
+      excludeIds: [state.activeSessionId, ...(options.excludeIds || []),
+        ...scopedPendingForks().map(fork => fork.sourceSessionId)],
       isBusy: session => isSessionRunning(session) || isSessionBusy?.(session) === true
     });
+    // A stored record that is not the version and content this view shows
+    // changed elsewhere, and one with work Background would not delete is busy
+    // elsewhere: neither is offered, like a session changed in the last ten
+    // minutes. Checked in least-recently-used order, only as far as needed.
+    const victims = [];
+    for (const candidate of candidates) {
+      if (victims.length === needed) break;
+      const record = stored?.records.get(candidate.id);
+      if (record && (!sameStoredVersion(candidate, record) || hasSessionWork(record)
+        || !sameStoredContent(candidate, record))) continue;
+      victims.push(candidate);
+    }
     if (victims.length < needed) {
       showPluginToast(needed > 1
         ? tr('sessionEvictExcessNoCandidateToast', { count, limit: SESSION_LIMIT })
@@ -256,19 +279,23 @@
       return room;
     }
     if (choice !== 'delete') return room;
+    // A fork can land, fail or be dropped while the dialog is open: delete only
+    // as many of the listed sessions, in order, as the places now taken need.
+    const required = Math.min(needed, countSessionSlots(options) - SESSION_LIMIT + 1);
+    if (required < 1) return { ...room, ready: true };
     // Several sessions report once, as a batch; one session reports as a manual delete does.
-    const batch = needed > 1;
+    const batch = required > 1;
     room.batch = batch;
     let failure = null;
     const report = { approved: true, quiet: batch, batch, onFailure: info => { failure = info; } };
     // Check every approved session before deleting any: if one changed, became
     // busy or cannot be checked, nothing is deleted.
     const plans = [];
-    for (const victim of victims) {
+    for (const victim of victims.slice(0, required)) {
       failure = null;
       const plan = await prepareDelete(victim.id, shared, { ...report, version: versions.get(victim.id) });
       if (!plan) {
-        if (batch) reportEvictionShortfall(room, needed, victim, failure);
+        if (batch) reportEvictionShortfall(room, required, victim, failure);
         return room;
       }
       plans.push(plan);
@@ -280,16 +307,16 @@
       // A refusal or uncertain outcome was explained; deleting the rest would
       // not make room, so the cleanup stops here.
       if ((getState().sessions || []).some(session => session.id === plan.sessionId)) {
-        if (batch) reportEvictionShortfall(room, needed, plan.target, failure);
+        if (batch) reportEvictionShortfall(room, required, plan.target, failure);
         break;
       }
       room.deleted.push({ sessionId: plan.sessionId, cleanup });
       if (getDraftScope?.() !== draftScope) break;
     }
-    if (batch && room.deleted.length === needed) {
+    if (batch && room.deleted.length === required) {
       showPluginToast(tr('sessionEvictExcessDoneToast', { count: room.deleted.length }), { status: 'success', key: 'session-limit' });
     }
-    room.ready = room.deleted.length === needed && getDraftScope?.() === draftScope;
+    room.ready = room.deleted.length === required && getDraftScope?.() === draftScope;
     return room;
   }
 
@@ -311,6 +338,46 @@
   function sameStoredVersion(session, record) {
     return record?.createdAt === session.createdAt && record?.updatedAt === session.updatedAt
       && (record?.codexThreadId || '') === (session.codexThreadId || '');
+  }
+
+  // What a session shows the user: its draft, chat quotes, runs and queued
+  // inputs (ids and statuses). Derived fields (summaries, titles, revisions)
+  // are not content.
+  function visibleContent(record) {
+    const list = (items, withStatus) => (Array.isArray(items) ? items : [])
+      .map(item => (withStatus ? [item?.id, item?.status] : item?.id));
+    return JSON.stringify([typeof record?.task === 'string' ? record.task : '', list(record?.chatQuotes),
+      list(record?.runs, true), list(record?.pendingInputs, true)]);
+  }
+
+  // Matching metadata is no proof that this view holds the stored content: a
+  // merge can keep another tab's draft under this view's last change. Compare
+  // what this view would store with the record as stored, or as a view that
+  // loaded it holds it, so storage normalization is no difference.
+  function sameStoredContent(session, record) {
+    try {
+      const store = item => (typeof StorageDb?.buildSessionRecord === 'function'
+        ? StorageDb.buildSessionRecord({ ...item, projectId: record.projectId, accountScopeId: record.accountScopeId },
+          { preserveRunActionPayload: false, deferDirectoryCleanup: true })
+        : item);
+      const own = visibleContent(store(session));
+      return own === visibleContent(record)
+        || own === visibleContent(store(normalizePanelState({ sessions: [record] }).sessions[0]));
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  // The work Background refuses to delete a session over (a delete by id).
+  function hasSessionWork(session) {
+    return (Array.isArray(session?.pendingInputs) ? session.pendingInputs : [])
+      .some(item => ['claimed', 'queued', 'executing', 'steering'].includes(item?.status))
+      || (Array.isArray(session?.runs) ? session.runs : []).some(run => ['running', 'queued'].includes(run?.status)
+        || run?.undoStatus === 'running' || Boolean(run?.retryingWriteback));
+  }
+
+  function busyError() {
+    return Object.assign(new Error('Session busy.'), { code: 'history_clear_busy' });
   }
 
   // Each victim's version as the dialog names it: the fields the delete path
@@ -483,11 +550,7 @@
       const current = getState().sessions.find(session => session.id === sessionId);
       if (!current || current.createdAt !== createdAt || current.updatedAt !== updatedAt
         || current.task !== task || (current.codexThreadId || '') !== threadId) throw changed();
-      if (isSessionBusy?.(current)
-        || current.runs?.some(run => ['running', 'queued'].includes(run?.status) || run?.undoStatus === 'running' || run?.retryingWriteback)
-        || current.pendingInputs?.some(item => ['queued', 'claimed', 'executing', 'steering'].includes(item?.status))) {
-        throw Object.assign(new Error('Session busy.'), { code: 'history_clear_busy' });
-      }
+      if (isSessionBusy?.(current) || hasSessionWork(current)) throw busyError();
     };
     const plan = { sessionId, shared, target, toastKey, lastSession, empty, scope, createdAt, threadId,
       inScope, assertScope, assertCurrent, localOnly: false, expectedRevision: undefined };
@@ -509,10 +572,18 @@
           plan.localOnly = true;
         } else {
           if (!record || record.id !== sessionId || record.accountScopeUnavailable
-            || record.accountScopeId !== scope.accountScopeId || record.projectId !== scope.projectId
-            || (record.codexThreadId || '') !== threadId || (empty && isDisplayableSession(record))
+            || record.accountScopeId !== scope.accountScopeId || record.projectId !== scope.projectId) throw changed();
+          // Work another tab runs here (an Undo, a queued input) is not in this
+          // view; Background would refuse this delete, so refuse before any is sent.
+          if (hasSessionWork(record)) throw busyError();
+          if ((record.codexThreadId || '') !== threadId || (empty && isDisplayableSession(record))
             || !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1
-            || (version?.revision !== undefined && record.sharedRevision !== version.revision)) throw changed();
+            || (version?.revision !== undefined && record.sharedRevision !== version.revision)
+            // The session limit deletes only content this view shows. A manual
+            // delete names the session the user picked, so it is not compared.
+            || (version && !sameStoredContent(getState().sessions.find(session => session.id === sessionId), record))) {
+            throw changed();
+          }
           // Background deletes only this revision, so a later save still wins.
           plan.expectedRevision = record.sharedRevision;
         }
