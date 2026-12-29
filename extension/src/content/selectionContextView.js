@@ -34,6 +34,10 @@
     return details;
   }
 
+  function samePassage(left, right) {
+    return ['projectId', 'path', 'from', 'to', 'documentHash'].every(key => left[key] === right[key]);
+  }
+
   // Read-only chip for a sent message: the selection travels with the run's
   // execution snapshot, so the bubble keeps showing what was attached.
   function renderSent(host, value, options = {}) {
@@ -85,7 +89,10 @@
       host.append(buildChip(selection, { document, tx, expanded }));
       const remove = document.createElement('button');
       remove.type = 'button';
-      remove.textContent = '\u00d7';
+      remove.className = 'codex-selection-remove';
+      const icon = deps.icons?.svg?.('close');
+      if (icon) remove.innerHTML = icon;
+      else remove.textContent = '\u00d7';
       remove.title = tx('Remove selection', '移除选区');
       remove.setAttribute('aria-label', remove.title);
       remove.addEventListener('click', clear);
@@ -116,8 +123,14 @@
         await deps.openComposer?.();
         if (request !== generation || projectId !== deps.getProjectId()
           || sessionId !== deps.getState()?.activeSessionId) return null;
+        // A message carries one selection: say so when a different passage replaces it.
+        const previous = capture();
         deps.setSelection(selection, { edit: selection.mode === 'edit' });
         render();
+        if (previous && !samePassage(previous, selection)) {
+          deps.toast?.(tx('Replaced the earlier selection (one selection per message).',
+            '已替换之前的选区（每条消息只附带一个选区）。'), { status: 'info', key: 'selection-replaced' });
+        }
         const panel = deps.getPanel();
         const tray = panel?.querySelector('[data-context-tray]');
         if (tray) tray.hidden = true;
