@@ -138,6 +138,7 @@
       }, true);
       document.addEventListener('keydown', event => {
         if (event.key !== 'Escape') {
+          handleContextTrayNavigationKey(event);
           return;
         }
         // Layered dismissal: if the slash menu is open above the tray, let
@@ -148,9 +149,103 @@
         }
         const tray = getPanel()?.querySelector('[data-context-tray]');
         if (tray && !tray.hidden) {
+          const trigger = getPanel()?.querySelector('[data-add-context]');
+          const active = getActiveElement();
           closeContextTray();
+          // Return focus to the @ button when it was in the tray (or lost).
+          if (tray.contains(active) || active === trigger || isFocusLost(active)) {
+            trigger?.focus?.();
+          }
         }
       }, true);
+    }
+
+    function getActiveElement() {
+      return document?.activeElement || null;
+    }
+
+    function isFocusLost(active) {
+      return !active || active === document?.body;
+    }
+
+    // Visible, enabled file rows and folder headers in tree order. Rows inside
+    // a collapsed folder are skipped; the folder's own header stays reachable.
+    function getContextTrayItems(tray) {
+      const list = tray?.querySelector('[data-context-file-list]');
+      return Array.from(list?.querySelectorAll('.codex-context-folder-name, .codex-context-file') || [])
+        .filter(item => {
+          if (item.disabled) return false;
+          for (let node = item.parentElement; node && node !== list; node = node.parentElement) {
+            if (node.hidden) return false;
+            const isClosedFolder = String(node.tagName || '').toLowerCase() === 'details' && !node.open;
+            if (isClosedFolder && item.parentElement !== node) return false;
+          }
+          return true;
+        });
+    }
+
+    function getContextTrayItemKey(item) {
+      if (item?.classList?.contains('codex-context-folder-name')) {
+        return `folder:${item.parentElement?.dataset?.path || ''}`;
+      }
+      return `file:${item?.dataset?.path || ''}`;
+    }
+
+    // Arrow keys, Home and End move between the tray's files and folders, and
+    // from the open tray's @ button into it.
+    function handleContextTrayNavigationKey(event) {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event?.key)) {
+        return false;
+      }
+      const tray = getPanel()?.querySelector('[data-context-tray]');
+      const trigger = getPanel()?.querySelector('[data-add-context]');
+      if (!tray || tray.hidden) {
+        return false;
+      }
+      const active = getActiveElement();
+      if (!tray.contains(active) && active !== trigger) {
+        return false;
+      }
+      const items = getContextTrayItems(tray);
+      if (!items.length) {
+        return false;
+      }
+      const index = items.indexOf(active);
+      let next;
+      if (event.key === 'Home' || (event.key === 'ArrowDown' && index < 0)) next = items[0];
+      else if (event.key === 'End' || (event.key === 'ArrowUp' && index < 0)) next = items[items.length - 1];
+      else if (event.key === 'ArrowDown') next = items[(index + 1) % items.length];
+      else next = items[(index - 1 + items.length) % items.length];
+      event.preventDefault?.();
+      next.focus?.();
+      return true;
+    }
+
+    // Re-rendering the tray replaces its rows. Remember which row had focus.
+    function captureContextTrayFocus() {
+      const tray = getPanel()?.querySelector('[data-context-tray]');
+      const active = getActiveElement();
+      if (!tray || tray.hidden || !active || !tray.contains(active)) {
+        return null;
+      }
+      return { tray, element: active, key: getContextTrayItemKey(active) };
+    }
+
+    // Put focus back on the same file or folder after a re-render, or on the
+    // first row when that one is gone. A focus the user moved is left alone.
+    function restoreContextTrayFocus(snapshot) {
+      if (!snapshot || snapshot.tray.hidden || snapshot.tray.contains(snapshot.element)) {
+        return;
+      }
+      const active = getActiveElement();
+      if (active && active !== snapshot.element && !isFocusLost(active)) {
+        return;
+      }
+      const items = getContextTrayItems(snapshot.tray);
+      const target = items.find(item => getContextTrayItemKey(item) === snapshot.key)
+        || items[0]
+        || getPanel()?.querySelector('[data-add-context]');
+      target?.focus?.();
     }
 
     function isContextTrayClickTarget(target) {
@@ -398,6 +493,7 @@
         return;
       }
 
+      const focused = captureContextTrayFocus();
       list.textContent = '';
       const contextFileProject = project || contextProject;
       const files = getContextProjectFiles(contextFileProject?.files || []);
@@ -405,6 +501,7 @@
 
       if (!files.length) {
         setContextStatus(tr('contextNoFiles'));
+        restoreContextTrayFocus(focused);
         return;
       }
 
@@ -417,6 +514,7 @@
       for (const child of tree.children) {
         renderContextTreeNode(child, list, selected, 0);
       }
+      restoreContextTrayFocus(focused);
     }
 
     function getContextProjectFiles(files = []) {
@@ -699,9 +797,12 @@
     }
 
     async function clearFocusFile() {
+      // The clear button disappears with the selection; keep focus in the tray.
+      const focused = captureContextTrayFocus();
       await persistFocusFiles([]);
       renderContextSelection();
       renderContextFiles(contextProject);
+      restoreContextTrayFocus(focused);
     }
 
     async function removeFocusFile(path) {

@@ -35,9 +35,96 @@
 
   let modelDiscovery = { status: 'fallback', source: 'fallback', fetchedAt: '', provisional: true };
   let modelLoadGeneration = 0;
+  // The service name from the last model-list response. Kept outside
+  // modelDiscovery so the diagnostics bundle keeps its existing fields.
+  let discoveredProvider = { id: '', name: '' };
+  const CHOICE_DATASET_KEYS = ['reasoningChoice', 'modelChoice', 'speedChoice'];
+  const MENU_ITEM_SELECTOR = '.codex-model-config-choice, [data-model-provider-settings]';
 
   function getModelDiscovery() {
     return modelDiscovery;
+  }
+
+  function getActiveElement() {
+    return typeof document !== 'undefined' ? document.activeElement || null : null;
+  }
+
+  function isFocusLost(active) {
+    return !active || (typeof document !== 'undefined' && active === document.body);
+  }
+
+  function getModelConfigMenuItems(popover) {
+    return Array.from(popover?.querySelectorAll?.(MENU_ITEM_SELECTOR) || []).filter(item => {
+      if (item.disabled) return false;
+      for (let node = item; node && node !== popover; node = node.parentElement) {
+        if (node.hidden) return false;
+      }
+      return true;
+    });
+  }
+
+  // Escape closes and returns focus to the trigger; arrows, Home and End move
+  // within the menu items. Installed on the document by the runtime.
+  function handleModelConfigKeydown(event) {
+    const popover = getPanel()?.querySelector('[data-model-config-popover]');
+    const button = getPanel()?.querySelector('[data-model-config-toggle]');
+    if (!popover || !button || popover.hidden || !event) {
+      return false;
+    }
+    const active = getActiveElement();
+    const inPopover = Boolean(active && popover.contains(active));
+    if (event.key === 'Escape') {
+      closeModelConfigPopover();
+      if (inPopover || active === button || isFocusLost(active)) {
+        button.focus?.();
+      }
+      return true;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || (!inPopover && active !== button)) {
+      return false;
+    }
+    const items = getModelConfigMenuItems(popover);
+    if (!items.length) {
+      return false;
+    }
+    const index = inPopover ? items.indexOf(active) : -1;
+    let next;
+    if (event.key === 'Home' || (event.key === 'ArrowDown' && index < 0)) next = items[0];
+    else if (event.key === 'End' || (event.key === 'ArrowUp' && index < 0)) next = items[items.length - 1];
+    else if (event.key === 'ArrowDown') next = items[(index + 1) % items.length];
+    else next = items[(index - 1 + items.length) % items.length];
+    event.preventDefault?.();
+    next.focus?.();
+    return true;
+  }
+
+  // A re-render replaces the choice buttons. Keep keyboard focus on the
+  // option with the same value instead of dropping it to the page.
+  function captureFocusedModelChoice() {
+    const popover = getPanel()?.querySelector('[data-model-config-popover]');
+    const active = getActiveElement();
+    if (!popover || !active || !popover.contains(active)) {
+      return null;
+    }
+    const key = CHOICE_DATASET_KEYS.find(name => active.dataset?.[name] !== undefined);
+    return key ? { popover, element: active, key, value: active.dataset[key] } : null;
+  }
+
+  function restoreFocusedModelChoice(snapshot) {
+    if (!snapshot || snapshot.popover.hidden || snapshot.popover.contains(snapshot.element)) {
+      return;
+    }
+    // Leave a focus the user has moved elsewhere in the meantime.
+    const active = getActiveElement();
+    if (active && active !== snapshot.element && !isFocusLost(active)) {
+      return;
+    }
+    const items = getModelConfigMenuItems(snapshot.popover);
+    const target = items.find(item => item.dataset?.[snapshot.key] === snapshot.value)
+      || items.find(item => item.dataset?.[snapshot.key] !== undefined)
+      || items[0]
+      || getPanel()?.querySelector('[data-model-config-toggle]');
+    target?.focus?.();
   }
 
   function toggleModelConfigPopover() {
@@ -74,6 +161,17 @@
   }
 
   async function handleModelConfigChoiceClick(event) {
+    if (event.target?.closest?.('[data-model-provider-settings]')) {
+      event.preventDefault();
+      closeModelConfigPopover();
+      // The provider settings pane shows its own load errors.
+      try {
+        Promise.resolve(deps.openProviderSettings?.()).catch(() => {});
+      } catch (_error) {
+        // Same as a rejected open: nothing more to report here.
+      }
+      return;
+    }
     const choice = event.target?.closest?.('[data-reasoning-choice], [data-model-choice], [data-speed-choice]');
     if (!choice || choice.disabled) {
       return;
@@ -147,6 +245,10 @@
       const renderedModels = preserveBuiltin
         ? Support.preserveSelectedCapabilities(normalized.models, retainedSelectedModel, getState(), !hasDiscoveredModels || response.result?.source === 'fallback')
         : normalized.models;
+      discoveredProvider = {
+        id: String(responseProviderId || selection?.providerId || ''),
+        name: typeof response?.result?.providerName === 'string' ? response.result.providerName.trim() : ''
+      };
       renderModelOptions(renderedModels, retainedSelectedModel, { allowUnknownSelected: false });
       modelDiscovery = {
         status: hasDiscoveredModels && !normalized.usedFallback && response.result?.source !== 'fallback' ? 'discovered' : 'fallback',
@@ -357,10 +459,99 @@
   }
 
   function renderModelConfigChoices() {
+    const focused = captureFocusedModelChoice();
     renderReasoningChoices();
     renderModelChoices();
     renderSpeedChoices();
+    renderModelServiceRow();
     syncModelConfigChoices();
+    restoreFocusedModelChoice(focused);
+  }
+
+  // Each section is a labelled group; the visible header repeats the label.
+  function appendModelConfigGroupHeader(list, labelKey) {
+    const label = tr(labelKey);
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', label);
+    const header = document.createElement('div');
+    header.className = 'codex-model-config-group';
+    header.dataset.modelConfigGroup = labelKey;
+    header.setAttribute('aria-hidden', 'true');
+    header.textContent = label;
+    list.append(header);
+  }
+
+  function getProviderDisplayName() {
+    const providerId = String(getState()?.providerId || 'builtin').trim() || 'builtin';
+    if (providerId === 'builtin') {
+      return tr('modelServiceBuiltin');
+    }
+    let name = '';
+    try {
+      name = String(deps.getProviderName?.(providerId) || '').trim();
+    } catch (_error) {
+      name = '';
+    }
+    if (!name && discoveredProvider.id === providerId) {
+      name = discoveredProvider.name;
+    }
+    if (name) {
+      return name;
+    }
+    return providerId === 'antigravity' ? 'Antigravity' : tr('modelServiceCustom');
+  }
+
+  // Last row: the current model service by name, and the way to its settings.
+  function renderModelServiceRow() {
+    const popover = getPanel()?.querySelector('[data-model-config-popover]');
+    if (!popover) {
+      return;
+    }
+    let row = popover.querySelector('[data-model-service-row]');
+    if (!row) {
+      const divider = document.createElement('div');
+      divider.className = 'codex-model-config-divider';
+      row = document.createElement('div');
+      row.className = 'codex-model-config-section codex-model-config-service';
+      row.dataset.modelServiceRow = '';
+      row.setAttribute('role', 'group');
+      const header = document.createElement('div');
+      header.className = 'codex-model-config-group';
+      header.dataset.modelConfigGroup = 'modelServiceLabel';
+      header.setAttribute('aria-hidden', 'true');
+      const line = document.createElement('div');
+      line.className = 'codex-model-config-service-line';
+      const name = document.createElement('span');
+      name.className = 'codex-model-config-service-name';
+      name.dataset.modelServiceName = '';
+      name.setAttribute('aria-hidden', 'true');
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.className = 'codex-model-config-service-action';
+      action.dataset.modelProviderSettings = '';
+      action.setAttribute('role', 'menuitem');
+      line.append(name, action);
+      row.append(header, line);
+      const inputs = popover.querySelector('.codex-model-config-inputs');
+      if (inputs && inputs.parentElement === popover) {
+        popover.insertBefore(divider, inputs);
+        popover.insertBefore(row, inputs);
+      } else {
+        popover.append(divider, row);
+      }
+    }
+    const providerName = getProviderDisplayName();
+    const label = tr('modelServiceLabel');
+    row.setAttribute('aria-label', `${label}: ${providerName}`);
+    const header = row.querySelector('[data-model-config-group]');
+    if (header) header.textContent = label;
+    const name = row.querySelector('[data-model-service-name]');
+    if (name) {
+      name.textContent = providerName;
+      name.title = tr('modelServiceTitle', { name: providerName });
+    }
+    const action = row.querySelector('[data-model-provider-settings]');
+    if (action) action.textContent = tr('modelServiceSettings');
   }
 
   function renderReasoningChoices() {
@@ -375,6 +566,7 @@
     if (list.nextElementSibling?.classList?.contains('codex-model-config-divider')) {
       list.nextElementSibling.hidden = hidden;
     }
+    appendModelConfigGroupHeader(list, 'reasoningLabel');
     for (const option of Array.from(reasoningSelect.options || [])) {
       list.append(createModelConfigChoice({
         value: option.value,
@@ -392,6 +584,7 @@
       return;
     }
     list.textContent = '';
+    appendModelConfigGroupHeader(list, 'modelLabel');
     for (const option of Array.from(modelSelect.options || [])) {
       if (option.dataset.unverified === 'true' && [`${option.value} (custom)`, `${option.value}（自定义）`].includes(option.textContent)) option.textContent = tx(`${option.value} (custom)`, `${option.value}（自定义）`);
       const choice = createModelConfigChoice({
@@ -412,7 +605,18 @@
       return;
     }
     list.textContent = '';
-    for (const option of Array.from(speedSelect.options || [])) {
+    // A single speed tier is no choice: hide the section and its divider.
+    const options = Array.from(speedSelect.options || []);
+    const hidden = options.length <= 1;
+    list.hidden = hidden;
+    if (list.previousElementSibling?.classList?.contains('codex-model-config-divider')) {
+      list.previousElementSibling.hidden = hidden;
+    }
+    if (hidden) {
+      return;
+    }
+    appendModelConfigGroupHeader(list, 'speedLabel');
+    for (const option of options) {
       const choice = createModelConfigChoice({
         value: option.value,
         label: formatSpeedTierLabel(option.value),
@@ -485,19 +689,20 @@
     return getPanel()?.querySelector('[data-model]')?.value || getState()?.model || '';
   }
 
+  // Names the model service; the raw discovery source token (for example
+  // custom-provider or codex-cache) stays in diagnostics only.
   function getModelDiscoverySourceLabel() {
+    const name = getProviderDisplayName();
     if (modelDiscovery.errorCode || modelDiscovery.errorMessage) {
-      return modelDiscovery.status === 'fallback'
-        ? `${tr('modelSourceFailed')} (${tr('modelSourceFallback')})`
+      const status = modelDiscovery.status === 'fallback'
+        ? `${tr('modelSourceFailed')} · ${tr('modelSourceFallback')}`
         : tr('modelSourceFailed');
+      return tr('modelServiceStatus', { name, status });
     }
     if (modelDiscovery.source === 'fallback') {
-      return tr('modelSourceFallback');
+      return tr('modelServiceStatus', { name, status: tr('modelSourceFallback') });
     }
-    if (modelDiscovery.source) {
-      return modelDiscovery.source;
-    }
-    return modelDiscovery.status === 'discovered' ? tr('modelSourceDiscovered') : tr('modelSourceFallback');
+    return name;
   }
 
   function updateModelDisplay() {
@@ -542,6 +747,7 @@
       toggleModelConfigPopover,
       closeModelConfigPopover,
       handleModelConfigChoiceClick,
+      handleModelConfigKeydown,
       loadModelOptions,
       applyFallbackModelOptions,
       applyUnavailableModelOptions,

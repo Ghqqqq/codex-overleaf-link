@@ -849,13 +849,18 @@
     closeContextTray,
     closeSlashMenu,
     getPanel: () => panel,
-    getState: () => state
+    getState: () => state,
+    // The popover names the current model service and links to its settings.
+    getProviderName: providerId => (providerSettingsCoordinator.isProviderAvailable(providerId)
+      ? providerSettingsCoordinator.getProviderSnapshot(providerId).providerName : ''),
+    openProviderSettings: () => providerSettingsCoordinator.open()
   });
   const {
     getModelDiscovery,
     toggleModelConfigPopover,
     closeModelConfigPopover,
     handleModelConfigChoiceClick,
+    handleModelConfigKeydown,
     loadModelOptions,
     applyFallbackModelOptions,
     getModelCatalog,
@@ -1927,15 +1932,8 @@
       }
       closeModelConfigPopover();
     }, true);
-    document.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') {
-        return;
-      }
-      const popover = panel?.querySelector('[data-model-config-popover]');
-      if (popover && !popover.hidden) {
-        closeModelConfigPopover();
-      }
-    }, true);
+    // Escape closes and returns focus to the trigger; arrows/Home/End move in the menu.
+    document.addEventListener('keydown', handleModelConfigKeydown, true);
   }
 
 
@@ -5776,7 +5774,7 @@
 
   function syncReviewingTooltip() {
     const toggle = panel?.querySelector('[data-require-reviewing]');
-    const title = tr(isReviewingKnownUnavailable() ? 'reviewingUnavailableTooltip' : 'requireReviewingTitle');
+    const title = withAutoModeScope(tr(isReviewingKnownUnavailable() ? 'reviewingUnavailableTooltip' : 'requireReviewingTitle'));
     if (toggle) toggle.title = title;
     const label = toggle?.closest('.codex-review-toggle');
     if (label) label.title = title;
@@ -6988,7 +6986,20 @@
       button.dataset.active = active ? 'true' : 'false';
       button.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    // Track and Auto compile only act on Auto writes. In Ask they look muted (CSS
+    // keys off data-composer-mode; data-mode is the select) and say so first.
+    // Their saved values stay as they are.
+    const composerForm = panel?.querySelector('[data-composer-form]');
+    if (composerForm) composerForm.dataset.composerMode = currentMode;
+    syncReviewingTooltip();
+    const recompileToggle = panel?.querySelector('.codex-recompile-toggle');
+    if (recompileToggle) recompileToggle.title = withAutoModeScope(tr('autoCompileTitle'));
     syncProbeStatus(currentMode);
+  }
+
+  function withAutoModeScope(title) {
+    const currentMode = panel?.querySelector('[data-mode]')?.value || state?.mode || 'ask';
+    return currentMode === 'auto' ? title : tr('modeScopedToggleTitle', { title });
   }
 
   function readPanelInputs() {

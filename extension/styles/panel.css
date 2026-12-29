@@ -5460,6 +5460,16 @@
   opacity: 1;
 }
 
+/* Track and Auto compile only act on Auto writes: in Ask they stay muted (never
+   green); a kept check mark still shows the saved value. */
+#codex-overleaf-panel .codex-composer[data-composer-mode="ask"] :is(.codex-review-toggle, .codex-recompile-toggle) {
+  color: var(--tl-fg-3);
+}
+
+#codex-overleaf-panel .codex-composer[data-composer-mode="ask"] :is(.codex-review-toggle, .codex-recompile-toggle) input:checked ~ .codex-composer-option-check {
+  opacity: 0.6;
+}
+
 #codex-overleaf-panel .codex-review-toggle:hover,
 #codex-overleaf-panel .codex-recompile-toggle:hover,
 #codex-overleaf-panel .codex-review-toggle:has(input:focus-visible),
@@ -5756,6 +5766,51 @@
   height: 1px;
   margin: 6px 0;
   background: var(--tl-surface-2);
+}
+
+/* The section rule sets display, which would override the hidden attribute. */
+#codex-overleaf-panel :is(.codex-model-config-section, .codex-model-config-divider)[hidden] {
+  display: none;
+}
+
+/* Section headers, styled like the slash menu's group labels. */
+#codex-overleaf-panel .codex-model-config-group {
+  padding: 4px 10px 3px;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-xs, 11px);
+  font-weight: 500;
+}
+
+#codex-overleaf-panel .codex-model-config-service-line {
+  display: flex;
+  align-items: center;
+  min-height: 30px;
+  gap: 8px;
+  padding-left: 10px;
+}
+
+#codex-overleaf-panel .codex-model-config-service-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tl-fg-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Popover-scoped so it outranks the generic toolbar button rule. */
+#codex-overleaf-panel .codex-model-config-popover .codex-model-config-service-action {
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--tl-fg-2);
+  white-space: nowrap;
+}
+
+#codex-overleaf-panel .codex-model-config-popover .codex-model-config-service-action:hover {
+  background: var(--tl-hover);
+  color: var(--tl-fg-1);
 }
 
 #codex-overleaf-panel .codex-model-config-choice {
@@ -6103,6 +6158,12 @@
 
 #codex-overleaf-panel .codex-context-folder[open] > .codex-context-folder-name::before {
   content: "▾ ";
+}
+
+#codex-overleaf-panel .codex-context-folder-name:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--tl-accent);
+  outline-offset: -2px;
 }
 
 #codex-overleaf-panel .codex-context-file {
