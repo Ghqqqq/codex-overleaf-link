@@ -1,5 +1,9 @@
 'use strict';
 
+// Short settings often coincide with diagnostic words (quota, billing) or
+// locale codes. Only match them in context, never as unlabeled free text.
+const MIN_SETTING_LENGTH = 8;
+
 // Validation can fail while the draft still contains JSON form fields.
 function configuredRecord(value) {
   if (typeof value === 'string') {
@@ -10,22 +14,38 @@ function configuredRecord(value) {
 
 function providerDiagnosticSecrets(launch, headers) {
   const custom = configuredRecord(launch.customHeaders);
-  const settings = Object.values(configuredRecord(launch.queryParams));
+  const configured = [];
+  const shortQuery = [];
   const auth = String(launch.apiKeyHeaderName || '').trim().toLowerCase();
   const isAuth = name => (auth && name.trim().toLowerCase() === auth)
     || /auth|api[-_]?key|token|secret|signature|password|cookie|session|credential/i.test(name);
   const credentials = [launch.apiKey];
   for (const [name, value] of Object.entries(custom)) {
-    (isAuth(name) ? credentials : settings).push(value);
+    if (isAuth(name)) credentials.push(value);
+    else if (typeof value === 'string') {
+      const trimmed = value.trim();
+      // Ordinary multi-word header labels can also occur in the explanation.
+      if (trimmed.length >= MIN_SETTING_LENGTH && !/^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed)) configured.push(value);
+    }
   }
   for (const [name, value] of headers || []) {
     if (isAuth(name)) credentials.push(value);
   }
-  const configured = settings.filter(value => typeof value === 'string' && value.length >= 8 && !/\s/.test(value));
-  return { credentials, configured };
+  for (const [name, value] of Object.entries(configuredRecord(launch.queryParams))) {
+    if (typeof value !== 'string' || !name.trim()) continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    // Preserve bare locale/version metadata in prose. The URL pattern below
+    // always masks query parameters, including these names and short values.
+    if (/^(?:lang(?:uage)?|locale)$/i.test(name) && /^[a-z]{2}$/i.test(trimmed)) continue;
+    if (/^(?:v|version)$/i.test(name) && /^\d{1,2}$/.test(trimmed)) continue;
+    if (trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
+    else shortQuery.push([name.trim(), value]);
+  }
+  return { credentials, configured, shortQuery };
 }
 
-function credentialVariants(credentials) {
+function credentialVariants(credentials, stripScheme = true) {
   const raw = new Set();
   for (const value of credentials) {
     if (typeof value !== 'string') continue;
@@ -33,7 +53,7 @@ function credentialVariants(credentials) {
     if (!trimmed) continue;
     raw.add(value);
     raw.add(trimmed);
-    raw.add(trimmed.replace(/^(?:Bearer|Basic)\s+/i, ''));
+    if (stripScheme) raw.add(trimmed.replace(/^(?:Bearer|Basic)\s+/i, ''));
   }
   // Encode each original or wire value once. Never re-encode a variant.
   const variants = new Set(raw);
@@ -60,6 +80,39 @@ const CREDENTIAL_PATTERNS = [
   /\bsk-[\w.-]+/gi
 ];
 
+// Both directions matter for case changes that expand a character (İ, ß).
+function foldCase(value) {
+  return value.toLowerCase().toUpperCase();
+}
+
+// Map matches back to the original text before combining them with label
+// and whitespace spans. Only allocate offsets when positions actually change.
+function secretMatcher(text, folded, mark, compact = false) {
+  const source = compact ? folded.replace(/\s/g, '') : folded;
+  let offsets;
+  function original(index) {
+    if (folded.length === text.length && source === folded) return index;
+    if (!offsets) {
+      offsets = new Uint32Array(source.length);
+      let next = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (compact && /\s/.test(text[i])) continue;
+        const width = folded.length === text.length ? 1 : foldCase(text[i]).length;
+        for (let j = 0; j < width; j++) offsets[next++] = i;
+      }
+    }
+    return offsets[index];
+  }
+  return (value, whole = false, label = '') => {
+    const needle = label + foldCase(value);
+    for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + needle.length)) {
+      const end = at + needle.length;
+      if (whole && /[A-Za-z0-9_-]/.test(source.charAt(at - 1) + source.charAt(end))) continue;
+      mark(original(at + label.length), original(end - 1) + 1);
+    }
+  };
+}
+
 function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   const text = String(value || 'Provider operation failed.');
   const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
@@ -73,36 +126,24 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
       mark(match.index + (match[1]?.length || 0), match.index + match[0].length);
     }
   }
-  for (const token of secrets?.configured || []) {
-    for (let at = text.indexOf(token); at !== -1; at = text.indexOf(token, at + token.length)) {
-      if (!/[A-Za-z0-9_-]/.test(text.charAt(at - 1) + text.charAt(at + token.length))) {
-        mark(at, at + token.length);
-      }
+  const folded = foldCase(text);
+  const match = secretMatcher(text, folded, mark);
+  for (const token of credentialVariants(secrets?.configured || [], false)) match(token, true);
+  for (const [name, value] of secrets?.shortQuery || []) {
+    const label = foldCase(name) + '=';
+    for (const token of credentialVariants([value], false)) {
+      match(token, true, label);
     }
   }
 
   // Only credentials can span whitespace inserted by a diagnostic.
   let compact;
-  let offsets;
   for (const key of credentialVariants(credentials)) {
     const token = key.replace(/\s/g, '');
-    const fold = token.length >= 4;
-    const source = fold ? (compact ??= text.replace(/\s/g, '')) : text;
-    const needle = fold ? token : key;
-    for (let at = source.indexOf(needle); at !== -1; at = source.indexOf(needle, at + needle.length)) {
-      if (source === text) {
-        mark(at, at + needle.length);
-      } else {
-        if (!offsets) {
-          offsets = new Uint32Array(source.length);
-          let index = 0;
-          for (let i = 0; i < text.length; i++) {
-            if (!/\s/.test(text[i])) offsets[index++] = i;
-          }
-        }
-        mark(offsets[at], offsets[at + needle.length - 1] + 1);
-      }
-    }
+    if (token.length >= 4) {
+      compact ??= secretMatcher(text, folded, mark, true);
+      compact(token);
+    } else match(key);
   }
   if (!hidden) return text.slice(0, maxLength);
   let safe = '';
