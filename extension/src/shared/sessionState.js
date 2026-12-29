@@ -849,6 +849,7 @@
       forkSnapshot: run.forkSnapshot === true,
       forkSourceRunId: sanitizeAssistantVisibleText(run.forkSourceRunId),
       nativeEventSeq: Number.isFinite(Number(run.nativeEventSeq)) ? Number(run.nativeEventSeq) : 0,
+      ...(run.eventsTrimmed === true || run.events?.length > MAX_RUN_EVENTS || events.length > MAX_RUN_EVENTS ? { eventsTrimmed: true } : {}),
       queueItemId: sanitizeAssistantVisibleText(run.queueItemId),
       interruptedDraft: run.interruptedDraft ? sanitizeAssistantVisibleValue(run.interruptedDraft) : undefined
     };
@@ -1479,6 +1480,7 @@
       forkSnapshot: run.forkSnapshot === true,
       forkSourceRunId: normalizeTextField(run.forkSourceRunId, 160),
       nativeEventSeq: Number.isFinite(Number(run.nativeEventSeq)) ? Number(run.nativeEventSeq) : 0,
+      ...(run.eventsTrimmed === true ? { eventsTrimmed: true } : {}),
       queueItemId: normalizeTextField(run.queueItemId, 160)
     };
     if (compact.recoveryRetention?.coreRetained === true && run.undoStatus !== 'applied'
