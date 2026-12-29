@@ -41,12 +41,12 @@ Codex Overleaf Link 在 Overleaf 编辑器旁边加了一个 Codex 面板。你�
 
 ### 上下文
 
-可以用 `@` 或 **＋** 添加项目文件，用 `@compile-log` 附上编译问题；也可以在编辑器里选中几行，点**加入对话**，以 `main.tex:22-24` 这样的行范围引用。点**仅编辑此处**，则把这次修改限定在选中的文字里。PDF 和图片可以通过输入框工具栏里的回形针按钮作为附件给 Codex 阅读，不会加入项目。输入框上方会显示 Codex 下一条消息会读什么：当前文件、你选的文件，或者整个项目。
+可以用 `@` 或 **＋** 添加项目文件，用 `@compile-log` 附上编译问题；也可以在编辑器里选中几行，点**添加到会话**，以 `main.tex:22-24` 这样的行范围引用。点**仅编辑此处**，则把这次修改限定在选中的文字里。PDF 和图片可以通过输入框工具栏里的回形针按钮作为附件给 Codex 阅读，不会加入项目。输入框上方会显示 Codex 下一条消息会读什么：当前文件、你选的文件，或者整个项目。
 
 添加的项目文件最多 5 个，会在后续对话中一直保留；附件每轮最多 8 个，单个不超过 12 MiB，合计不超过 32 MiB。
 
 <p align="center">
-  <img src="assets/readme/2.6.0/selection@2x.png" width="340" align="top" alt="在编辑器中选中几行后出现的加入对话和仅编辑此处工具条">
+  <img src="assets/readme/2.6.0/selection@2x.png" width="340" align="top" alt="在编辑器中选中几行后出现的添加到会话和仅编辑此处工具条">
   <img src="assets/readme/2.6.0/context@2x.png" width="340" align="top" alt="输入框附加了两个文件和一个行范围">
 </p>
 
@@ -183,7 +183,7 @@ flowchart TD
 
 **模型服务。** 在**设置 → 所有项目 → 模型与连接 → 添加模型服务**中，填写基础 URL（除 localhost 外需要 HTTPS）、API 密钥和服务端接受的模型 ID，再选择协议：自动、Responses、Chat Completions 或 Anthropic Messages。**测试连接**会发送一次真实请求。选择只对当前项目生效，其他项目保留各自的设置。密钥由 native host 保存，任务上下文会发给你选择的服务。
 
-**技能。** 插件使用独立的 Codex home，会复制你的 Codex 登录信息和配置，但不包括 `~/.codex/AGENTS.md`、`personality`、`rules` 和 `memories`。**Codex 本地技能**开关会加入 `~/.codex/skills` 和本地插件，**Codex Overleaf 技能**开关会加入 `~/.codex-overleaf/skills`，两项默认都开启。内置的**批注式改写**技能默认关闭，需要时再手动开启。
+**技能。** 扩展使用独立的 Codex home，会复制你的 Codex 登录信息和配置，但不包括 `~/.codex/AGENTS.md`、`personality`、`rules` 和 `memories`。**Codex 本地技能**开关会加入 `~/.codex/skills` 和本地插件，**Codex Overleaf 技能**开关会加入 `~/.codex-overleaf/skills`，两项默认都开启。内置的**批注式改写**技能默认关闭，需要时再手动开启。
 
 **数据。** 没有云端服务，也没有遥测。任务上下文会先检查是否含有 token 和密钥，再发给 Codex、Antigravity 或你配置的模型服务。路径规则只决定 Codex 能写哪些文件，不会对它隐藏文件。
 
@@ -197,9 +197,9 @@ flowchart TD
 | 托管的扩展与 native host | `~/.codex-overleaf/managed/` | `%LOCALAPPDATA%\CodexOverleaf\managed\` |
 | 安装器源码 | `~/.codex-overleaf/source` | `%LOCALAPPDATA%\CodexOverleaf\source` |
 | 项目镜像 | `~/.codex-overleaf/projects` | `%USERPROFILE%\.codex-overleaf\projects` |
-| 插件的 Codex home | `~/.codex-overleaf/codex-home` | `%USERPROFILE%\.codex-overleaf\codex-home` |
+| 扩展的 Codex home | `~/.codex-overleaf/codex-home` | `%USERPROFILE%\.codex-overleaf\codex-home` |
 | 技能 | `~/.codex-overleaf/skills` | `%USERPROFILE%\.codex-overleaf\skills` |
-| Antigravity 会话 | `~/.codex-overleaf/antigravity/gemini/antigravity-cli`（插件自有；单独使用 `agy` 时的历史在 `~/.gemini` 下，插件不会改动） | `%USERPROFILE%\.codex-overleaf\antigravity\gemini\antigravity-cli` |
+| Antigravity 会话 | `~/.codex-overleaf/antigravity/gemini/antigravity-cli`（扩展自有；单独使用 `agy` 时的历史在 `~/.gemini` 下，扩展不会改动） | `%USERPROFILE%\.codex-overleaf\antigravity\gemini\antigravity-cli` |
 | 模型服务与密钥 | `~/.codex-overleaf/providers.json`、`provider-secrets.json` | `%USERPROFILE%\.codex-overleaf\` |
 | 日志 | `~/.codex-overleaf/native-host.log` | `%LOCALAPPDATA%\CodexOverleaf\native-host.log` |
 | Native Messaging 清单 | Chrome：`~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.codex.overleaf.json`（macOS）、`~/.config/google-chrome/NativeMessagingHosts/`（Linux）；Chromium：`~/.config/chromium/NativeMessagingHosts/` | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.codex.overleaf` |

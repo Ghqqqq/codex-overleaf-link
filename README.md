@@ -41,12 +41,12 @@ With Track on, each rewritten sentence becomes one tracked change and small fixe
 
 ### Context
 
-Attach project files with `@` or **＋**, add `@compile-log` for a compile problem, or select lines in the editor and choose **Add to Chat** to reference them as a range such as `main.tex:22-24`. **Edit Selection** limits the edit to the selected text. PDFs and images can be attached with the paperclip button in the composer toolbar for Codex to read; they are never added to the project. The line above the composer shows what Codex will read next: the current file, the selected files, or the whole project.
+Attach project files with `@` or **＋**, add `@compile-log` for a compile problem, or select lines in the editor and choose **Add to session** to reference them as a range such as `main.tex:22-24`. **Edit selection** limits the edit to the selected text. PDFs and images can be attached with the paperclip button in the composer toolbar for Codex to read; they are never added to the project. The line above the composer shows what Codex will read next: the current file, the selected files, or the whole project.
 
 Up to five project files stay attached across turns. Attachments are limited to 8 per turn, 12 MiB each and 32 MiB in total.
 
 <p align="center">
-  <img src="assets/readme/2.6.0/selection@2x.png" width="340" align="top" alt="Lines selected in the editor, with the Add to Chat and Edit Selection toolbar">
+  <img src="assets/readme/2.6.0/selection@2x.png" width="340" align="top" alt="Lines selected in the editor, with the Add to session and Edit selection toolbar">
   <img src="assets/readme/2.6.0/context@2x.png" width="340" align="top" alt="Two files and a line range attached to the composer">
 </p>
 
@@ -183,7 +183,7 @@ Contributor notes on the architecture are in [docs/architecture](docs/architectu
 
 **Providers.** In **Settings → All projects → Models & connections → Add provider**, enter the base URL (HTTPS, except for localhost), the API key and the model IDs your endpoint accepts, and pick the protocol: Auto, Responses, Chat Completions or Anthropic Messages. **Test connection** sends one real request. The choice applies to the current project; other projects keep theirs. Keys are stored by the native host, and task context goes to the endpoint you chose.
 
-**Skills.** The plugin's Codex home copies your Codex login and config, but not `~/.codex/AGENTS.md`, `personality`, `rules` or `memories`. The **Local Codex skills** switch adds `~/.codex/skills` and your local plugins; the **Codex Overleaf skills** switch adds `~/.codex-overleaf/skills`. Both are on by default. The bundled **Annotated rewrite** skill stays off until you turn it on.
+**Skills.** The extension's Codex home copies your Codex login and config, but not `~/.codex/AGENTS.md`, `personality`, `rules` or `memories`. The **Local Codex skills** switch adds `~/.codex/skills` and your local plugins; the **Codex Overleaf skills** switch adds `~/.codex-overleaf/skills`. Both are on by default. The bundled **Annotated rewrite** skill stays off until you turn it on.
 
 **Data.** There is no hosted backend and no telemetry. Task context goes to Codex, Antigravity or the provider you configured, after a check for tokens and keys. Path rules decide what Codex may write; they don't hide files from it.
 
@@ -197,9 +197,9 @@ Contributor notes on the architecture are in [docs/architecture](docs/architectu
 | Managed extension and native host | `~/.codex-overleaf/managed/` | `%LOCALAPPDATA%\CodexOverleaf\managed\` |
 | Installer checkout | `~/.codex-overleaf/source` | `%LOCALAPPDATA%\CodexOverleaf\source` |
 | Project mirrors | `~/.codex-overleaf/projects` | `%USERPROFILE%\.codex-overleaf\projects` |
-| Plugin Codex home | `~/.codex-overleaf/codex-home` | `%USERPROFILE%\.codex-overleaf\codex-home` |
+| Extension Codex home | `~/.codex-overleaf/codex-home` | `%USERPROFILE%\.codex-overleaf\codex-home` |
 | Skills | `~/.codex-overleaf/skills` | `%USERPROFILE%\.codex-overleaf\skills` |
-| Antigravity sessions | `~/.codex-overleaf/antigravity/gemini/antigravity-cli` (plugin-owned; standalone `agy` keeps its own history under `~/.gemini`, which the plugin never touches) | `%USERPROFILE%\.codex-overleaf\antigravity\gemini\antigravity-cli` |
+| Antigravity sessions | `~/.codex-overleaf/antigravity/gemini/antigravity-cli` (extension-owned; standalone `agy` keeps its own history under `~/.gemini`, which the extension never touches) | `%USERPROFILE%\.codex-overleaf\antigravity\gemini\antigravity-cli` |
 | Providers and keys | `~/.codex-overleaf/providers.json`, `provider-secrets.json` | `%USERPROFILE%\.codex-overleaf\` |
 | Logs | `~/.codex-overleaf/native-host.log` | `%LOCALAPPDATA%\CodexOverleaf\native-host.log` |
 | Native Messaging manifest | Chrome: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.codex.overleaf.json` (macOS), `~/.config/google-chrome/NativeMessagingHosts/` (Linux); Chromium: `~/.config/chromium/NativeMessagingHosts/` | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.codex.overleaf` |
