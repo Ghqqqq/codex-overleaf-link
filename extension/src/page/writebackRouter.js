@@ -2192,7 +2192,7 @@
       rejectTrackedChanges,
       collectTrackedChangeRefsForPaths,
       prepareTrackedChangeCapture, getTrackedChangeCaptureStatus,
-      captureTrackedWrite, reconcileTrackedChangeCapture,
+      captureTrackedWrite, reconcileTrackedChangeCapture, checkTrackedChangePresence,
       waitForTrackedChangeDiff
     } = trackedChangesLifecycleModule.create({
       window, now, readWriteCancellationSequence, confirmReviewWriteback: deps.confirmReviewWriteback,
@@ -2236,6 +2236,7 @@
       applyOperations: applyOperationsForBridge,
       getTrackedChangeCaptureStatus,
       reconcileTrackedChangeCapture,
+      checkTrackedChangePresence,
       rejectTrackedChanges,
       acceptTrackedChanges,
       verifySaveState

@@ -3952,6 +3952,16 @@
   padding: 0;
 }
 
+/* Why Accept/Undo are missing or disabled (copied run, reviewed in Overleaf). Theme tokens keep it muted in both themes. */
+#codex-overleaf-panel .run-turn-meta .run-action-note {
+  min-width: 0;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-xs, 11px);
+  line-height: 1.4;
+  text-align: right;
+  cursor: help;
+}
+
 /* Finished-run actions (Copy, Fork) always sit bottom right. */
 #codex-overleaf-panel .run-result-actions {
   display: flex;

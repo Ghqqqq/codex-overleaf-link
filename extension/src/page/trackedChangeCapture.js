@@ -331,8 +331,62 @@
       }
       return observe(capture, params.expectedContent, 1200);
     }
+    // Review-panel sync. Strictly read-only: it never opens files, clicks controls
+    // or edits the editor. Only the active file's native ledger can prove that a
+    // run's change IDs are gone; every other file is reported as unknown.
+    function nativeChangeIdentity(ref) {
+      const key = typeof ref?.key === 'string' ? ref.key : '';
+      try {
+        if (key.startsWith('native:') && key.length <= 1024) {
+          const tuple = JSON.parse(key.slice(7));
+          return Array.isArray(tuple) && tuple.length === 5 && typeof tuple[0] === 'string' && tuple[0]
+            && tuple[0].length <= 256 && tuple[0] === ref.id ? { id: tuple[0], docId: '' } : null;
+        }
+        if (key.startsWith(mergedPrefix) && key.length <= 32768) {
+          const proof = JSON.parse(key.slice(mergedPrefix.length));
+          return Array.isArray(proof) && proof[0] === 1 && typeof proof[2] === 'string' && proof[2]
+            && typeof ref.id === 'string' && ref.id && ref.id.length <= 256 ? { id: ref.id, docId: proof[2] } : null;
+        }
+      } catch (_error) { /* An unreadable identity is reported as unknown. */ }
+      return null;
+    }
+    function readTrackedChangePresence(file, runProjectId) {
+      if (!file.path || file.unsupported || !file.ids.size) return { state: 'unknown', reason: 'not_native' };
+      if (getActiveFilePath() !== file.path) return { state: 'unknown', reason: 'file_not_active' };
+      if (deps.getProjectId && deps.getProjectId() !== runProjectId) return { state: 'unknown', reason: 'project_changed' };
+      const snapshot = readNativeSnapshot(file.path, file.docId);
+      if (!snapshot.supported) return { state: 'unknown', reason: 'native_ledger_unsupported' };
+      if (!snapshot.ready) return { state: 'unknown', reason: snapshot.reason || 'native_ledger_not_ready' };
+      return snapshot.refs.some(ref => file.ids.has(ref.id))
+        ? { state: 'present', docId: snapshot.nativeDocId } : { state: 'absent', docId: snapshot.nativeDocId };
+    }
+    async function checkTrackedChangePresence(params = {}) {
+      const blocked = deps.checkWritebackRunProjectId?.(params);
+      if (blocked) return blocked;
+      const files = new Map();
+      for (const ref of (Array.isArray(params.trackedChanges) ? params.trackedChanges : []).slice(0, limit)) {
+        const path = normalizeSafeProjectPath(ref?.path || '') || '';
+        const file = files.get(path) || { path, ids: new Set(), docId: '', unsupported: !path };
+        const identity = nativeChangeIdentity(ref);
+        if (!identity || (identity.docId && file.docId && identity.docId !== file.docId)) file.unsupported = true;
+        else { file.ids.add(identity.id); file.docId = identity.docId || file.docId; }
+        files.set(path, file);
+      }
+      const first = new Map([...files.values()].map(file => [file, readTrackedChangePresence(file, params.runProjectId)]));
+      // An absent ID must stay absent in the same document across two reads.
+      if ([...first.values()].some(item => item.state === 'absent')) await delay(300);
+      return { ok: true, files: [...files.values()].map(file => {
+        let item = first.get(file);
+        if (item.state === 'absent') {
+          const again = readTrackedChangePresence(file, params.runProjectId);
+          item = again.state === 'absent' && again.docId !== item.docId ? { state: 'unknown', reason: 'native_ledger_unstable' } : again;
+        }
+        return { path: file.path, state: item.state, ...(item.state === 'unknown' ? { reason: item.reason } : {}) };
+      }) };
+    }
     return { collectTrackedChangeNodes, trackedChangeRefFromNode, collectTrackedChangeRefsForPaths, isTrackedChangeNodeInNativeScope, rememberTrackedChangeNodeContext,
-      waitForTrackedChangeDiff, prepareTrackedChangeCapture, prepareTrackedChangeReview, prepareUntrackedUndo, getTrackedChangeCaptureStatus, captureTrackedWrite, reconcileTrackedChangeCapture };
+      waitForTrackedChangeDiff, prepareTrackedChangeCapture, prepareTrackedChangeReview, prepareUntrackedUndo, getTrackedChangeCaptureStatus, captureTrackedWrite, reconcileTrackedChangeCapture,
+      checkTrackedChangePresence };
   }
   return { create };
 });
