@@ -131,6 +131,24 @@
     return result;
   }
 
+  // Native names the pair in installation order, even while restoring it.
+  // Older browser records need not contain any of these presentation fields.
+  function transactionDetails(value, transaction) {
+    const phase = phaseOf(value);
+    const committed = phase === 'committed';
+    if (!committed && !['rolling_back', 'rolled_back'].includes(phase)) return {};
+    const fromVersion = transaction
+      ? (committed ? transaction.sourceVersion : transaction.targetVersion) : value.fromVersion;
+    const restoreVersion = transaction ? transaction.sourceVersion : value.restoreVersion;
+    const committedAt = transaction ? Date.parse(transaction.confirmedAt) : value.committedAt;
+    const details = {};
+    const validVersion = version => typeof version === 'string' && /^\d+\.\d+\.\d+$/.test(version);
+    if (validVersion(fromVersion)) details.fromVersion = fromVersion;
+    if (!committed && validVersion(restoreVersion)) details.restoreVersion = restoreVersion;
+    if (committed && Number.isFinite(committedAt) && committedAt > 0) details.committedAt = committedAt;
+    return details;
+  }
+
   function normalize(value, options = {}) {
     const source = unwrap(value);
     const currentVersion = String(
@@ -143,8 +161,10 @@
       Array.isArray(source.blockers) ? source.blockers : (source.blocker ? [source.blocker] : []),
       options.normalizeBlockers
     );
+    const { fromVersion, restoreVersion, committedAt, ...base } = source;
     return {
-      ...source,
+      ...base,
+      ...transactionDetails(source),
       state: phaseOf(source),
       managed: source.managed !== false,
       currentVersion,
@@ -199,6 +219,14 @@
       nextSource.phaseStartedAt = 0;
       nextSource.deadlineAt = 0;
       nextSource.heartbeatAt = 0;
+      // Bootstrap migration transitions directly from the pending pair.
+      if (nextPhase === 'rolling_back' && previousPhase === 'awaiting_health'
+        && prior.transactionId && prior.transactionId === nextSource.transactionId
+        && prior.currentVersion !== prior.latestVersion && !nextSource.restoreVersion) {
+        Object.assign(nextSource, transactionDetails(nextPhase, {
+          sourceVersion: prior.currentVersion, targetVersion: prior.latestVersion
+        }));
+      }
     }
     const transitioned = ensurePhaseMetadata(nextSource, options);
     if (getPhaseTimeoutMs(nextPhase)) {
@@ -269,6 +297,7 @@
         action: 'reload_tabs',
         state: transition(state, {
           state: 'rolled_back',
+          ...transactionDetails('rolled_back', native),
           currentVersion: native.sourceVersion || state.currentVersion,
           transactionId: native.id || state.transactionId,
           code: native.reasonCode || state.code || 'update_rolled_back'
@@ -281,6 +310,7 @@
         action: 'reload_tabs',
         state: transition(state, {
           state: 'committed',
+          ...transactionDetails('committed', native),
           currentVersion: targetVersion,
           latestVersion: targetVersion,
           transactionId: native.id || state.transactionId,
@@ -361,6 +391,7 @@
     phaseOf,
     progressFor,
     reconcile,
+    transactionDetails,
     transition,
     transitionCommand
   });

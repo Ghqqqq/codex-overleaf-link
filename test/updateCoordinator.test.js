@@ -15,6 +15,8 @@ const trust = require('../native-host/src/updateTrust');
 const updateKey = 'codex-overleaf-managed-update-state-v1';
 const consentKey = 'codex-overleaf-update-consent-v1';
 const tabsKey = 'codex-overleaf-managed-update-tabs-v1';
+const manualTabsKey = 'codex-overleaf-manual-runtime-reload-v1';
+const checkAlarm = 'codex-overleaf-consent-update-check';
 const currentVersion = '2.7.7', targetVersion = '2.8.0';
 
 function worker(data, requestNative) {
@@ -40,7 +42,11 @@ function worker(data, requestNative) {
         Object.assign(data, structuredClone(values));
         if (Object.keys(changes).length) chrome.storage.onChanged.emit(changes, 'local');
       },
-      async remove(key) { delete data[key]; }
+      async remove(key) {
+        const oldValue = data[key];
+        delete data[key];
+        if (oldValue !== undefined) chrome.storage.onChanged.emit({ [key]: { oldValue } }, 'local');
+      }
     }, onChanged: event(), session: { async get(key) { return { [key]: true }; }, async set() {} } },
     alarms: { onAlarm: event(), create() {}, async clear() {} },
     tabs: { async query() { return []; } },
@@ -59,7 +65,9 @@ function worker(data, requestNative) {
   load('bootstrap/updateStatus.js');
   load('src/background.js');
   assert.ok(context.CodexOverleafUpdateCoordinator);
-  return { chrome, data, writes, imports, safety: context.CodexOverleafBackgroundUpdateSafety,
+  const send = (action, url = 'https://www.overleaf.com/project/test') => new Promise(resolve => chrome.runtime.onMessage.emit(
+    { type: 'codex-overleaf/consent-update-' + action }, { id: 'extension', url }, resolve));
+  return { chrome, data, writes, imports, send, safety: context.CodexOverleafBackgroundUpdateSafety,
     bridge: context.CodexOverleafNativeBridge };
 }
 
@@ -157,9 +165,7 @@ async function coordinator(scenario, { interruptedHours, settled, withdrawn, jou
   });
   await nextTurn();
   assert.ok(calls.some(call => call.method === 'update.status' && !('bootstrapRevision' in call.params) && !call.error));
-  const send = action => new Promise(resolve => harness.chrome.runtime.onMessage.emit(
-    { type: 'codex-overleaf/consent-update-' + action }, { id: 'extension', url: 'https://www.overleaf.com/project/test' }, resolve));
-  return { ...harness, send, calls, originalId };
+  return { ...harness, calls, originalId };
 }
 
 test('Update now publishes authorized consent and the recoverable download together', async scenario => {
@@ -231,6 +237,8 @@ test('a lost apply response settles the pending revocation with the verified rol
   const recovered = await send('recover');
   assert.deepEqual(calls.filter(call => call.method === 'update.rollback').map(call => call.params.transactionId), [transaction.id]);
   assert.equal(recovered.result?.state.state, 'rolled_back');
+  assert.equal(recovered.result.state.fromVersion, targetVersion);
+  assert.equal(recovered.result.state.restoreVersion, currentVersion);
   assert.equal(recovered.result.state.recoveryPending, false);
   const settlement = writes.find(values => values[updateKey]?.state === 'rolled_back');
   assert.equal(settlement[consentKey]?.authorizationId, '');
@@ -291,14 +299,184 @@ test('startup terminal cleanup preserves an independently live grant', async sce
   assert.equal(calls.find(call => call.method === 'update.revoke').params.authorizationId, originalId);
 });
 
-test('startup projects the matching committed transaction and releases its refresh list', async scenario => {
+test('startup retains the matching commit across a restart and releases its refresh list', async scenario => {
   const transactionId = crypto.randomUUID();
+  const committedAt = Date.now() - 1000;
   const { data } = await coordinator(scenario, { interruptedHours: 1, settled: true,
-    journal: { id: transactionId, createdAt: new Date().toISOString() },
+    journal: { id: transactionId, createdAt: new Date(committedAt - 1000).toISOString(),
+      confirmedAt: new Date(committedAt).toISOString() },
     state: { state: 'awaiting_health', transactionId, latestVersion: currentVersion, deadlineAt: Date.now() + 60000 } });
   assert.equal(data[updateKey].state, 'committed');
+  assert.equal(data[updateKey].fromVersion, '2.7.6');
+  assert.equal(data[updateKey].committedAt, committedAt);
   assert.equal(data[consentKey].authorizationId, '');
   assert.equal(data[tabsKey], undefined);
+
+  // The replacement worker cannot consult Native. Only the storage receipt remains.
+  const { send } = worker(structuredClone(data), async () => ({ ok: false }));
+  await nextTurn();
+  const view = (await send('get-state', 'chrome-extension://extension/bootstrap/popup.html')).result;
+  assert.equal(view.state.fromVersion, '2.7.6');
+  assert.equal(view.state.committedAt, committedAt);
+  const dismissed = (await send('dismiss')).result.state;
+  assert.equal(dismissed.state, 'idle');
+  assert.equal(dismissed.committedAt, undefined);
+  assert.equal(dismissed.fromVersion, undefined);
+});
+
+test('a legacy committed record stays usable without fabricated evidence or an alarm', async () => {
+  const { send } = worker({ [updateKey]: { state: 'committed', currentVersion, latestVersion: currentVersion,
+    lastCheckedAt: Date.now() } }, async () => ({ ok: false }));
+  await nextTurn();
+  const view = (await send('get-state')).result;
+  assert.equal(view.state.state, 'committed');
+  assert.equal(view.actions.check, true);
+  assert.equal(view.state.fromVersion, undefined);
+  assert.equal(view.state.committedAt, undefined);
+  assert.equal(view.state.nextCheckAt, 0);
+  assert.equal((await send('dismiss')).result.state.state, 'idle');
+});
+
+test('a fixed Bootstrap receipt gains Native confirmation details without settling or refreshing again', async scenario => {
+  const committedAt = Date.now() - 1000;
+  const { data, send } = await coordinator(scenario, { journal: { confirmedAt: new Date(committedAt).toISOString() },
+    state: { state: 'committed', latestVersion: currentVersion, transactionId: '', operationId: '' } });
+  const view = (await send('get-state')).result;
+  assert.equal(view.state.fromVersion, '2.7.6');
+  assert.equal(view.state.committedAt, committedAt);
+  assert.equal(data[updateKey].committedAt, committedAt);
+  assert.equal(data[updateKey].transactionId, '');
+  assert.deepEqual(data[tabsKey], [4]);
+});
+
+test('Restore previous publishes both ends of the same transaction before and after readback', async scenario => {
+  const sourceVersion = '2.7.6';
+  const transaction = { id: crypto.randomUUID(), state: 'committed', sourceVersion, targetVersion: currentVersion,
+    confirmedAt: new Date().toISOString() };
+  const restoredPair = { extensionVersion: sourceVersion, nativeVersion: sourceVersion,
+    extensionSha256: 'a'.repeat(64), nativeSha256: 'b'.repeat(64) };
+  const { send, chrome, writes, data } = await coordinator(scenario, {
+    state: { state: 'committed', latestVersion: currentVersion, transactionId: transaction.id },
+    simulate({ method, params }) {
+      if (method === 'update.status') {
+        const restored = transaction.state === 'rolled_back';
+        return { ok: true, result: { managed: true, installedAligned: true, runtimeVersion: currentVersion,
+          activeVersion: restored ? sourceVersion : currentVersion, transaction: { ...transaction }, authorization: null,
+          ...(restored ? { restoredPair } : { rollbackAvailable: { transactionId: transaction.id, sourceVersion } }) } };
+      }
+      if (method === 'update.canApply') return { ok: true, result: { idle: true } };
+      if (method === 'update.rollback') {
+        Object.assign(transaction, { state: 'rolled_back', reasonCode: params.reasonCode });
+        return { ok: true, result: { transactionId: params.transactionId, state: transaction.state, version: sourceVersion, restoredPair } };
+      }
+    }
+  });
+  openIdleTabs(chrome, [editorTab]);
+  const result = await send('rollback');
+  assert.equal(result.ok, true, result.error?.message);
+  for (const phase of ['rolling_back', 'rolled_back']) {
+    const state = writes.find(values => values[updateKey]?.state === phase)?.[updateKey];
+    assert.equal(state?.fromVersion, currentVersion);
+    assert.equal(state.restoreVersion, sourceVersion);
+    assert.equal(state.committedAt, undefined);
+    assert.equal(state.currentVersion, phase === 'rolling_back' ? currentVersion : sourceVersion);
+    assert.equal(state.latestVersion, currentVersion);
+  }
+  assert.equal(data[updateKey].snoozedVersion, currentVersion);
+  assert.equal(data[updateKey].snoozedUntil, data[consentKey].snoozedUntil);
+  assert.equal(result.result.state.restoreVersion, sourceVersion);
+});
+
+test('the scheduled check and consent pause reach storage, panel and popup, including a skipped alarm', async () => {
+  let scheduledTime = Date.now() + 43000;
+  const { chrome, send, data } = worker({ [updateKey]: { state: 'manual_install_required',
+    currentVersion, latestVersion: targetVersion, postponeUntil: Number.MAX_SAFE_INTEGER } }, async () => ({ ok: false }));
+  chrome.alarms.get = async name => name === checkAlarm ? { name, scheduledTime } : undefined;
+  const notices = [];
+  chrome.tabs.query = async () => [editorTab];
+  chrome.tabs.sendMessage = async (_id, message) => { if (message.view) notices.push(message.view.state); };
+  await nextTurn();
+  const later = (await send('later')).result;
+  assert.equal(later.snoozed, true);
+  assert.ok(later.state.snoozedUntil > Date.now());
+  const popup = (await send('get-state', chrome.runtime.getURL('bootstrap/popup.html'))).result;
+  await until(() => notices.some(state => state.snoozedUntil === later.state.snoozedUntil));
+  for (const state of [data[updateKey], later.state, popup.state, notices.at(-1)]) {
+    assert.equal(state.snoozedVersion, targetVersion);
+    assert.equal(state.snoozedUntil, data[consentKey].snoozedUntil);
+    assert.equal(state.nextCheckAt, scheduledTime);
+  }
+  await chrome.storage.local.set({ [updateKey]: { ...data[updateKey], state: 'waiting_for_idle' } });
+  scheduledTime += 86000000;
+  chrome.alarms.onAlarm.emit({ name: checkAlarm });
+  await until(() => data[updateKey].nextCheckAt === scheduledTime && notices.at(-1)?.nextCheckAt === scheduledTime);
+  assert.equal(data[updateKey].state, 'waiting_for_idle');
+  assert.equal((await send('get-state')).result.state.nextCheckAt, scheduledTime);
+});
+
+test('reload blockers reach the error, the panel and storage observers and clear on successful retry', async () => {
+  let busy = true;
+  const { chrome, send, data } = worker({ [updateKey]: { state: 'idle', currentVersion } }, async ({ method }) => {
+    if (method === 'update.status') return { ok: true, result: { managed: true, installedAligned: true,
+      activeVersion: targetVersion, runtimeVersion: targetVersion, transaction: null } };
+    return { ok: true, result: { idle: !busy, blockers: busy ? ['native_run_active'] : [] } };
+  });
+  const notices = [], changes = [];
+  chrome.tabs.query = async () => [editorTab];
+  chrome.tabs.sendMessage = async (_id, message) => {
+    if (message.view) notices.push(message.view.state);
+    return { idle: !busy, blockers: busy ? ['save_state_not_stable'] : [] };
+  };
+  chrome.storage.onChanged.addListener(change => {
+    if (change[updateKey]) changes.push(change[updateKey].newValue);
+  });
+  await nextTurn();
+  const blocked = await send('reload');
+  const blockers = ['save_state_not_stable', 'native_run_active'];
+  assert.equal(blocked.error?.code, 'update_reload_busy');
+  assert.deepEqual([...blocked.error.blockers], blockers);
+  await until(() => changes.some(state => state.runtimeReload?.blockers.length) && notices.at(-1)?.blockers.length);
+  const popup = (await send('get-state', chrome.runtime.getURL('bootstrap/popup.html'))).result;
+  for (const state of [popup.state, notices.at(-1)]) {
+    assert.equal(state.state, 'reload_required');
+    assert.equal(state.code, 'update_reload_required');
+    assert.deepEqual([...state.blockers], blockers);
+    assert.equal(state.blocker, blockers[0]);
+    assert.equal(state.message, blocked.error.message);
+  }
+  assert.equal(data[updateKey].state, 'idle');
+  assert.deepEqual(data[updateKey].runtimeReload.blockers, blockers);
+  busy = false;
+  const retried = (await send('reload')).result;
+  assert.equal(retried.state.blockers.length, 0);
+  assert.equal(retried.state.message, '');
+  assert.equal(data[updateKey].runtimeReload.blockers.length, 0);
+  assert.deepEqual(data[manualTabsKey].tabIds, [editorTab.id]);
+});
+
+test('finishing a pending tab refresh clears the popup and panel without a transaction change', async () => {
+  let idle = false;
+  const { chrome, send, data } = worker({ [updateKey]: { state: 'idle', currentVersion },
+    [manualTabsKey]: { targetVersion: currentVersion, tabIds: [editorTab.id] } }, async ({ method }) => ({
+    ok: true, result: method === 'update.status' ? { managed: true, installedAligned: true,
+      activeVersion: currentVersion, runtimeVersion: currentVersion } : { idle }
+  }));
+  const notices = [], refreshed = [];
+  chrome.tabs.query = async () => [editorTab];
+  chrome.tabs.sendMessage = async (_id, message) => {
+    if (message.view) notices.push(message.view.state.state);
+    return { idle };
+  };
+  chrome.tabs.reload = async id => { refreshed.push(id); };
+  await until(() => data[updateKey].runtimeReload?.state === 'reload_tabs_required'
+    && notices.includes('reload_tabs_required'));
+  idle = true;
+  assert.equal((await send('reload')).result.state.state, 'idle');
+  await until(() => notices.at(-1) === 'idle');
+  assert.deepEqual(refreshed, [editorTab.id]);
+  assert.equal(data[manualTabsKey], undefined);
+  assert.equal(data[updateKey].runtimeReload, undefined);
+  assert.equal(data[updateKey].state, 'idle');
 });
 
 for (const settled of [false, true]) {
