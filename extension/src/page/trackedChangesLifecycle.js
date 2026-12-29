@@ -1507,7 +1507,7 @@
     || (typeof module === 'object' && module.exports ? require('./trackedChangeCapture.js') : null);
   const { collectTrackedChangeNodes, trackedChangeRefFromNode, collectTrackedChangeRefsForPaths,
     waitForTrackedChangeDiff, prepareTrackedChangeCapture, prepareTrackedChangeReview, prepareUntrackedUndo, getTrackedChangeCaptureStatus, isTrackedChangeNodeInNativeScope, rememberTrackedChangeNodeContext,
-    captureTrackedWrite, reconcileTrackedChangeCapture } = captureModule.create(deps);
+    captureTrackedWrite, reconcileTrackedChangeCapture, checkTrackedChangePresence } = captureModule.create(deps);
 
   function orderTrackedChangesForReviewAction(refs = []) {
     return (refs || []).slice().reverse();
@@ -1642,6 +1642,7 @@
       prepareTrackedChangeCapture, getTrackedChangeCaptureStatus,
       captureTrackedWrite,
       reconcileTrackedChangeCapture,
+      checkTrackedChangePresence,
       waitForTrackedChangeDiff
     };
   }

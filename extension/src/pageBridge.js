@@ -265,6 +265,7 @@
     binaryUploadAbort: params => binaryAssetUploader.abort(params),
     jumpToPosition,
     reconcileTrackedChangeCapture: params => writebackRouter.reconcileTrackedChangeCapture(params),
+    checkTrackedChangePresence: params => writebackRouter.checkTrackedChangePresence(params),
     rejectTrackedChanges,
     acceptTrackedChanges,
     triggerCompile: params => compileBridge.triggerCompile(params),

@@ -527,7 +527,12 @@
     // providerSettingsCoordinator is composed below; recovery buttons call this only after startup.
     openProviderSettings: () => providerSettingsCoordinator.open(),
     trackedChangeInFlight,
-    projectRunSettlement: run => WritebackSettlement.projectRunSettlement(run)
+    projectRunSettlement: run => WritebackSettlement.projectRunSettlement(run),
+    // Review-panel sync; the review controller is composed below and read only after startup.
+    isRunReviewedInOverleaf: run => { try { return getRunReviewController().isReviewedInOverleaf(run); } catch { return false; } },
+    requestReviewSync: (run, options) => {
+      try { void getRunReviewController().syncReviewedInOverleaf(run?.id, options).catch(() => {}); } catch { /* not composed yet */ }
+    }
   });
   const {
     resetAutoFollow,
@@ -8007,7 +8012,9 @@
       applyTrackedChangeSettlement, refreshRunCardControls, formatBridgeResultReason, advanceRunUndoProgress,
       saveStateSoon, flushQueuedSaveState,
       getState: () => state, getCurrentProjectId, getAccountScopeId: () => cachedAccountScopeId,
-      getRouteGeneration: () => spaRouteGeneration, tx, notify: message => showPluginToast(message, { status: 'warning', sticky: true })
+      getRouteGeneration: () => spaRouteGeneration, tx, notify: message => showPluginToast(message, { status: 'warning', sticky: true }),
+      checkTrackedChangePresence: params => callPageBridge('checkTrackedChangePresence', params),
+      inform: message => showPluginToast(message, { status: 'info' })
     });
     return runReviewController;
   }

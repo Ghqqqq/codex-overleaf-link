@@ -62,6 +62,8 @@
       openProviderSettings,
       trackedChangeInFlight,
       projectRunSettlement,
+      isRunReviewedInOverleaf,
+      requestReviewSync,
       getCurrentProjectId,
       getAccountScopeId,
       getProjectName
@@ -655,7 +657,9 @@
     let known = false, nextTitle = title;
     const trRun = (key, params) => run ? runTr(run, key, params) : tr(key, params);
     const txRun = (en, zh) => run ? runTx(run, en, zh) : tx(en, zh);
-    const keys = ['undoUnsafeFullFileTitle', 'undoNoTraceTitle', 'undoFileSelectTitle', 'undoNoTraceStarted', 'undoTrackedTitle', 'undoNativeTitle', 'undoTrackedStarted', 'undoNativeStarted', 'undoSwitchedEditing', 'undoReviewingRestoreUnverified', 'runAcceptTrackedStarted', 'runAcceptTrackedFailed', 'undoResult', 'undoTrackedResult', 'undoNativeResult', 'runAcceptTrackedResult'];
+    // Superseded keys (undoNoTraceTitle, undoTrackedStarted, undoTrackedResult, ...) stay listed
+    // with their original templates so stored history still re-localizes.
+    const keys = ['undoUnsafeFullFileTitle', 'undoNoTraceTitle', 'undoFileSelectTitle', 'undoNoTraceStarted', 'undoTrackedTitle', 'undoNativeTitle', 'undoTrackedStarted', 'undoNativeStarted', 'undoSwitchedEditing', 'undoReviewingRestoreUnverified', 'runAcceptTrackedStarted', 'runAcceptTrackedFailed', 'undoResult', 'undoTrackedResult', 'undoNativeResult', 'runAcceptTrackedResult', 'undoFailedTitle', 'runReviewedInOverleafEvent'];
     if (I18n?.t) outer: for (const key of keys) for (const locale of ['en', 'zh']) {
       const template = I18n.t(locale, key, { applied: '__APPLIED__', skipped: '__SKIPPED__' });
       const pattern = template.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace('__APPLIED__', '(\\d+)').replace('__SKIPPED__', '(\\d+)');
@@ -1146,12 +1150,22 @@
     button.addEventListener('click', event => { event.stopPropagation(); if (!getCurrentRunView?.()) void retryWriteback(run.id); });
   }
 
+  // Suggestions already accepted or rejected in Overleaf's Review panel (a
+  // read-only Page check, projected by the review controller).
+  const reviewedInOverleaf = run => isRunReviewedInOverleaf?.(run) === true;
+
   function configureUndoButton(root, run) {
     const existing = root.querySelector('[data-run-undo]');
     const button = existing.cloneNode(true);
     existing.replaceWith(button);
+    configureUndoButtonState(button, run);
+    // Every render path configures Undo after Accept; the shared note sits after Undo.
+    configureActionNote(root, run, button);
+    requestReviewSync?.(run);
+  }
 
-    if (run.forkSnapshot === true) {
+  function configureUndoButtonState(button, run) {
+    if (run.forkSnapshot === true || reviewedInOverleaf(run)) {
       button.hidden = true;
       return;
     }
@@ -1259,17 +1273,16 @@
     const button = existing.cloneNode(true);
     existing.replaceWith(button);
 
-    if (run.forkSnapshot === true) {
+    if (run.forkSnapshot === true || reviewedInOverleaf(run)) {
       button.hidden = true;
       return;
     }
 
     if (!isTrackedChangeLifecycleRun(run)) {
-      const captures = run.undoStatus !== 'applied' && Array.isArray(run.trackedChangeCaptures) ? run.trackedChangeCaptures.filter(c => c && c.state !== 'observed') : [];
+      const captures = unconfirmedCaptures(run);
       button.hidden = !captures.length; button.disabled = true;
       button.textContent = tr('runAcceptTracked');
-      button.title = captures.length ? tx('Tracked-change ownership is unconfirmed. Check the reasons below.', '本轮留痕归属尚未确认，请先核对下方原因。')
-        + '\n' + captures.map(c => c.path + ': ' + (c.reason || c.state) + (c.diagnostics?.sourceReason ? ' / ' + c.diagnostics.sourceReason : '')).join('\n') : tr('runAcceptTrackedTitle');
+      button.title = captures.length ? describeUnconfirmedCaptures(run, captures) : tr('runAcceptTrackedTitle');
       return;
     }
 
@@ -1325,11 +1338,87 @@
     wireAcceptInlineConfirm(button, run.id);
   }
 
+  const unconfirmedCaptures = run => run.undoStatus !== 'applied' && Array.isArray(run.trackedChangeCaptures)
+    ? run.trackedChangeCaptures.filter(capture => capture && capture.state !== 'observed') : [];
+
+  // Capture reasons come from trackedChangeCaptureController and the Page capture.
+  function describeCaptureReason(run, reason) {
+    const text = String(reason || '');
+    if (['capture_expired', 'capture_timeout'].includes(text)) return runTx(run, 'Overleaf did not show the tracked changes in time.', 'Overleaf 没有及时显示留痕改动。');
+    if (text === 'capture_superseded') return runTx(run, 'A newer run started before the changes were confirmed.', '确认完成前已开始了更新的一轮。');
+    if (text === 'capture_cancelled') return runTx(run, 'The run was cancelled before the changes were confirmed.', '确认完成前本轮已被取消。');
+    if (text === 'capture_bridge_unavailable') return runTx(run, 'The connection to the Overleaf page was unavailable.', '与 Overleaf 页面的连接不可用。');
+    if (text === 'capture_context_changed') return runTx(run, 'The file changed or was closed during the check.', '检查期间文件已改动或被关闭。');
+    if (text === 'preexisting_change_overlap') return runTx(run, 'The changes overlap earlier tracked changes.', '这些改动与之前的留痕改动重叠。');
+    if (text === 'capture_merged_scope_unavailable') return runTx(run, 'The changes merged with an earlier tracked change.', '这些改动与之前的留痕改动合并在了一起。');
+    if (text === 'capture_view_not_active') return runTx(run, 'The file is not open in the editor.', '该文件没有在编辑器中打开。');
+    if (/^capture_(?:baseline|invalid)/.test(text)) return runTx(run, 'Codex could not compare the file with its content before this run.', 'Codex 无法将文件与本轮之前的内容比对。');
+    if (/^native_/.test(text)) return runTx(run, 'Overleaf\'s change list was not ready.', 'Overleaf 的改动列表尚未就绪。');
+    return runTx(run, 'The changes could not be matched to this run.', '无法将这些改动与本轮对应。');
+  }
+
+  function describeUnconfirmedCaptures(run, captures) {
+    if (captures.every(capture => capture.state === 'pending')) {
+      return runTx(run, 'Confirming which tracked changes belong to this run…', '正在确认哪些留痕改动属于本轮…');
+    }
+    const lines = captures.filter(capture => capture.state !== 'pending')
+      .map(capture => (capture.path ? capture.path + ': ' : '') + describeCaptureReason(run, capture.reason));
+    return [runTx(run, 'Accept is unavailable: Codex could not confirm which tracked changes belong to this run. Review them in Overleaf\'s Review panel.',
+      '无法在此接受：Codex 未能确认哪些留痕改动属于本轮。请在 Overleaf 的审阅面板中处理。'), ...new Set(lines)].join('\n');
+  }
+
+  // A copied run keeps no undo material; only stored write evidence shows that
+  // the original run had actions worth pointing to.
+  function copiedRunHadActions(run) {
+    const effect = run.settlement?.documentEffect || run.settlementFacts?.documentEffect;
+    if (run.changedDocument === true || ['changed', 'possibly-changed'].includes(effect)
+      || run.retryWriteback?.operations?.length || run.saveCheck?.files?.length) return true;
+    return (run.events || []).some(event => event?.kind === 'report' && (event.detailStructured?.meta || []).some(row =>
+      row?.key === 'writeResult' && /wrote [1-9]\d* items?|已写入 [1-9]\d* 项/.test(String(row.value || ''))));
+  }
+
+  // One muted note beside the actions: why they are missing (copied run,
+  // reviewed in Overleaf) or why Accept is disabled.
+  function configureActionNote(root, run, anchor) {
+    let note = root.querySelector('[data-run-action-note]');
+    let kind = '', text = '', title = '';
+    if (run.forkSnapshot === true) {
+      if (copiedRunHadActions(run)) {
+        kind = 'copied'; text = runTr(run, 'runForkActionsNote'); title = runTr(run, 'runForkActionsNoteTitle');
+      }
+    } else if (reviewedInOverleaf(run)) {
+      kind = 'reviewed'; text = runTr(run, 'runReviewedInOverleaf'); title = runTr(run, 'runReviewedInOverleafTitle');
+    } else if (!isTrackedChangeLifecycleRun(run)) {
+      const captures = unconfirmedCaptures(run);
+      if (captures.length && captures.every(capture => capture.state === 'needs_review')) {
+        kind = 'unconfirmed';
+        text = runTx(run, 'Accept unavailable — review in Overleaf', '无法在此接受，请在 Overleaf 中审阅');
+        title = describeUnconfirmedCaptures(run, captures);
+      }
+    }
+    if (!kind) {
+      if (note) note.hidden = true;
+      return;
+    }
+    if (!note) {
+      note = document.createElement('span');
+      note.className = 'run-action-note';
+      note.dataset.runActionNote = '';
+      anchor.parentElement?.insertBefore(note, anchor.nextSibling);
+    }
+    note.hidden = false;
+    note.dataset.kind = kind;
+    note.textContent = text;
+    note.title = title;
+  }
+
   // The inline confirm flow: the first click swaps Accept All for an inline
   // "Confirm accept / Cancel" pair; the accept dispatches only on Confirm.
   function wireAcceptInlineConfirm(button, runId) {
     button.addEventListener('click', event => {
       event.stopPropagation();
+      // A Review-panel decision in Overleaf replaces this card's actions.
+      requestReviewSync?.({ id: runId }, { force: true });
       const meta = button.parentElement;
       if (!meta) {
         return;
