@@ -346,6 +346,8 @@
     }
   }
 
+  let undoFileSelectSequence = 0;
+
   // Per-file undo selection (v1.8.0 C3). A destructive-confirm variant with
   // one checkbox per written file, all checked by default. Resolves with the
   // selected paths, or null on cancel. Re-undoing an already-undone file is
@@ -361,14 +363,25 @@
       const overlay = document.createElement('div');
       overlay.className = 'codex-plugin-confirm codex-undo-file-select';
       overlay.setAttribute('data-undo-file-select', '');
+      // Announced like the generic confirmation: a modal dialog named by its
+      // title and described by the task line.
+      const dialogId = `codex-undo-file-select-${++undoFileSelectSequence}`;
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
       const box = document.createElement('div');
       box.className = 'codex-plugin-confirm-card';
       const heading = document.createElement('div');
       heading.className = 'codex-plugin-confirm-title';
+      heading.id = `${dialogId}-title`;
       heading.textContent = title;
+      overlay.setAttribute('aria-labelledby', heading.id);
       const taskLine = document.createElement('div');
       taskLine.className = 'codex-plugin-confirm-body';
       taskLine.textContent = task || '';
+      if (taskLine.textContent) {
+        taskLine.id = `${dialogId}-body`;
+        overlay.setAttribute('aria-describedby', taskLine.id);
+      }
       const list = document.createElement('div');
       list.className = 'codex-undo-file-list';
       const boxes = [];

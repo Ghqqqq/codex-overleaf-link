@@ -2137,6 +2137,18 @@
 
   function isClearingHistory() { return panelMaintenance.isClearingHistory() === true; }
 
+  // A required skill catalog read can be the first native call of a run the
+  // user started. When the Native Host is missing or incompatible, that run
+  // shows the setup guidance (as codex.run would) instead of the catalog error.
+  async function explainBlockedNativeForRun(error) {
+    const gate = await nativeCompatibilityController.ensureForMethod('codex.run', { userInitiated: true }).catch(() => null);
+    if (gate && gate.ok === false) {
+      throw Object.assign(new Error(gate.response?.error?.message || error?.message || ''),
+        { code: gate.response?.error?.code || 'native_update_required', notified: true });
+    }
+    throw error;
+  }
+
   async function runTask(options = {}) {
     if (isClearingHistory()) {
       if (options.queuedInput) throw new Error('Queued input cannot start in the current session.');
@@ -2224,7 +2236,8 @@
     if (!queuedInput) await flushComposerDraft({ requireDurable: true });
     if (!antigravityRun) {
       if (!compact && !queuedInput && submittedSkillLoadingSettings.loadCodexLocalSkills !== false) {
-        const localSkills = await primeCodexLocalSkillsCatalog({ required: true, force: submittedSkillInvocation?.scope === 'codex-local' });
+        const localSkills = await primeCodexLocalSkillsCatalog({ required: true, force: submittedSkillInvocation?.scope === 'codex-local' })
+          .catch(explainBlockedNativeForRun);
         submittedEnabledLocalSkillIds = localSkills.filter(skill => Object.hasOwn(submittedLocalSkillEnabled, skill.id)
           ? submittedLocalSkillEnabled[skill.id] !== false : skill.enabled !== false).map(skill => skill.id);
       }
@@ -2234,7 +2247,7 @@
           '所选 Codex 本地技能不可用或已关闭，请选择已启用的技能后重试。'));
       }
       if (!compact && !queuedInput && submittedSkillLoadingSettings.loadCodexOverleafSkills !== false) {
-        const skills = await primeCodexOverleafSkillsCatalog({ required: true });
+        const skills = await primeCodexOverleafSkillsCatalog({ required: true }).catch(explainBlockedNativeForRun);
         submittedEnabledSkillIds = skills.map(skill => String(skill?.id || '').trim())
           .filter(id => id && Modules.SkillCatalog.isSkillEnabled(submittedSkillEnabled, id));
       }
@@ -3904,13 +3917,13 @@
   // unconditionally drops the lock entry when no controller is registered.
   // Surfaced from the completion-report when a codex_project_locked
   // failure is rendered.
-  async function forceCancelStuckTaskForCurrentProject() {
+  async function forceCancelStuckTaskForCurrentProject(options = {}) {
     const projectKey = currentRunView?.runProjectId || getCurrentProjectId() || '';
     if (!projectKey) {
       appendPlainLog(tx(
         'Could not force-release: no Overleaf project id available from the current URL.',
         '无法强制释放：当前 URL 没有可解析的 Overleaf 项目 ID。'
-      ));
+      ), 'failed');
       return { ok: false, reason: 'no_project_key' };
     }
     // The lock may belong to a healthy task in another tab; only an explicit
@@ -3924,6 +3937,13 @@
       destructive: true
     });
     if (confirmed !== true) return { ok: false, reason: 'not_confirmed' };
+    // A newer run, another blocked run or an active task may have made the
+    // card stale while the dialog was open: check again and send nothing.
+    if (typeof options.isStillEligible === 'function' && options.isStillEligible() !== true) {
+      appendPlainLog(tx('Force-release was not sent: this blocked run is no longer the latest one.',
+        '未发送强制释放：这个被阻止的任务已不是最新的任务。'), 'warning');
+      return { ok: false, reason: 'stale' };
+    }
     const response = await sendBackgroundNative({
       method: 'codex.cancel',
       params: {
@@ -3931,8 +3951,9 @@
         force: true
       }
     });
-    appendPlainLog(Modules.RunRecoveryActions.formatForceCancelOutcome(response, tx));
-    if (response?.ok !== true && response?.error?.message) appendPlainLog(localizeVisibleReason(response.error.message));
+    appendPlainLog(Modules.RunRecoveryActions.formatForceCancelOutcome(response, tx),
+      Modules.RunRecoveryActions.forceCancelOutcomeStatus?.(response) || (response?.ok === true ? 'info' : 'failed'));
+    if (response?.ok !== true && response?.error?.message) appendPlainLog(localizeVisibleReason(response.error.message), 'failed');
     return response;
   }
 
@@ -4164,7 +4185,7 @@
     }
     if (params.chatQuotes?.length && compatibilityGate.compatibility?.native?.capabilities?.chatQuotes !== true) {
       return { ok: false, error: { code: 'codex_chat_quotes_unsupported',
-        message: 'This Native host does not support quoted conversation excerpts. Update Codex Overleaf Link and try again.' } };
+        message: 'This Native host does not support quoted session excerpts. Update Codex Overleaf Link and try again.' } };
     }
     if (owner?.nativeRequestId) {
       owner.retryUnverified = !await activeTurnControl.prepareRetry().catch(() => false);
@@ -7835,6 +7856,8 @@
       executionSnapshot: record.executionSnapshot, startedAt: Date.now(), queueItemId,
       nativeRequestId: '', activeTurn: null
     };
+    // A new run supersedes the blocked run this page last saw (Force-release).
+    Modules.RunRecoveryActions.clearLiveBlockedRun?.();
     updateSessionById(sessionId, {
       runs: runController.replaceRunForRetry(active?.runs, replaceRunId, record),
       ...titlePatch
@@ -8092,7 +8115,10 @@
         ? upsertRunStreamRecordEvent(record, event)
         : event;
       if (event.kind !== 'stream') {
-        record.events = [...(record.events || []), event].slice(-MAX_RUN_EVENTS);
+        const events = [...(record.events || []), event];
+        // The run card says earlier steps were trimmed only when some were.
+        if (events.length > MAX_RUN_EVENTS) record.eventsTrimmed = true;
+        record.events = events.slice(-MAX_RUN_EVENTS);
       }
       scheduleRunStateSave(event.kind);
     }
@@ -8211,6 +8237,7 @@
     };
     delete next.appendText;
     delete next.replaceText;
+    if (events.length + 1 > MAX_RUN_EVENTS) record.eventsTrimmed = true;
     record.events = [...events, next].slice(-MAX_RUN_EVENTS);
     return next;
   }

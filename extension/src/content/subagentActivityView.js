@@ -52,7 +52,7 @@
       close();
       const shell = make('section', 'codex-subagent-view');
       shell.setAttribute('role', 'region');
-      shell.setAttribute('aria-label', tx('Subagent conversation', '子代理对话'));
+      shell.setAttribute('aria-label', tx('Subagent session', '子代理会话'));
       const header = make('header', 'codex-subagent-view-head');
       const back = make('button', 'codex-subagent-back');
       back.type = 'button'; withGlyph(back, 'chevronLeft', tx('Back to main task', '返回主任务'));
@@ -79,7 +79,7 @@
       bottom.addEventListener('click', () => { body.scrollTop = body.scrollHeight; });
       body.append(title, meta, assignment, events, empty, limit);
       const footer = make('footer', 'codex-subagent-footer');
-      footer.textContent = tx('Continue the conversation in the main task.', '后续对话在主任务中继续。');
+      footer.textContent = tx('Continue the session in the main task.', '后续会话在主任务中继续。');
       shell.append(header, parent, siblings, body, bottom, footer);
       const log = panel.querySelector('[data-log]');
       const inert = Array.from(panel.children).map(node => [node, node.inert]);
@@ -137,7 +137,7 @@
         row.activity.textContent = latest(agent) || statusLabel(status);
         row.activity.title = row.activity.textContent;
         row.status.textContent = statusLabel(status); row.time.textContent = elapsed(agent, card.run);
-        row.el.setAttribute('aria-label', row.name.textContent + ', ' + statusLabel(status) + ', ' + tx('Open conversation', '查看子对话'));
+        row.el.setAttribute('aria-label', row.name.textContent + ', ' + statusLabel(status) + ', ' + tx('Open session', '查看子会话'));
       }
       for (const [key, row] of group.cache) if (!keep.has(key)) { row.el.remove(); group.cache.delete(key); }
       if (viewer?.card.id === card.id) renderViewer(card);
@@ -153,8 +153,8 @@
         viewer.renderError = true;
         viewer.rows.clear(); viewer.events.replaceChildren();
         viewer.empty.hidden = false;
-        viewer.empty.textContent = tx('Unable to display this subagent conversation. Return to the main task and reopen it.',
-          '暂时无法显示子代理对话，请返回主任务后重新打开。');
+        viewer.empty.textContent = tx('Unable to display this subagent session. Return to the main task and reopen it.',
+          '暂时无法显示子代理会话，请返回主任务后重新打开。');
       }
     }
     function renderViewerContent(card) {

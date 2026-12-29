@@ -3674,7 +3674,7 @@
 #codex-overleaf-panel :is(.codex-session-menu-list, .codex-session-menu-item, .codex-session-menu-empty)[hidden] { display: none; }
 #codex-overleaf-panel .codex-session-menu-item:hover { background: var(--tl-hover); }
 #codex-overleaf-panel .codex-session-menu-switch { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 0; padding: 5px 8px; border: 0; background: transparent; text-align: left; }
-#codex-overleaf-panel .codex-session-menu-item-delete { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: inline-grid; place-items: center; width: 22px; height: 22px; margin: 0; padding: 0; border: 0; border-radius: var(--tl-r-sm, 4px); background: transparent; color: var(--tl-fg-3); opacity: 0; pointer-events: none; }
+#codex-overleaf-panel .codex-session-menu-item-delete { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); display: inline-grid; place-items: center; width: 24px; height: 24px; margin: 0; padding: 0; border: 0; border-radius: var(--tl-r-sm, 4px); background: transparent; color: var(--tl-fg-3); opacity: 0; pointer-events: none; }
 #codex-overleaf-panel .codex-session-menu-item-delete .codex-glyph { width: 14px; height: 14px; }
 /* Icon-only action: its empty label would form a second grid row and lift the glyph. */
 #codex-overleaf-panel .codex-session-menu-item-delete > span { display: none; }
@@ -6292,7 +6292,7 @@
 #codex-overleaf-panel .codex-pending-steer { display: inline-flex; align-items: center; gap: 4px; min-height: 22px; height: auto; padding: 0 8px; border: 1px solid var(--tl-border-strong); border-radius: 999px; background: var(--tl-surface-1); box-shadow: none; color: var(--tl-accent); font-size: var(--tl-text-xs, 11px); font-weight: 560; white-space: nowrap; cursor: pointer; transition: border-color var(--tl-m-fast), background var(--tl-m-fast); }
 #codex-overleaf-panel .codex-pending-steer:hover:not(:disabled) { border-color: var(--tl-accent); background: var(--tl-surface-0); }
 #codex-overleaf-panel .codex-pending-steer:disabled { color: var(--tl-fg-4); cursor: not-allowed; }
-#codex-overleaf-panel .codex-pending-input-remove { display: inline-grid; place-items: center; width: 22px; min-width: 22px; height: 22px; min-height: 22px; padding: 0; border: 0; border-radius: 5px; background: transparent; box-shadow: none; color: var(--tl-fg-4); opacity: 0; cursor: pointer; transition: opacity var(--tl-m-fast); }
+#codex-overleaf-panel .codex-pending-input-remove { display: inline-grid; place-items: center; width: 24px; min-width: 24px; height: 24px; min-height: 24px; margin: -1px; padding: 0; border: 0; border-radius: 5px; background: transparent; box-shadow: none; color: var(--tl-fg-4); opacity: 0; cursor: pointer; transition: opacity var(--tl-m-fast); }
 #codex-overleaf-panel .codex-pending-input:hover .codex-pending-input-remove,
 #codex-overleaf-panel .codex-pending-input:focus-within .codex-pending-input-remove,
 #codex-overleaf-panel .codex-pending-input-remove:focus-visible { opacity: 1; }

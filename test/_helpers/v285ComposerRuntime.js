@@ -251,7 +251,9 @@ async function bootComposer(options = {}) {
     RunTimelineView: { create(deps) { callbacks.timeline = deps; return inert; } },
     ActiveTurnControl: { create: () => withInert({ bindBrowserRun: () => new Promise(() => {}), release() {} }) },
     WritebackIntent: withInert({ normalize: value => value || null, normalizeSaveCheck: () => null,
-      partitionRetry: () => ({ operations: [], baseFiles: [], withheld: [] }) })
+      partitionRetry: () => ({ operations: [], baseFiles: [], withheld: [] }) }),
+    // options.modules({ panel, withInert }) may replace modules for one test.
+    ...(options.modules?.({ panel, withInert }) || {})
   });
 
   class FakeMutationObserver {
@@ -283,7 +285,7 @@ async function bootComposer(options = {}) {
   assert.ok(callbacks.composer, 'the composer is mounted');
 
   const harness = {
-    task, menu, skillChip, styleChip, styleSettings, callbacks, native, observers, styleNotices, submits,
+    panel, task, menu, skillChip, styleChip, styleSettings, callbacks, native, observers, styleNotices, submits,
     getState: () => callbacks.sessions.getState(),
     setWritingStyle(value) { writingStyle = value; },
     async type(value, caret = value.length) {
