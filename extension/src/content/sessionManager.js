@@ -301,6 +301,12 @@
   // Fork gate: same cap and dialog as a new session. Never evicts the source.
   async function ensureSessionRoom(options = {}) {
     if (countDisplayableSessions() < SESSION_LIMIT) return true;
+    // Another session change (such as an open session-limit dialog) holds the
+    // transition: there is no room, and the user learns why the fork stopped.
+    if (transitionToken) {
+      showPluginToast(tr('forkRunSessionBusy'), { status: 'warning', key: 'session-fork-busy' });
+      return false;
+    }
     const room = await withSessionTransition(scope => makeRoomForSession(scope, options));
     await clearEvictedHistory(room);
     return room?.ready === true;
@@ -382,7 +388,8 @@
     // Set for a session deleted to make room: the version its dialog named.
     const { version } = options;
     try {
-      if (version?.error) throw version.error;
+      // The dialog's version could not be read: refuse, and nothing was sent.
+      if (version?.error) throw Object.assign(new Error('Session version unavailable.'), { code: 'session_version_unverified' });
       if (version && (version.createdAt !== createdAt || version.updatedAt !== updatedAt
         || version.task !== task || version.threadId !== threadId)) throw changed();
       let expectedRevision;
@@ -436,7 +443,8 @@
     } catch (error) {
       // Uncertain outcomes stay until dismissed; refusals that need no action
       // expire. One key per session, so a retry's result replaces this one.
-      const uncertain = committed || !['shared_session_conflict', 'history_clear_busy'].includes(error?.code);
+      const unverified = error?.code === 'session_version_unverified';
+      const uncertain = committed || !['shared_session_conflict', 'history_clear_busy', 'session_version_unverified'].includes(error?.code);
       const message = committed
         ? tx('The saved session was deleted, but this page changed. Its local content was kept.',
           '已删除存储的会话，但当前页面已发生变化，已保留页面中的内容。')
@@ -449,9 +457,12 @@
               '确认期间项目或账号已切换，会话未被删除。'))
           : error?.code === 'history_clear_busy'
             ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
-            : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
+            : unverified
+              ? tx('Could not check this session before deleting. Nothing was deleted. Try again.', '删除前无法确认该会话的状态，未删除任何内容。请重试。')
+              : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
       showPluginToast(message, { status: 'warning', sticky: uncertain, key: toastKey });
-      if (!uncertain && inScope()) options.onSkipped?.();
+      // An unverified session stops the cleanup, as before: only a changed or busy one is skipped.
+      if (!uncertain && !unverified && inScope()) options.onSkipped?.();
       return;
     }
 

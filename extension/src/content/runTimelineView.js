@@ -1158,7 +1158,10 @@
     button.hidden = !available || cardActions.length > 0;
     if (button.hidden) return;
     button.disabled = running;
-    button.title = count ? tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`)
+    // The same count as the labelled Retry sync: only the edits the retry will send.
+    const edits = count ? RunRecoveryActions.retrySyncEditCount?.(run) ?? count : 0;
+    button.title = count
+      ? (edits ? tx(`Retry sync (${edits} edit${edits === 1 ? '' : 's'})`, `重试同步（${edits} 处修改）`) : tx('Retry sync', '重试同步'))
       : tx('Check save status', '检查保存状态');
     button.setAttribute('aria-label', button.title);
     button.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 7A7 7 0 0 0 4 5L2 7m0-4v4h4M3.5 13A7 7 0 0 0 16 15l2-2m0 4v-4h-4"/></svg>';
