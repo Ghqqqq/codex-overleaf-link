@@ -608,7 +608,7 @@
         return { title: utx(`${target} is ready to install`, `${target} 准备安装`), link: version, detail: installsWhenIdle };
       case 'waiting_for_idle':
         return { title: utx(`${target} is waiting to install`, `${target} 等待安装`), link: version,
-          detail: formatBlocker(state.blocker), note: installsWhenIdle };
+          detail: reloadBlockers || formatBlocker(state.blocker), note: installsWhenIdle };
       case 'applying':
         return { title: utx(`Installing ${target}`, `正在安装 ${target}`), link: version,
           detail: utx('Installing the extension and Native Host. Saved, idle Overleaf tabs refresh next.', '正在安装扩展和 Native Host，随后会刷新已保存且空闲的 Overleaf 标签页。') };
@@ -665,6 +665,8 @@
   function formatBlocker(blocker) {
     const labels = {
       unsaved: utx('Overleaf has not confirmed that this document is saved.', 'Overleaf 尚未确认当前文档已保存。'),
+      unsaved_answer: utx('Copy the unsaved answer in the affected Overleaf tab. Then select “I\'ve copied it” in the warning or close that tab.',
+        '请在相应的 Overleaf 标签页中复制未保存的回答，然后点击警告中的“我已复制”或关闭该标签页。'),
       active_run: utx('A Codex task is still running.', 'Codex 任务仍在运行。'),
       run: utx('A Codex task is still running in an Overleaf tab.', '某个 Overleaf 标签页中的 Codex 任务仍在运行。'),
       cancelling: utx('Cancellation is still settling.', '取消操作仍在收尾。'),

@@ -1,0 +1,328 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { createHash, webcrypto: crypto } = require('node:crypto');
+const fs = require('node:fs');
+const test = require('node:test');
+const vm = require('node:vm');
+const { createNetwork, event } = require('./_helpers/sharedSessionServiceHarness');
+const { createDom } = require('./_helpers/v285FixbRuntime');
+const manifest = require('../extension/manifest.json');
+const Compatibility = require('../extension/src/shared/compatibility');
+const source = file => fs.readFileSync(require.resolve('../extension/' + file), 'utf8');
+const bundle = new vm.Script(source('src/content/generated/content.bundle.js'));
+const projectId = '0123456789abcdef01234567';
+const url = 'https://www.overleaf.com/project/' + projectId;
+const email = 'test@example.org';
+const accountScopeId = createHash('sha256').update(email).digest('hex').slice(0, 16);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function until(predicate, message) {
+  const deadline = Date.now() + 5000;
+  while (!predicate()) {
+    if (Date.now() >= deadline) assert.fail(message);
+    await tick();
+  }
+}
+
+// Stable composer controls and toast buttons for the actual content bundle.
+// Supply the read-only page RPCs independently of answer persistence.
+function page() {
+  const controls = new Map(), document = {};
+  function control(selector) {
+    if (selector === '[data-writing-style-settings]') return null;
+    if (!controls.has(selector)) controls.set(selector, element('div'));
+    return controls.get(selector);
+  }
+  function element(tag) {
+    const events = new Map();
+    const node = {
+      ownerDocument: document, tagName: tag.toUpperCase(), dataset: {}, style: { setProperty() {}, removeProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains: key => node.className?.split(' ').includes(key) },
+      value: '', hidden: true, textContent: '', children: [], options: [], isConnected: true,
+      setAttribute() {}, removeAttribute() {}, getAttribute: () => null, matches: () => false,
+      querySelector: control, querySelectorAll: () => [], closest: () => null, contains: () => false,
+      append(...nodes) {
+        for (const item of nodes) if (item?.tagName) {
+          item.remove(); item.parentElement = this; this.children.push(item); item.onload?.();
+        }
+      },
+      get firstChild() { return this.children[0]; }, get firstElementChild() { return this.children[0]; },
+      get lastChild() { return this.children.at(-1); },
+      appendChild(item) { this.append(item); return item; }, cloneNode: () => element(tag),
+      prepend() {}, after() {}, before() {}, insertBefore() {}, focus() {}, select() {}, replaceWith() {},
+      replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+      remove() {
+        if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(item => item !== this);
+        this.parentElement = null;
+      },
+      getBoundingClientRect: () => ({ width: 380, height: 40, top: 0, bottom: 40 }),
+      addEventListener(type, fn) { if (!events.has(type)) events.set(type, event()); events.get(type).addListener(fn); },
+      removeEventListener(type, fn) { events.get(type)?.removeListener(fn); },
+      emit(type, fields = {}) { events.get(type)?.emit({ type, target: this, preventDefault() {}, ...fields }); }
+    };
+    return node;
+  }
+  Object.assign(document, element('document'), {
+    compatMode: 'CSS1Compat', dispatchEvent() {}, documentElement: element('html'), body: element('body'),
+    createElement: element, createElementNS: (_, tag) => element(tag), createTextNode: text => ({ textContent: text }),
+    createDocumentFragment: () => element('fragment'), getElementById: () => null,
+    querySelector: selector => selector.includes('ol-user-email') ? { getAttribute: () => email } : null
+  });
+  const window = { ...element('window'), document, location: new URL(url), innerWidth: 1200, navigator: {},
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {}, history: { pushState() {}, replaceState() {} },
+    postMessage({ id, method }) {
+      const result = method === 'waitForSaveState' ? { ok: true, state: 'verified_saved' }
+        : method !== 'getProjectSnapshot' ? { ok: true } : { ok: true, id: projectId, files: [{
+          path: 'main.tex', kind: 'text', source: 'overleaf-zip', content: 'A short example. '.repeat(20)
+        }], capabilities: { fullProjectSnapshot: true } };
+      queueMicrotask(() => window.emit('message', { source: window.window, origin: window.location.origin,
+        data: { source: 'codex-overleaf/page', id, result, pageBridgeVersion: manifest.version,
+          pageBridgeRevision: window.CodexOverleafPageRpcContract.REVISION } }));
+    }
+  };
+  document.defaultView = window;
+  return window;
+}
+
+function siteDb() {
+  function request(result) {
+    const req = { result };
+    queueMicrotask(() => req.onsuccess?.({ target: req }));
+    return req;
+  }
+  return { open: () => request({ transaction() {
+    const tx = { objectStore: () => ({ get: () => request(), put: record => request(record.id) }) };
+    setImmediate(() => tx.oncomplete?.());
+    return tx;
+  } }) };
+}
+
+// The worker writes real terminal journals to the in-memory session store.
+// Inject a conflict at the shared put boundary and a separate storage failure.
+async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer' } = {}) {
+  const { db, chromeApi, local } = createNetwork();
+  db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
+  local.codexOverleafPrefs = { loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
+  const session = {}, timers = new Map(), onMessage = event();
+  let run, retained, released, historyRead, finishing = false, failedWrites = 0, now = Date.now();
+  const native = { onMessage: event(), onDisconnect: event(), postMessage(request) {
+    if (request.method === 'codex.run') { run = request; return; }
+    const result = request.method === 'bridge.ping' ? { version: manifest.version,
+      protocolVersion: Compatibility.EXTENSION_PROTOCOL_VERSION,
+      capabilities: Object.fromEntries(Compatibility.REQUIRED_CAPABILITIES.map(key => [key, true])) } : {};
+    queueMicrotask(() => native.onMessage.emit({ id: request.id, ok: true, result }));
+  } };
+  const storage = { ...chromeApi.storage, session: {
+    async get(keys) {
+      return structuredClone(keys == null ? session : Object.fromEntries([keys].flat().map(k => [k, session[k]])));
+    },
+    async set(patch) {
+      if (failJournal && Object.values(patch).some(item => item.terminal)) {
+        failedWrites++;
+        throw new Error('Quota exceeded');
+      }
+      Object.assign(session, structuredClone(patch));
+    },
+    async remove(key) { delete session[key]; }
+  } };
+  const extension = 'chrome-extension://' + chromeApi.runtime.id + '/';
+  const runtime = { id: chromeApi.runtime.id, getManifest: () => manifest, getURL: file => extension + file,
+    onMessage: event(), onConnect: event(), connectNative: () => native };
+  const sender = { id: runtime.id, tab: { id: 1, url }, url, frameId: 0, documentId: crypto.randomUUID() };
+  const globals = { crypto, console, URL, Event, TextEncoder, TextDecoder, Blob, AbortController, structuredClone,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {} };
+  const chrome = { storage, runtime, tabs: { onRemoved: event(), onUpdated: event(), query: async () => [sender.tab],
+    sendMessage: (_id, message) => new Promise(resolve => { onMessage.emit(message, { id: runtime.id }, resolve); resolve(); }) } };
+  const worker = vm.createContext({ ...globals, chrome, indexedDB: db.indexedDB, IDBKeyRange: db.ranges,
+    importScripts: file => vm.runInContext(source('src/' + file.replace(extension + 'src/', '')), worker) });
+  vm.runInContext(source('src/background.js'), worker);
+  const tab = { ...runtime, onMessage,
+    connect({ name }) {
+      const client = { name, onMessage: event(), onDisconnect: event() };
+      const server = { ...client, sender, onMessage: event() };
+      client.postMessage = value => queueMicrotask(() => {
+        server.onMessage.emit(structuredClone(value));
+        if (value.type === 'release') released = value.requestId;
+      });
+      server.postMessage = value => queueMicrotask(() => {
+        if (value.type === 'retained') retained = value;
+        client.onMessage.emit(structuredClone(value));
+      });
+      client.disconnect = server.disconnect = () => client.onDisconnect.emit();
+      runtime.onConnect.emit(server);
+      return client;
+    },
+    sendMessage(message) {
+      if (finishing && conflict && ['put', 'put-compressed'].includes(message.method)) {
+        return Promise.resolve({ ok: false, error: { code: 'shared_session_conflict', message: 'Concurrent save' } });
+      }
+      if (holdHistory && retained?.ok && message.method === 'get' && !message.lockToken) {
+        historyRead = true;
+        return new Promise(() => {});
+      }
+      return new Promise(resolve => runtime.onMessage.emit(structuredClone(message), sender, resolve));
+    }
+  };
+  const window = page();
+  const context = vm.createContext(Object.assign(window, globals, { indexedDB: siteDb(), chrome: { storage, runtime: tab },
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn; }, clearTimeout(fn) { timers.delete(fn); } }));
+  window.window = vm.runInContext('globalThis', context);
+  bundle.runInContext(context);
+  await until(() => window.__codexOverleafLifecycle.getActiveProjectId() === projectId, 'Project not loaded');
+  const task = window.querySelector('[data-task]');
+  task.value = 'Explain the example';
+  task.emit('input');
+  window.querySelector('[data-composer-form]').emit('submit');
+  await until(() => run, 'Native request missing');
+  const record = () => db.peek('sessions', [accountScopeId, run.params.clientSessionId])?.record.runs
+    .find(item => item.id === run.params.clientRunId);
+  const toasts = () => window.querySelector('[data-toast-region]').children;
+  const probe = () => new Promise(resolve => onMessage.emit({ type: 'codex-overleaf/update-idle-probe' }, { id: runtime.id }, resolve));
+  const fireTimers = ms => {
+    for (const [fn, delay] of [...timers]) if (delay <= ms) { timers.delete(fn); fn(); }
+  };
+  fireTimers(200);
+  await until(() => record()?.nativeRequestId === run.id, 'Missing running snapshot');
+  finishing = true;
+  native.onMessage.emit({ id: run.id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
+  await until(() => released === run.id && (!conflict || retained), 'Run did not settle');
+  await tick();
+  if (failJournal) assert.ok(failedWrites > 0 && !retained.ok);
+  if (holdHistory) await until(() => historyRead, 'Missing history check');
+  else if (conflict) await until(() => toasts().some(item => item.dataset.status === 'failed'), 'Terminal warning missing');
+  now += 31000;
+  return {
+    record, toasts, probe, retained, fireTimers, session,
+    async stableProbe() { await probe(); now += 4000; return probe(); },
+    async retrySave() {
+      conflict = false;
+      task.value = 'Next question';
+      task.emit('input');
+      task.emit('change');
+      await until(() => record()?.status === 'completed' && !toasts().some(item => item.dataset.status === 'failed'), 'Save retry failed');
+    }
+  };
+}
+
+test('a failed terminal save and failed replay write block Managed reload until the warning is acknowledged', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true });
+  assert.equal(h.record().events.filter(event => event.kind === 'report').length, 0);
+  const result = await h.stableProbe();
+  assert.equal(result.saved, true);
+  assert.ok(result.blockers.includes('unsaved_answer'));
+  assert.equal(result.idle, false);
+  const coordinator = {};
+  vm.runInNewContext(source('bootstrap/updateStatus'), coordinator);
+  const blockers = coordinator.CodexOverleafUpdateStatus.collectBlockers([result], { ok: true, result: { idle: true } });
+  assert.ok(blockers.includes('unsaved_answer'));
+  // An ordinary close can hide the toast, but the next probe must still offer the action.
+  h.toasts().find(item => item.dataset.status === 'failed').children.find(item => item.className === 'codex-toast-close').emit('click');
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  const action = h.toasts().flatMap(item => item.children).flatMap(item => item.children)
+    .find(item => item.className === 'codex-toast-action');
+  assert.ok(action);
+  action.emit('click');
+  const after = await h.probe();
+  assert.ok(!after.blockers.includes('unsaved_answer'));
+  assert.equal(after.idle, false, 'the editor save must become stable again');
+  assert.equal((await h.stableProbe()).idle, true);
+});
+
+test('a later verified save of the same answer releases the update without a click', async () => {
+  const h = await runAnswer({ conflict: true, failJournal: true });
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  await h.retrySave();
+  assert.equal((await h.stableProbe()).idle, true);
+});
+
+test('a truncated terminal answer blocks reload even with a successful history write', async () => {
+  const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
+  assert.ok(h.record().events.some(event => event.detailStructured?.conclusion?.length === 131072));
+  const result = await h.stableProbe();
+  assert.ok(result.blockers.includes('unsaved_answer'));
+  assert.equal(result.idle, false);
+});
+
+test('saved and replay-recoverable answers both allow updates after the stability interval', async () => {
+  const saved = await runAnswer();
+  assert.ok(saved.record().events.some(event => event.detailStructured?.conclusion === 'Full answer'));
+  assert.equal((await saved.stableProbe()).idle, true);
+  const replay = await runAnswer({ conflict: true });
+  assert.equal(replay.retained.ok, true);
+  assert.equal((await replay.stableProbe()).idle, true);
+});
+
+test('a retained journal cannot allow reload while the history check is pending or timed out', async () => {
+  const h = await runAnswer({ conflict: true, holdHistory: true });
+  assert.equal(h.retained.ok, true);
+  assert.equal((await h.stableProbe()).idle, false);
+  h.fireTimers(1500);
+  await tick();
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+});
+
+test('eviction of a previously retained answer in this tab blocks a later update', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal((await h.stableProbe()).idle, true);
+  for (let i = 0; i < 16; i++) {
+    h.session['codex-overleaf:run-journal:' + i] = {
+      accountScopeId, projectKey: projectId, sessionId: 'other', clientRunId: 'other-' + i, requestId: String(i),
+      createdAt: '2099-01-01T00:00:00.000Z', ownerLost: true, pendingRecovery: true, terminal: true, events: []
+    };
+  }
+  h.fireTimers(900);
+  await until(() => h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'), 'Missing eviction notice');
+  await tick();
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+});
+
+async function updateCopy(locale) {
+  const { document, Element } = createDom();
+  document.createElement = tag => Object.assign(new Element(tag), { style: {} });
+  const panel = document.createElement('div');
+  for (const name of ['update-settings-summary', 'update-settings-state', 'check-updates']) {
+    const item = document.createElement('div');
+    item.setAttribute('data-' + name, '');
+    panel.append(item);
+  }
+  // A different tab may have supplied the first blocker.
+  const view = { showPanel: true, state: { state: 'waiting_for_idle', latestVersion: '9.0.0',
+    blocker: 'run', blockers: ['run', 'unsaved_answer'] } };
+  const chrome = {
+    runtime: { id: 'fixture', getURL: path => 'chrome-extension://fixture/' + path, onMessage: event(),
+      getManifest: () => ({ version: manifest.version, background: { service_worker: 'bootstrap/background.js' } }),
+      sendMessage: async ({ type }) => type.endsWith('consent-update-get-state') ? { ok: true, result: view } : { ok: false } },
+    storage: { local: { get: async () => ({ codexOverleafPrefs: { locale } }) } },
+    tabs: { query: async () => [{ id: 1, url }], sendMessage: async () => ({ launcherVisible: true }) }
+  };
+  const context = vm.createContext({ document, chrome, URL, crypto, navigator: {}, setTimeout, clearTimeout });
+  context.window = context;
+  for (const name of ['content/moduleRegistryKernel', 'shared/managedUpdateProjection', 'shared/compatibility', 'content/updateNotice']) {
+    vm.runInContext(source('src/' + name), context);
+  }
+  context.CodexOverleafUpdateNotice.mount(panel, { getLocale: () => locale });
+  const elements = new Map();
+  document.getElementById = id => {
+    if (!elements.has(id)) elements.set(id, document.createElement('div'));
+    return elements.get(id);
+  };
+  document.getElementById('native-install').insertAdjacentElement = (_, row) => document.body.append(row);
+  vm.runInContext(source('src/popup'), context);
+  await tick();
+  return {
+    notice: panel.querySelector('.codex-update-notice-detail').textContent,
+    settings: panel.querySelector('[data-update-settings-state]').textContent,
+    popup: document.body.querySelector('[data-popup-update]').textContent
+  };
+}
+
+test('the panel, Settings and popup explain how to release an unsaved answer blocker in both languages', async () => {
+  for (const locale of ['en', 'zh']) {
+    const guidance = locale === 'en' ? /copy .*unsaved answer.*copied.*close .*tab/i : /复制.*未保存的回答.*已复制.*关闭.*标签页/;
+    for (const [surface, text] of Object.entries(await updateCopy(locale))) {
+      assert.match(text, guidance, surface + ' ' + locale);
+    }
+  }
+});

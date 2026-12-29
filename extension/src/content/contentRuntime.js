@@ -1184,12 +1184,16 @@
     tr,
     tx
   });
+  const pendingTerminalSaves = new Map();
+  const unsavedAnswerNotices = new Map();
   const updateIdleClient = Modules.UpdateIdle?.create({
     document,
     getBusyState: () => ({
       run: Boolean(currentRunView) || runSubmissionPending || Boolean(state?.sessions?.some(session => session.pendingInputs?.some(item => item.status === 'claimed'))),
       cancelling: runCancellationRequested,
-      storage: saveStateInFlight || Boolean(saveStateTimer) || Boolean(pendingDraftSave),
+      storage: saveStateInFlight || Boolean(saveStateTimer) || Boolean(pendingDraftSave)
+        || Array.from(pendingTerminalSaves.values()).some(item => item.recovery === 'checking'),
+      unsaved_answer: hasUnsavedAnswer(),
       reviewAction: trackedChangeInFlight.size > 0 || runReviewController?.hasActiveReview?.(),
       dialog: Boolean(pluginConfirmController?.isOpen())
     }),
@@ -3210,19 +3214,17 @@
       } else if (saveError) Promise.resolve(receipt).then(async retained => {
         const recoverable = retained && !settledView.retryUnverified;
         const conflict = recoverable && saveError.code === 'shared_session_conflict';
-        // Bounded: an unanswered shared read must not hold back the notice; null
-        // falls back to the conservative copy-before-closing message.
-        let readTimer;
-        const stored = conflict && await Promise.race([
-          Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }).catch(() => null),
-          new Promise(resolve => { readTimer = setTimeout(() => resolve(null), 1500); })
-        ]).finally(() => clearTimeout(readTimer));
-        if (pendingTerminalSaves.has(settlement.requestId) && settledView.runProjectId === getCurrentProjectId()
+        const stored = conflict && await boundedRecoveryRead(Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }));
+        const pending = pendingTerminalSaves.get(settlement.requestId);
+        if (!pending) return; // A matching save already superseded the receipt.
+        const uncertain = conflict && (!stored || (stored.runs?.length >= 20 && !stored.runs.some(run => run.id === settledView.recordId)));
+        pending.recovery = recoverable && !uncertain ? 'retained' : 'unavailable';
+        if (settledView.runProjectId === getCurrentProjectId()
           && settledView.runAccountScopeId === cachedAccountScopeId) {
-          if (conflict && (!stored || (stored.runs?.length >= 20 && !stored.runs.some(run => run.id === settledView.recordId)))) {
-            showPluginToast(tx('This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
-              '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'),
-            { status: 'failed', sticky: true, key: 'bgsw-save-conflict:' + settledView.recordId });
+          if (uncertain) {
+            showUnsavedAnswer('bgsw-save-conflict:' + settledView.recordId, tx(
+              'This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
+              '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'));
           } else showRunSaveNotice(settledView, saveError, true, recoverable);
         }
       });
@@ -3237,40 +3239,87 @@
     }
   }
 
-  const pendingTerminalSaves = new Map();
+  // A missing receipt or an unanswered inventory read cannot establish recovery.
+  async function boundedRecoveryRead(read) {
+    let timer;
+    try {
+      return await Promise.race([read, new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })]);
+    } catch (_error) { return null; }
+    finally { clearTimeout(timer); }
+  }
+
+  function showUnsavedAnswer(key, text) {
+    unsavedAnswerNotices.set(key, text);
+    // Acknowledging a copy permits reload, but does not acknowledge the journal.
+    showPluginToast(text, { status: 'failed', sticky: true, key, action: {
+      label: tx("I've copied it", '我已复制'),
+      onClick: () => unsavedAnswerNotices.delete(key)
+    } });
+  }
+
+  function hasUnsavedAnswer() {
+    if (!unsavedAnswerNotices.size) return false;
+    // Closing a toast or making room for another one is not evidence of a copy.
+    // Keep an acknowledgement available when an update checks this tab again.
+    const region = getToastRegions().active;
+    if (region && !findToast([region], item => unsavedAnswerNotices.has(item.dataset.toastKey))) {
+      const [key, text] = unsavedAnswerNotices.entries().next().value;
+      showUnsavedAnswer(key, text);
+    }
+    return true;
+  }
+
   function dismissRunSaveNotice(runId) {
     showPluginToast('', { key: 'bgsw-save-conflict:' + runId, dismiss: true });
   }
 
-  function showJournalEviction(account, project) {
+  async function showJournalEviction(account, project) {
     if (account !== cachedAccountScopeId || project !== getCurrentProjectId()) return;
     showPluginToast(tx('Recovery storage was full. The oldest unsaved answers can no longer be recovered. Copy any answers still visible.',
       '恢复空间已满，最早未保存的回答已无法恢复。请复制仍然可见的回答。'),
     { status: 'failed', sticky: true, key: 'bgsw-journal-evicted' });
+    // The eviction count alone cannot tell which tab lost a retained answer.
+    const candidates = Array.from(pendingTerminalSaves).filter(([, pending]) => pending.recovery === 'retained'
+      && pending.accountScopeId === account && pending.projectId === project);
+    if (!candidates.length) return;
+    for (const [, pending] of candidates) pending.recovery = 'checking';
+    const journals = await boundedRecoveryRead(activeTurnControl.listJournals(project, account));
+    for (const [requestId, pending] of candidates) {
+      if (pendingTerminalSaves.get(requestId) !== pending) continue;
+      const retained = journals?.some(item => item.requestId === requestId && item.sessionId === pending.sessionId
+        && item.clientRunId === pending.runId && item.pendingRecovery);
+      pending.recovery = retained ? 'retained' : 'unavailable';
+      if (!retained && account === cachedAccountScopeId && project === getCurrentProjectId()) {
+        showRunSaveNotice({ recordId: pending.runId }, null, true);
+      }
+    }
   }
 
   function showTruncatedAnswer(runId, reloaded = false) {
-    showPluginToast(reloaded ? tx('Only part of this answer could be recovered because it exceeded the history limit.',
-      '这条回答超过历史记录长度限制，只能恢复部分内容。') : tx(
+    const key = 'bgsw-truncated:' + runId;
+    if (!reloaded) return showUnsavedAnswer(key, tx(
       'This answer exceeds the history limit. Copy the full answer before closing this tab.',
-      '这条回答超过历史记录长度限制，请在关闭本标签页前复制完整回答。'),
-    { status: 'failed', sticky: true, key: 'bgsw-truncated:' + runId });
+      '这条回答超过历史记录长度限制，请在关闭本标签页前复制完整回答。'));
+    if (!unsavedAnswerNotices.has(key)) showPluginToast(tx(
+      'Only part of this answer could be recovered because it exceeded the history limit.',
+      '这条回答超过历史记录长度限制，只能恢复部分内容。'), { status: 'failed', sticky: true, key });
   }
 
   function showRunSaveNotice(owner, error, terminal = false, retained = false) {
-    const text = terminal && !retained ? tx(
+    const key = 'bgsw-save-conflict:' + owner.recordId;
+    if (terminal && !retained) return showUnsavedAnswer(key, tx(
       'This answer could not be saved. Reload recovery is unavailable. Copy the answer before closing this tab.',
-      '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。')
-      : terminal && error.code === 'shared_session_conflict' ? tr('terminalSaveConflict')
+      '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。'));
+    const text = terminal && error.code === 'shared_session_conflict' ? tr('terminalSaveConflict')
       : tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`);
-    showPluginToast(text, { status: terminal ? 'failed' : 'warning', sticky: true, key: 'bgsw-save-conflict:' + owner.recordId });
+    showPluginToast(text, { status: terminal ? 'failed' : 'warning', sticky: true, key });
   }
 
   function retainFailedTerminalSave(owner, record) {
     if (owner.answerTruncated) return;
     const report = record?.events?.findLast(event => event.kind === 'report');
     pendingTerminalSaves.set(owner.nativeRequestId, {
-      accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId,
+      accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId, recovery: 'checking',
       sessionId: owner.sessionId, runId: owner.recordId, status: owner.terminalStatus, finishedAt: record?.finishedAt,
       reportAt: report?.timestamp, answer: Modules.StorageDb.projectAnswerForStorage(report?.detailStructured?.conclusion)
     });
@@ -3286,6 +3335,7 @@
         || (pending.reportAt && !run.events?.some(event => event.kind === 'report' && event.timestamp === pending.reportAt
           && (event.detailStructured?.conclusion || '') === pending.answer))) continue;
       pendingTerminalSaves.delete(requestId);
+      unsavedAnswerNotices.delete('bgsw-save-conflict:' + pending.runId);
       dismissRunSaveNotice(pending.runId);
       activeTurnControl.acknowledge(requestId).catch(() => {});
     }
