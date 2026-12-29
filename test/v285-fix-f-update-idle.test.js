@@ -101,12 +101,13 @@ function siteDb() {
 
 // The worker writes real terminal journals to the in-memory session store.
 // Inject a conflict at the shared put boundary and a separate storage failure.
-async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer', nativeError } = {}) {
+async function runAnswer({ conflict = false, failJournal = false, holdHistory = false, answer = 'Full answer',
+  nativeError, streamPhase, fullHistory = false } = {}) {
   const { db, chromeApi, local } = createNetwork();
   db.seed('migrations', { accountScopeId, origin: new URL(url).origin, complete: true });
   local.codexOverleafPrefs = { loadCodexLocalSkills: false, loadCodexOverleafSkills: false, preloadProjectContext: false };
   const session = {}, timers = new Map(), onMessage = event();
-  const inventory = { paused: false, pending: false };
+  const reads = { history: 0, inventory: 0 };
   let run, retained, released, resumeHistory, finishing = false, failedWrites = 0, now = Date.now();
   const native = { onMessage: event(), onDisconnect: event(), postMessage(request) {
     if (request.method === 'codex.run') { run = request; return; }
@@ -159,15 +160,21 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
     },
     sendMessage(message) {
       if (finishing && conflict && ['put', 'put-compressed'].includes(message.method)) {
-        return Promise.resolve({ ok: false, error: { code: 'shared_session_conflict', message: 'Concurrent save' } });
+        const code = fullHistory ? 'storage_quota_exceeded' : 'shared_session_conflict';
+        return Promise.resolve({ ok: false, error: { code, message: 'Terminal save failed' } });
+      }
+      if (message.type === 'codex-overleaf/run-journal/list') reads.inventory++;
+      if (message.method === 'get' && !message.lockToken) {
+        reads.history++;
+        if (reads.failure) return Promise.reject(new Error('Shared history unavailable'));
+        if (reads.malformed) return send(message).then(response => {
+          response.result.runs = reads.malformed;
+          return response;
+        });
       }
       if (holdHistory && !resumeHistory && retained?.ok && message.method === 'get' && !message.lockToken) {
         const snapshot = send(message);
         return new Promise(resolve => { resumeHistory = () => resolve(snapshot); });
-      }
-      if (inventory.paused && message.type === 'codex-overleaf/run-journal/list') {
-        inventory.pending = true;
-        return new Promise(() => {});
       }
       return send(message);
     }
@@ -193,6 +200,16 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   };
   fireTimers(200);
   await until(() => record()?.nativeRequestId === run.id, 'Missing running snapshot');
+  if (fullHistory) {
+    const stored = db.peek('sessions', [accountScopeId, run.params.clientSessionId]);
+    stored.record.runs = Array.from({ length: 20 }, (_, i) => ({ id: 'other-' + i, status: 'completed', events: [] }));
+    db.seed('sessions', stored);
+  }
+  if (streamPhase) {
+    native.onMessage.emit({ id: run.id, event: { type: 'codex.session.event', detail: { method: 'item/completed',
+      params: { item: { id: 'message', type: 'agentMessage', text: answer, phase: streamPhase } } } } });
+    await tick();
+  }
   finishing = true;
   native.onMessage.emit(nativeError ? { id: run.id, ok: false, error: nativeError }
     : { id: run.id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
@@ -203,10 +220,28 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
   else if (conflict && !nativeError) await until(() => toasts().some(item => item.dataset.status === 'failed'), 'Terminal warning missing');
   now += 31000;
   return {
-    record, toasts, probe, retained, fireTimers, session, inventory,
+    record, toasts, probe, retained, fireTimers, session, reads,
     get resumeHistory() { return resumeHistory; },
     pauseHistory() { holdHistory = true; },
     journal: () => session['codex-overleaf:run-journal:' + run.id],
+    copyAction: () => toasts().flatMap(item => item.children).flatMap(item => item.children)
+      .find(item => item.className === 'codex-toast-action'),
+    async failPassiveRender() {
+      const model = window.querySelector('[data-model]');
+      let renders = 0, value = model.value;
+      Object.defineProperty(model, 'value', {
+        get: () => value,
+        set(next) {
+          if (++renders === 1) throw new Error('Synthetic passive render failure');
+          value = next;
+        }
+      });
+      storage.onChanged.emit({ 'codex-overleaf-shared-sessions-changed-v1': {
+        newValue: { clientId: 'peer', accountScopeId, projectId }
+      } }, 'local');
+      fireTimers(250);
+      await until(() => renders >= 2, 'Passive refresh did not render and roll back');
+    },
     peerList: () => send({ type: 'codex-overleaf/run-journal/list', projectKey: projectId, accountScopeId }, peer),
     async peerRecovery() {
       const other = page();
@@ -224,13 +259,17 @@ async function runAnswer({ conflict = false, failJournal = false, holdHistory = 
       window.document.dialog.children[0].children.at(-1).children.at(-1).emit('click');
       await until(() => !record() && !list.children.some(row => row.className === 'codex-session-row'), 'Session was not deleted');
     },
-    async navigate() {
+    async navigate(beforeHydration) {
       const next = 'abcdef0123456789abcdef01';
       window.location.pathname = '/project/' + next;
       sender.tab.url = sender.url = window.location.href;
       window.emit('popstate');
       fireTimers(0);
       const list = window.querySelector('[data-session-list]');
+      if (beforeHydration) {
+        assert.ok(list.children.some(row => row.className === 'codex-session-row'));
+        await beforeHydration();
+      }
       await until(() => window.__codexOverleafLifecycle.getActiveProjectId() === next
         && !list.children.some(row => row.className === 'codex-session-row'), 'New project did not hydrate');
     },
@@ -259,8 +298,7 @@ test('a failed terminal save and failed replay write block Managed reload until 
   // An ordinary close can hide the toast, but the next probe must still offer the action.
   h.toasts().find(item => item.dataset.status === 'failed').children.find(item => item.className === 'codex-toast-close').emit('click');
   assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
-  const action = h.toasts().flatMap(item => item.children).flatMap(item => item.children)
-    .find(item => item.className === 'codex-toast-action');
+  const action = h.copyAction();
   assert.ok(action);
   action.emit('click');
   const after = await h.probe();
@@ -284,36 +322,63 @@ test('a truncated terminal answer blocks reload even with a successful history w
   assert.equal(result.idle, false);
 });
 
-test('saved and replay-recoverable answers both allow updates after the stability interval', async () => {
+test('a rolled-back passive refresh cannot release the full answer after rendering a clipped record', async () => {
+  const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  await h.failPassiveRender();
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+});
+
+test('saved answers allow updates without recovery reads', async () => {
   const saved = await runAnswer();
   assert.ok(saved.record().events.some(event => event.detailStructured?.conclusion === 'Full answer'));
+  const before = { ...saved.reads };
   assert.equal((await saved.stableProbe()).idle, true);
-  const replay = await runAnswer({ conflict: true });
-  assert.equal(replay.retained.ok, true);
-  assert.equal((await replay.stableProbe()).idle, true);
+  assert.deepEqual(saved.reads, before);
+});
+
+test('retention alone cannot release an answer, but acknowledging a copy can, without deleting the journal', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal(h.retained.ok, true);
+  const before = h.reads.inventory;
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.equal(h.reads.inventory, before);
+  assert.ok(h.copyAction());
+  h.copyAction().emit('click');
+  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok(h.journal().pendingRecovery);
+});
+
+test('a retained quota failure journal cannot authorize reload into full history missing the run', async () => {
+  const h = await runAnswer({ conflict: true, fullHistory: true });
+  assert.equal(h.retained.ok, true);
+  assert.equal(h.record(), undefined);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
 });
 
 test('a retained journal cannot allow reload while the history check is pending or timed out', async () => {
   const h = await runAnswer({ conflict: true, holdHistory: true });
   assert.equal(h.retained.ok, true);
-  assert.equal((await h.stableProbe()).idle, false);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   h.fireTimers(1500);
   await tick();
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
 });
 
-function fillJournal(h) {
+function fillJournal(h, createdAt = '2099-01-01T00:00:00.000Z') {
   for (let i = 0; i < 16; i++) {
     h.session['codex-overleaf:run-journal:' + i] = {
       accountScopeId, projectKey: projectId, sessionId: 'other', clientRunId: 'other-' + i, requestId: String(i),
-      createdAt: '2099-01-01T00:00:00.000Z', ownerLost: true, pendingRecovery: true, terminal: true, events: []
+      createdAt, ownerLost: true, pendingRecovery: true, terminal: true, events: []
     };
   }
 }
 
 test('eviction of a previously retained answer in this tab blocks a later update', async () => {
   const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   fillJournal(h);
   h.fireTimers(900);
   await until(() => h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'), 'Missing eviction notice');
@@ -323,7 +388,7 @@ test('eviction of a previously retained answer in this tab blocks a later update
 
 test('a peer can evict the only replay copy without notifying this tab', async () => {
   const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   fillJournal(h);
   assert.equal((await h.peerList()).evicted, 1);
   assert.equal(h.journal(), undefined);
@@ -333,9 +398,9 @@ test('a peer can evict the only replay copy without notifying this tab', async (
   assert.ok(result.blockers.includes('unsaved_answer'));
 });
 
-test('a peer eviction during the probe’s history read is visible before the idle decision', async () => {
+test('a peer eviction during the probe’s history read cannot allow reload', async () => {
   const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   h.pauseHistory();
   const probe = h.probe();
   await until(() => h.resumeHistory, 'Probe did not start its history read');
@@ -348,23 +413,51 @@ test('a peer eviction during the probe’s history read is visible before the id
   assert.ok(result.blockers.includes('unsaved_answer'));
 });
 
-test('a timed-out inventory cannot authorize reload from an old receipt', async () => {
+test('a timed-out or rejected history read keeps the copy action until a verified local save', async () => {
   const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
-  h.inventory.paused = true;
+  h.pauseHistory();
   const probe = h.probe();
-  await until(() => h.inventory.pending, 'Probe did not request a fresh inventory');
+  await until(() => h.resumeHistory, 'Probe did not request shared history');
   h.fireTimers(1500);
   const result = await probe;
   assert.equal(result.idle, false);
-  assert.ok(result.blockers.includes('storage'));
-  h.inventory.paused = false;
+  assert.ok(result.blockers.includes('unsaved_answer'));
+  assert.ok(!result.blockers.includes('storage'));
+  h.reads.failure = true;
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+  h.reads.failure = false;
+  await h.retrySave();
+  h.resumeHistory();
   assert.equal((await h.stableProbe()).idle, true);
 });
 
-test('a local eviction invalidates a probe already waiting on shared history', async () => {
+test('malformed persisted runs, reports and journal bodies cannot release an answer or reject the probe', async () => {
   const h = await runAnswer({ conflict: true });
-  assert.equal((await h.stableProbe()).idle, true);
+  h.journal().final.assistantMessage = { wrong: true };
+  h.reads.malformed = { wrong: true };
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  h.reads.malformed = [null, { ...h.record(), events: [null, { kind: 'report', detailStructured: { conclusion: 42 } }] }];
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  h.reads.malformed = [{ ...h.record(), events: { wrong: true } }];
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  assert.ok(h.copyAction());
+});
+
+test('an eviction notice does not inspect a malformed surviving journal or reject asynchronously', async () => {
+  const h = await runAnswer({ conflict: true });
+  h.journal().final.assistantMessage = 42;
+  fillJournal(h, '2000-01-01T00:00:00.000Z');
+  h.fireTimers(900);
+  await until(() => h.toasts().some(item => item.dataset.toastKey === 'bgsw-journal-evicted'), 'Missing eviction notice');
+  await tick();
+  assert.ok(h.journal());
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+});
+
+test('a local eviction keeps a probe blocked while it waits on shared history', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   h.pauseHistory();
   const probe = h.probe();
   await until(() => h.resumeHistory, 'Probe did not start its history read');
@@ -379,7 +472,7 @@ test('a local eviction invalidates a probe already waiting on shared history', a
     || item.dataset.toastKey?.startsWith('bgsw-save-conflict:')));
 });
 
-test('eviction during a history read invalidates the earlier retention receipt before the next probe', async () => {
+test('eviction during a history read leaves an actionable warning before the next probe', async () => {
   const h = await runAnswer({ conflict: true, holdHistory: true });
   fillJournal(h);
   h.fireTimers(900);
@@ -388,7 +481,7 @@ test('eviction during a history read invalidates the earlier retention receipt b
   h.resumeHistory();
   await until(() => h.toasts().some(item => item.dataset.status === 'failed' && item.dataset.toastKey.startsWith('bgsw-save-conflict:')),
     'Missing terminal notice');
-  assert.ok(h.toasts().flatMap(item => item.children).flatMap(item => item.children).some(item => item.className === 'codex-toast-action'));
+  assert.ok(h.copyAction());
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
 });
 
@@ -399,15 +492,18 @@ test('peer replay clears the copy warning despite the changed status and timesta
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   await h.peerRecovery();
   assert.ok(h.record().events.some(event => event.detailStructured?.conclusion === 'Full answer'));
+  h.reads.failure = true;
+  assert.ok((await h.probe()).blockers.includes('unsaved_answer'));
+  h.reads.failure = false;
   assert.equal((await h.stableProbe()).idle, true);
   assert.ok(!h.toasts().some(item => item.dataset.toastKey?.startsWith('bgsw-save-conflict:')));
 });
 
-test('a peer report for the same run with different content cannot release the warning', async () => {
-  const h = await runAnswer({ conflict: true, holdHistory: true });
-  h.fireTimers(1500);
-  await tick();
+test('a mismatched journal projection cannot release the warning before or after peer replay', async () => {
+  const h = await runAnswer({ conflict: true });
+  assert.equal(h.retained.ok, true);
   h.journal().final.assistantMessage = 'Different answer';
+  assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
   await h.peerRecovery();
   assert.ok(h.record().events.some(event => event.detailStructured?.conclusion === 'Different answer'));
   assert.ok((await h.stableProbe()).blockers.includes('unsaved_answer'));
@@ -425,7 +521,10 @@ test('a replacement project does not display or count a previous project’s cop
   const h = await runAnswer({ answer: 'text '.repeat(26320) + 'END' });
   const warning = () => h.toasts().find(item => item.dataset.toastKey?.startsWith('bgsw-truncated:'));
   warning().children.find(item => item.className === 'codex-toast-close').emit('click');
-  await h.navigate();
+  await h.navigate(async () => {
+    assert.ok((await h.probe()).blockers.includes('unsaved_answer'), 'Previous answer is still in memory');
+    assert.ok(!warning());
+  });
   const result = await h.stableProbe();
   assert.ok(!warning());
   assert.ok(!result.blockers.includes('unsaved_answer'));
@@ -435,7 +534,17 @@ test('an error-only Native response has no answer to protect even when both writ
   const h = await runAnswer({ conflict: true, failJournal: true,
     nativeError: { code: 'provider_auth_rejected', message: 'Access rejected' } });
   assert.equal((await h.stableProbe()).idle, true);
-  assert.ok(!h.toasts().flatMap(item => item.children).flatMap(item => item.children).some(item => item.className === 'codex-toast-action'));
+  assert.ok(!h.copyAction());
+});
+
+test('only a final assistant stream warrants a copy action after a Native failure', async () => {
+  const nativeError = { code: 'provider_auth_rejected', message: 'Access rejected' };
+  const commentary = await runAnswer({ conflict: true, streamPhase: 'commentary', nativeError });
+  assert.equal((await commentary.stableProbe()).idle, true);
+  assert.ok(!commentary.copyAction());
+  const final = await runAnswer({ conflict: true, streamPhase: 'final_answer', nativeError });
+  assert.ok((await final.stableProbe()).blockers.includes('unsaved_answer'));
+  assert.ok(final.copyAction());
 });
 
 async function updateCopy(locale) {
@@ -480,7 +589,7 @@ async function updateCopy(locale) {
 
 test('the panel, Settings and popup explain how to release an unsaved answer blocker in both languages', async () => {
   for (const locale of ['en', 'zh']) {
-    const guidance = locale === 'en' ? /copy .*unsaved answer.*copied.*close .*tab/i : /复制.*未保存的回答.*已复制.*关闭.*标签页/;
+    const guidance = locale === 'en' ? /answer.*not saved.*reload.*recover.*copy.*copied/i : /未保存的回答.*刷新.*恢复.*复制.*我已复制/;
     for (const [surface, text] of Object.entries(await updateCopy(locale))) {
       assert.match(text, guidance, surface + ' ' + locale);
     }

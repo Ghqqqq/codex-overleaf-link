@@ -571,7 +571,7 @@
 
   const sessionManager = Modules.SessionManager.create({
     SessionPanel: Modules.SessionPanel,
-    SessionState: Modules.SessionState,
+    SessionState: { ...Modules.SessionState, deleteSession: deleteConfirmedSession },
     SessionMenuView: Modules.SessionMenuView,
     PanelIcons: Modules.PanelIcons,
     StorageDb: Modules.StorageDb,
@@ -1185,16 +1185,13 @@
     tx
   });
   const pendingTerminalSaves = new Map();
-  let journalEvictionGeneration = 0;
-  let checkingEviction = false;
   const updateIdleClient = Modules.UpdateIdle?.create({
     document,
     getRecoveryBlockers: getAnswerRecoveryBlockers,
     getBusyState: () => ({
       run: Boolean(currentRunView) || runSubmissionPending || Boolean(state?.sessions?.some(session => session.pendingInputs?.some(item => item.status === 'claimed'))),
       cancelling: runCancellationRequested,
-      storage: saveStateInFlight || Boolean(saveStateTimer) || Boolean(pendingDraftSave)
-        || Array.from(pendingTerminalSaves.values()).some(item => item.assistant && item.recovery === 'checking' && inAnswerScope(item)),
+      storage: saveStateInFlight || Boolean(saveStateTimer) || Boolean(pendingDraftSave),
       reviewAction: trackedChangeInFlight.size > 0 || runReviewController?.hasActiveReview?.(),
       dialog: Boolean(pluginConfirmController?.isOpen())
     }),
@@ -3235,31 +3232,27 @@
       runCancellationController = null;
       syncComposerSendAvailability();
       const receipt = activeTurnControl.release(settlement.requestId, undefined, !saved || truncated);
-      if (truncated) {
+      if (truncated && pending) {
         dismissRunSaveNotice(settledView.recordId);
         showUnsavedAnswer(pending, tx(
           'This answer exceeds the history limit. Copy the full answer before closing this tab.',
           '这条回答超过历史记录长度限制，请在关闭本标签页前复制完整回答。'));
-      } else if (saveError) Promise.resolve(receipt).then(async retained => {
-        let recoverable = retained && !settledView.retryUnverified && Boolean(pending.assistant);
-        const conflict = recoverable && saveError.code === 'shared_session_conflict';
-        const stored = conflict && await boundedRecoveryRead(Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }));
-        const uncertain = conflict && (!stored || (stored.runs?.length >= 20 && !stored.runs.some(run => run.id === settledView.recordId)));
-        // A release receipt predates the history read. A concurrent eviction
-        // invalidates it even if this request was still marked as checking.
-        if (recoverable && !uncertain && pending.generation !== journalEvictionGeneration) {
-          const generation = journalEvictionGeneration;
-          const journals = await readAnswerJournals(pending);
-          recoverable = generation === journalEvictionGeneration && journalRetainsAnswer(journals, pending);
-        }
-        if (pendingTerminalSaves.get(settlement.requestId) !== pending) return;
-        pending.recovery = recoverable && !uncertain ? 'retained' : 'unavailable';
-        if (uncertain) {
+      } else if (saveError && !pending) {
+        showRunSaveNotice(settledView, saveError);
+      } else if (pending) Promise.resolve(receipt).then(async retained => {
+        // Retention informs manual recovery guidance only. It never authorizes a Managed reload.
+        if (!retained || settledView.retryUnverified) {
           showUnsavedAnswer(pending, tx(
-            'This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
-            '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'));
-        } else if (pending.assistant && !recoverable) showUnavailableAnswer(pending);
-        else if (inAnswerScope(pending)) showRunSaveNotice(settledView, saveError, recoverable);
+            'This answer could not be saved. Reload recovery is unavailable. Copy the answer before closing this tab.',
+            '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。'));
+          return;
+        }
+        const conflict = saveError.code === 'shared_session_conflict';
+        const stored = conflict && await boundedRecoveryRead(Modules.StorageDb.getRecord('sessions', pending.sessionId, { adopt: false }));
+        const hasRoom = Array.isArray(stored?.runs) && (stored.runs.length < 20 || stored.runs.some(run => run?.id === pending.runId));
+        showUnsavedAnswer(pending, hasRoom ? tr('terminalSaveConflict') : tx(
+          'This answer could not be saved. Reloading may not recover it. Copy it before closing this tab.',
+          '这条回答未能保存，刷新后可能无法恢复。请在关闭本标签页前复制回答。'));
       });
       if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
         try { await resumeOtWarmMirror('run-settled', getPendingMirrorRefresh?.()); }
@@ -3272,11 +3265,11 @@
     }
   }
 
-  // A missing receipt or an unanswered inventory read cannot establish recovery.
-  async function boundedRecoveryRead(read, timeoutMs = 1500) {
+  // Leave room for the editor save check in the coordinator's 3.5s probe.
+  async function boundedRecoveryRead(read) {
     let timer;
     try {
-      return await Promise.race([read, new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); })]);
+      return await Promise.race([read, new Promise(resolve => { timer = setTimeout(() => resolve(null), 1500); })]);
     } catch (_error) { return null; }
     finally { clearTimeout(timer); }
   }
@@ -3290,28 +3283,25 @@
     showPluginToast('', { key: pending.key, dismiss: true });
   }
 
-  // Keep warnings across session switches. Hide them as soon as the route
-  // leaves their scope, then retire them when hydration or deletion removes
-  // the in-memory run or replaces the full answer with a stored projection.
-  function pruneTerminalSaves(scopeChanged = false) {
-    if (scopeChanged) showPluginToast('', { key: 'bgsw-journal-evicted', dismiss: true });
+  // SessionManager calls this reducer only after confirming deletion. Passive
+  // refresh can roll back its entire view, so rendering never retires a warning.
+  function deleteConfirmedSession(current, sessionId) {
+    const next = deleteSession(current, sessionId);
     for (const pending of pendingTerminalSaves.values()) {
-      const session = findSessionById(pending.sessionId);
-      const run = session?.runs?.find(item => item.id === pending.runId);
-      if (!run || run.forkSnapshot || run.runProjectId !== pending.projectId || run.nativeRequestId !== pending.requestId
-        || (session.projectId && session.projectId !== pending.projectId)
-        || (session.accountScopeId && session.accountScopeId !== pending.accountScopeId)
-        || (run.runAccountScopeId && run.runAccountScopeId !== pending.accountScopeId)
-        || (pending.hadAnswer && !containsAnswer(run, pending.assistant))) {
-        retireTerminalSave(pending);
-      } else if (!inAnswerScope(pending)) {
-        showPluginToast('', { key: pending.key, dismiss: true });
-      }
+      if (pending.sessionId === sessionId && inAnswerScope(pending)) retireTerminalSave(pending);
+    }
+    return next;
+  }
+
+  function hideOutOfScopeAnswerNotices() {
+    showPluginToast('', { key: 'bgsw-journal-evicted', dismiss: true });
+    for (const pending of pendingTerminalSaves.values()) {
+      if (!inAnswerScope(pending)) showPluginToast('', { key: pending.key, dismiss: true });
     }
   }
 
   function showUnsavedAnswer(pending, text) {
-    if (!pending.assistant || pendingTerminalSaves.get(pending.requestId) !== pending) return;
+    if (pending.copied || pendingTerminalSaves.get(pending.requestId) !== pending) return;
     pending.notice = text;
     if (!inAnswerScope(pending)) return;
     // Acknowledging a copy permits reload, but does not acknowledge the journal.
@@ -3319,109 +3309,91 @@
       label: tx("I've copied it", '我已复制'),
       onClick: () => {
         if (pendingTerminalSaves.get(pending.requestId) !== pending) return;
+        pending.copied = true;
         pending.notice = '';
         if (pending.truncated) pendingTerminalSaves.delete(pending.requestId);
       }
     } });
   }
 
-  function showUnavailableAnswer(pending) {
-    pending.recovery = 'unavailable';
-    showUnsavedAnswer(pending, tx(
-      'This answer could not be saved. Reload recovery is unavailable. Copy the answer before closing this tab.',
-      '这条回答未能保存，刷新后无法恢复。请在关闭本标签页前复制回答。'));
-  }
-
   function dismissRunSaveNotice(runId) {
     showPluginToast('', { key: 'bgsw-save-conflict:' + runId, dismiss: true });
   }
 
-  async function showJournalEviction(account, project) {
-    if (account !== cachedAccountScopeId || project !== getCurrentProjectId()) return;
-    journalEvictionGeneration++;
-    showPluginToast(tx('Recovery storage was full. The oldest unsaved answers can no longer be recovered. Copy any answers still visible.',
-      '恢复空间已满，最早未保存的回答已无法恢复。请复制仍然可见的回答。'),
-    { status: 'failed', sticky: true, key: 'bgsw-journal-evicted' });
-    // The inventory itself may report eviction. Avoid recursively listing it.
-    if (checkingEviction || !Array.from(pendingTerminalSaves.values()).some(item => inAnswerScope(item)
-      && item.recovery === 'retained')) return;
-    checkingEviction = true;
-    try { await getAnswerRecoveryBlockers(); }
-    finally { checkingEviction = false; }
+  function showJournalEviction(account, project) {
+    try {
+      if (account !== cachedAccountScopeId || project !== getCurrentProjectId()) return;
+      showPluginToast(tx('Recovery storage was full. The oldest unsaved answers can no longer be recovered. Copy any answers still visible.',
+        '恢复空间已满，最早未保存的回答已无法恢复。请复制仍然可见的回答。'),
+      { status: 'failed', sticky: true, key: 'bgsw-journal-evicted' });
+    } catch (_error) { /* A failed notice cannot affect the release receipt or the reload gate. */ }
   }
 
-  function readAnswerJournals(scope, timeoutMs) {
-    return boundedRecoveryRead(activeTurnControl.listJournals(scope.projectId, scope.accountScopeId), timeoutMs);
-  }
-
-  function journalRetainsAnswer(journals, pending) {
-    return journals?.some(item => item.requestId === pending.requestId && item.accountScopeId === pending.accountScopeId
-      && item.projectKey === pending.projectId && item.sessionId === pending.sessionId && item.clientRunId === pending.runId
-      && item.pendingRecovery && item.ownerLost && item.terminal && item.final?.ok && !item.final.answerTruncated
-      && item.final.assistantMessage?.trim());
+  function isAnswerStream(event) {
+    return event?.kind === 'stream' && event.streamRole === 'assistant' && !event.subagent
+      && event.streamPhase !== 'commentary' && event.activity?.messagePhase !== 'commentary';
   }
 
   function containsAnswer(run, assistant) {
-    return Boolean(assistant) && run?.events?.some(event => event.kind === 'report'
-      ? event.detailStructured?.conclusion?.trim?.() === assistant
-      : event.kind === 'stream' && event.streamRole === 'assistant' && event.title?.trim?.() === assistant);
+    return Array.isArray(run?.events) && run.events.some(event => {
+      if (isAnswerStream(event)) return typeof event.title === 'string' && event.title.trim() === assistant;
+      if (event?.kind !== 'report') return false;
+      const { conclusion, conclusionSource } = event.detailStructured || {};
+      if (typeof conclusion !== 'string') return false;
+      return conclusion.trim() === assistant || (conclusionSource?.origin === 'product' && conclusionSource.key === 'writeback'
+        && conclusionSource.prefixLength === assistant.length && conclusion.startsWith(assistant));
+    });
   }
 
-  // A peer's replay can be interrupted with a different finish time. Only
-  // the scoped, complete answer proves persistence, never a clipped prefix.
-  function sharedAnswerMatches(session, pending) {
+  // A peer's replay may change status and timestamps. Match the full answer
+  // in the same account, project, session and run, never a clipped projection.
+  function savedAnswerRun(session, pending) {
     if (session?.id !== pending.sessionId || session.accountScopeId !== pending.accountScopeId
-      || session.projectId !== pending.projectId || session.accountScopeUnavailable) return false;
-    const run = session.runs?.find(item => item.id === pending.runId);
-    return run && !run.forkSnapshot && run.runProjectId === pending.projectId
+      || session.projectId !== pending.projectId || session.accountScopeUnavailable || !Array.isArray(session.runs)) return;
+    const run = session.runs.find(item => item?.id === pending.runId);
+    if (run && !run.forkSnapshot && run.runProjectId === pending.projectId
       && (!run.runAccountScopeId || run.runAccountScopeId === pending.accountScopeId)
+      && containsAnswer(run, pending.assistant)) return run;
+  }
+
+  function protectsAnswer(pending) {
+    if (pending.copied) return false;
+    if (inAnswerScope(pending)) return true;
+    // Navigation can leave the previous project's answer in memory until the
+    // new project hydrates. Keep it protected without displaying its toast.
+    const run = findRunRecord(pending.runId, pending.sessionId);
+    return run?.runProjectId === pending.projectId && run.nativeRequestId === pending.requestId
       && containsAnswer(run, pending.assistant);
   }
 
   async function getAnswerRecoveryBlockers() {
     if (!pendingTerminalSaves.size) return [];
-    pruneTerminalSaves();
-    const generation = spaRouteGeneration;
-    const candidates = Array.from(pendingTerminalSaves.values()).filter(item => inAnswerScope(item)
-      && !item.truncated && item.assistant && (item.notice || item.recovery === 'retained'));
-    const retained = candidates.find(item => item.recovery === 'retained');
-    // Keep both reads within one 1.5s budget of the 3.5s probe. Inventory
-    // must come last: a peer can evict a journal while history is pending.
-    const deadline = Date.now() + 1500;
-    const ids = new Set(candidates.map(item => item.sessionId));
-    const history = await boundedRecoveryRead(Promise.all(Array.from(ids, async id =>
-      [id, await Modules.StorageDb.getRecord('sessions', id, { adopt: false })])));
-    if (generation !== spaRouteGeneration) return ['storage'];
-    const sessions = new Map(history);
-    const eviction = journalEvictionGeneration;
-    const remaining = Math.min(1500, deadline - Date.now());
-    const journals = retained && history && remaining > 0 && await readAnswerJournals(retained, remaining);
-    if (generation !== spaRouteGeneration) return ['storage'];
-    pruneTerminalSaves();
-    const blockers = [];
-    for (const item of candidates) {
-      if (pendingTerminalSaves.get(item.requestId) !== item || !inAnswerScope(item)) continue;
-      if (sharedAnswerMatches(sessions.get(item.sessionId), item)) {
-        retireTerminalSave(item);
-      } else if (item.recovery === 'retained') {
-        if (!journals) blockers.push('storage');
-        else if (!journalRetainsAnswer(journals, item)) showUnavailableAnswer(item);
-        else if (eviction !== journalEvictionGeneration) blockers.push('storage');
+    try {
+      const generation = spaRouteGeneration;
+      const candidates = Array.from(pendingTerminalSaves.values()).filter(item => !item.copied && inAnswerScope(item));
+      if (candidates.length) {
+        const ids = new Set(candidates.map(item => item.sessionId));
+        const history = await boundedRecoveryRead(Promise.all(Array.from(ids, async id =>
+          [id, await Modules.StorageDb.getRecord('sessions', id, { adopt: false })])));
+        if (history && generation === spaRouteGeneration) {
+          const sessions = new Map(history);
+          for (const item of candidates) {
+            if (pendingTerminalSaves.get(item.requestId) === item && inAnswerScope(item)
+              && savedAnswerRun(sessions.get(item.sessionId), item)) retireTerminalSave(item);
+          }
+        }
       }
-    }
-    // A run may have settled during the reads. Its receipt still needs an
-    // inventory check before this tab can authorize a reload.
-    const current = Array.from(pendingTerminalSaves.values()).filter(inAnswerScope);
-    if (current.some(item => item.recovery === 'retained' && !candidates.includes(item))) blockers.push('storage');
-    const notices = current.filter(item => item.notice);
-    if (notices.length) {
-      blockers.push('unsaved_answer');
+      // Resample after the read: another run may have settled or the user may
+      // have copied an answer. Merely closing a toast is not acknowledgement.
+      const remaining = Array.from(pendingTerminalSaves.values()).filter(protectsAnswer);
+      if (!remaining.length) return [];
+      const notices = remaining.filter(item => item.notice && inAnswerScope(item));
       const region = getToastRegions().active;
-      if (region && !findToast([region], toast => notices.some(item => item.key === toast.dataset.toastKey))) {
+      if (notices.length && region && !findToast([region], toast => notices.some(item => item.key === toast.dataset.toastKey))) {
         showUnsavedAnswer(notices[0], notices[0].notice);
       }
-    }
-    return blockers;
+    } catch (_error) { /* Unknown history or a failed render cannot prove persistence. */ }
+    return ['unsaved_answer'];
   }
 
   function showTruncatedAnswer(runId) {
@@ -3432,22 +3404,21 @@
     }
   }
 
-  function showRunSaveNotice(owner, error, terminal = false) {
+  function showRunSaveNotice(owner, error) {
     const key = 'bgsw-save-conflict:' + owner.recordId;
-    const text = terminal && error.code === 'shared_session_conflict' ? tr('terminalSaveConflict')
-      : tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`);
-    showPluginToast(text, { status: terminal ? 'failed' : 'warning', sticky: true, key });
+    const text = tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`);
+    showPluginToast(text, { status: 'warning', sticky: true, key });
   }
 
   function trackTerminalSave(owner, record) {
-    const report = record?.events?.findLast(event => event.kind === 'report');
+    const report = Array.isArray(record?.events) && record.events.findLast(event => event?.kind === 'report');
     const truncated = owner.answerTruncated === true;
-    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun()).trim();
+    const assistant = sanitizeAssistantVisibleText(owner.terminalAnswer || getAssistantAnswerForCurrentRun({ finalOnly: true })).trim();
+    if (!assistant) return null;
     const pending = {
       accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId, requestId: owner.nativeRequestId,
-      generation: journalEvictionGeneration, recovery: truncated ? 'unavailable' : 'checking', truncated,
+      assistant, truncated,
       key: (truncated ? 'bgsw-truncated:' : 'bgsw-save-conflict:') + owner.recordId,
-      assistant, hadAnswer: containsAnswer(record, assistant),
       sessionId: owner.sessionId, runId: owner.recordId, status: owner.terminalStatus, finishedAt: record?.finishedAt,
       reportAt: report?.timestamp, answer: Modules.StorageDb.projectAnswerForStorage(report?.detailStructured?.conclusion)
     };
@@ -3456,14 +3427,12 @@
   }
 
   function clearSavedTerminalJournals(written) {
+    if (!Array.isArray(written)) return;
     for (const [requestId, pending] of pendingTerminalSaves) {
-      if (pending.truncated) continue;
-      const session = written?.find(item => item.id === pending.sessionId && item.accountScopeId === pending.accountScopeId
-        && item.projectId === pending.projectId);
-      const run = session?.runs?.find(item => item.id === pending.runId && item.nativeRequestId === requestId);
-      if (!run || run.forkSnapshot || run.runProjectId !== pending.projectId || run.status !== pending.status
+      const run = savedAnswerRun(written.find(item => item?.id === pending.sessionId), pending);
+      if (!run || run.nativeRequestId !== requestId || run.status !== pending.status
         || !run.finishedAt || run.finishedAt !== pending.finishedAt
-        || (pending.reportAt && !run.events?.some(event => event.kind === 'report' && event.timestamp === pending.reportAt
+        || (pending.reportAt && !run.events.some(event => event?.kind === 'report' && event.timestamp === pending.reportAt
           && (event.detailStructured?.conclusion || '') === pending.answer))) continue;
       retireTerminalSave(pending);
       activeTurnControl.acknowledge(requestId).catch(() => {});
@@ -5768,7 +5737,7 @@
     const nextProjectId = isProjectEditorRoute(url)
       ? url.pathname.match(/^\/project\/([^/?#]+)/)[1]
       : null;
-    pruneTerminalSaves(nextProjectId !== previousProjectId);
+    if (nextProjectId !== previousProjectId) hideOutOfScopeAnswerNotices();
     if (nextProjectId !== activeProjectId) {
       leaveActiveProject(nextProjectId);
     }
@@ -5776,7 +5745,7 @@
     // project derivation: account menu is global chrome and should be
     // readable on per-project URLs too).
     await refreshAccountScopeId();
-    if (cachedAccountScopeId !== previousAccountScopeId) pruneTerminalSaves(true);
+    if (cachedAccountScopeId !== previousAccountScopeId) hideOutOfScopeAnswerNotices();
     getComposerDraftPersistence().syncScope();
     if (generation !== spaRouteGeneration || pathname !== window.location.pathname) {
       return;
@@ -7798,7 +7767,6 @@
   }
 
   function applyStateToPanel(options = {}) {
-    pruneTerminalSaves();
     if (pendingDraftSave && pendingDraftSave.scope !== getComposerDraftScope()) resetDraftSave();
     if (chatQuoteEditedScope !== getChatQuoteScopeKey()) chatQuoteEditedScope = '';
     contextUsageView?.close();
@@ -8166,6 +8134,7 @@
       technicalDetail: activity.technicalDetail,
       streamKey: activity.streamKey,
       streamRole: activity.streamRole,
+      streamPhase: activity.streamPhase,
       appendText: activity.appendText,
       replaceText: activity.replaceText,
       nativeEventSeq: journalSeq
@@ -8431,13 +8400,14 @@
     return `${left}${right}`;
   }
 
-  function getAssistantAnswerForCurrentRun() {
+  function getAssistantAnswerForCurrentRun({ finalOnly = false } = {}) {
     const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
     const events = Array.isArray(record?.events) ? record.events : [];
     const answers = events
       .filter(event =>
         event.kind === 'stream' &&
         event.streamRole === 'assistant' &&
+        (!finalOnly || isAnswerStream(event)) &&
         cleanFinalAnswer(event.title)
       )
       .map(event => cleanFinalAnswer(event.title))
