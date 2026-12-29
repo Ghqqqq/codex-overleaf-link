@@ -38,7 +38,6 @@
       renderAttachmentPreviewList,
       renderSentSelection,
       renderSentQuotes,
-      formatModeLabel,
       undoRun,
       acceptRun,
       getRunUndoCount,
@@ -766,13 +765,16 @@
       return;
     }
     const noWrites = getFinishedRun(run)?.noWrites;
+    // Suggestions handled in Overleaf's Review panel leave nothing to undo here.
+    const reviewed = reviewedInOverleaf(run);
     const rows = projectCompletionMeta(meta, run).filter(row => row?.label && row.value
       && !(noWrites && ['writeResult', 'undo'].includes(row.key)))
+      .map(row => reviewed && row.key === 'undo' ? { ...row, value: runTr(run, 'runReviewedInOverleaf') } : row)
       .map(row => ({ ...row, shown: failureNotice?.formatMetaValue(report, row) ?? row.value }));
     if (!rows.length) return;
     const summary = RunResultActions.summarizeCompletionMeta(rows, run, {
       tx, failed: report.dataset.status === 'failed' && !noWrites, unconfirmed: rows.some(row => row.shown !== row.value),
-      changeSummary: Boolean(report.querySelector?.('.run-change-summary'))
+      changeSummary: Boolean(report.querySelector?.('.run-change-summary')), reviewed
     });
     const metaBlock = document.createElement('dl');
     metaBlock.className = 'run-final-answer__meta';
@@ -1385,9 +1387,13 @@
   }
 
   // One muted note beside the actions: why they are missing (copied run,
-  // reviewed in Overleaf) or why Accept is disabled.
+  // reviewed in Overleaf) or why Accept is disabled. The note is a disclosure,
+  // so the full explanation is reachable by keyboard and screen readers, not
+  // only by hovering; a disabled Accept is described by the same text.
   function configureActionNote(root, run, anchor) {
     let note = root.querySelector('[data-run-action-note]');
+    let detail = root.querySelector('[data-run-action-note-detail]');
+    const accept = root.querySelector('[data-run-accept]');
     let kind = '', text = '', title = '';
     if (run.forkSnapshot === true) {
       if (copiedRunHadActions(run)) {
@@ -1405,18 +1411,44 @@
     }
     if (!kind) {
       if (note) note.hidden = true;
+      if (detail) detail.hidden = true;
+      accept?.removeAttribute?.('aria-describedby');
       return;
     }
     if (!note) {
-      note = document.createElement('span');
+      note = document.createElement('button');
+      note.type = 'button';
       note.className = 'run-action-note';
       note.dataset.runActionNote = '';
+      note.dataset.expanded = 'false';
+      note.addEventListener('click', event => {
+        event.stopPropagation();
+        const open = note.dataset.expanded !== 'true';
+        note.dataset.expanded = String(open);
+        note.setAttribute('aria-expanded', String(open));
+        const shown = root.querySelector('[data-run-action-note-detail]');
+        if (shown) shown.hidden = !open;
+      });
       anchor.parentElement?.insertBefore(note, anchor.nextSibling);
+    }
+    if (!detail) {
+      detail = document.createElement('span');
+      detail.className = 'run-action-note-detail';
+      detail.dataset.runActionNoteDetail = '';
+      detail.id = `codex-run-action-note-${String(run.id || 'run').replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+      note.parentElement?.insertBefore(detail, note.nextSibling);
     }
     note.hidden = false;
     note.dataset.kind = kind;
     note.textContent = text;
     note.title = title;
+    note.setAttribute('aria-expanded', note.dataset.expanded === 'true' ? 'true' : 'false');
+    note.setAttribute('aria-controls', detail.id);
+    detail.textContent = title;
+    detail.hidden = note.dataset.expanded !== 'true';
+    // A cloned Accept keeps its attributes; describe it only while it is disabled for this reason.
+    if (kind === 'unconfirmed' && accept && !accept.hidden) accept.setAttribute('aria-describedby', detail.id);
+    else accept?.removeAttribute?.('aria-describedby');
   }
 
   // The inline confirm flow: the first click swaps Accept All for an inline

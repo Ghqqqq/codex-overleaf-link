@@ -445,7 +445,8 @@
   tab-size: 2;
 }
 #codex-overleaf-panel .run-code-block-wrap { position: relative; min-width: 0; max-width: 100%; margin: 8px 0; }
-#codex-overleaf-panel .run-code-block-wrap > .run-code-block { margin: 0; }
+/* Room for the copy button, so it never covers the first line. */
+#codex-overleaf-panel .run-code-block-wrap > .run-code-block { margin: 0; padding-right: 32px; }
 #codex-overleaf-panel .run-code-copy {
   position: absolute;
   top: 4px;
@@ -2584,7 +2585,7 @@
 
 #codex-overleaf-panel .run-history-truncated {
   padding: 4px 10px;
-  color: var(--tl-fg-4);
+  color: var(--tl-fg-3);
   font-size: var(--tl-text-xs, 11px);
   text-align: center;
 }
@@ -3369,7 +3370,7 @@
 
 #codex-overleaf-panel .codex-session-empty-hint {
   padding: 6px 6px 8px;
-  color: var(--tl-fg-4);
+  color: var(--tl-fg-3);
   font-size: var(--tl-text-sm, 12px);
   line-height: 1.4;
 }
@@ -3884,7 +3885,7 @@
 }
 
 #codex-overleaf-panel .empty-runs-hint {
-  color: var(--tl-fg-4);
+  color: var(--tl-fg-3);
   font-size: var(--tl-text-xs, 11px);
 }
 
@@ -3993,15 +3994,34 @@
   padding: 0;
 }
 
-/* Why Accept/Undo are missing or disabled (copied run, reviewed in Overleaf). Theme tokens keep it muted in both themes. */
+/* Why Accept/Undo are missing or disabled (copied run, reviewed in Overleaf). Theme tokens keep it muted in both themes.
+   The note is a disclosure; its explanation opens on its own line under the actions. */
 #codex-overleaf-panel .run-turn-meta .run-action-note {
   min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--tl-fg-3);
   font-size: var(--tl-text-xs, 11px);
   line-height: 1.4;
   text-align: right;
-  cursor: help;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
+#codex-overleaf-panel .run-turn-meta .run-action-note:hover { background: none; color: var(--tl-fg-2); }
+#codex-overleaf-panel .run-turn-meta:has(> .run-action-note-detail:not([hidden])) { flex-wrap: wrap; }
+#codex-overleaf-panel .run-turn-meta .run-action-note-detail {
+  flex: 1 0 100%;
+  color: var(--tl-fg-3);
+  font-size: var(--tl-text-xs, 11px);
+  line-height: 1.4;
+  text-align: right;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#codex-overleaf-panel .run-turn-meta .run-action-note-detail[hidden] { display: none; }
 
 /* Finished-run actions (Copy, Fork) always sit bottom right. */
 #codex-overleaf-panel .run-result-actions {
@@ -4032,7 +4052,7 @@
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--tl-fg-4);
+  color: var(--tl-fg-3);
   opacity: 1;
   transition: color 120ms ease, background 120ms ease, opacity 120ms ease;
 }
@@ -4063,6 +4083,9 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+
+/* 16-unit PanelIcons glyphs (the copied check, the edit pencil) draw at full size; a lighter stroke matches the 20-unit icons. */
+#codex-overleaf-panel .run-copy-action svg.codex-glyph { stroke-width: 1.35; }
 
 #codex-overleaf-panel .run-copy-action[hidden],
 #codex-overleaf-panel .run-fork-action[hidden] { display: none; }
@@ -4643,16 +4666,16 @@
 #codex-overleaf-panel .run-peek-row[data-state="failed"] .run-peek-glyph,
 #codex-overleaf-panel .run-peek-row[data-state="failed"] .run-peek-result { color: var(--tl-fail); }
 /* A model-local tool failure while the run works is routine: muted, not alarm red. */
-#codex-overleaf-panel .run-peek-row[data-state="failed"][data-muted="true"] :is(.run-peek-glyph, .run-peek-result) { color: var(--tl-fg-4); }
+#codex-overleaf-panel .run-peek-row[data-state="failed"][data-muted="true"] :is(.run-peek-glyph, .run-peek-result) { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-peek-label { flex: none; font-weight: 560; font-variant-numeric: tabular-nums; }
 #codex-overleaf-panel .run-peek-label:empty { display: none; }
 #codex-overleaf-panel .run-peek-row[data-kind="thought"] .run-peek-label { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-peek-lead { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#codex-overleaf-panel .run-peek-row[data-kind="thought"] .run-peek-lead { color: var(--tl-fg-4); }
+#codex-overleaf-panel .run-peek-row[data-kind="thought"] .run-peek-lead { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-peek-row[data-kind="tool"] .run-peek-lead { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--tl-text-xs, 11px); }
 #codex-overleaf-panel .run-peek-row[data-kind="setup"][data-state="running"] .run-peek-lead { color: var(--tl-fg-1); }
 #codex-overleaf-panel .run-peek-result { flex: none; margin-left: auto; padding-left: 8px; color: var(--tl-fg-3); font-size: var(--tl-text-xs, 11px); font-variant-numeric: tabular-nums; }
-#codex-overleaf-panel .run-peek-more { display: block; margin: 0 0 2px 25px; min-height: 0; height: auto; padding: 0; border: 0; background: none; box-shadow: none; color: var(--tl-fg-4); font: inherit; font-size: var(--tl-text-xs, 11px); cursor: pointer; }
+#codex-overleaf-panel .run-peek-more { display: block; margin: 0 0 2px 25px; min-height: 0; height: auto; padding: 0; border: 0; background: none; box-shadow: none; color: var(--tl-fg-3); font: inherit; font-size: var(--tl-text-xs, 11px); cursor: pointer; }
 #codex-overleaf-panel .run-peek-more:hover { color: var(--tl-fg-1); }
 #codex-overleaf-panel .run-peek-more:focus-visible { outline: 2px solid var(--tl-accent); outline-offset: 1px; }
 @keyframes tl-peek-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
@@ -4774,7 +4797,7 @@
 #codex-overleaf-panel .run-workflow-plan { display: grid; gap: 2px; margin: 4px 0; }
 #codex-overleaf-panel .run-workflow-plan-step { overflow-wrap: anywhere; }
 #codex-overleaf-panel .run-workflow-plan-step[data-status="in_progress"] { color: var(--tl-fg-1); }
-#codex-overleaf-panel .run-workflow-plan-step[data-status="completed"] { color: var(--tl-fg-4); }
+#codex-overleaf-panel .run-workflow-plan-step[data-status="completed"] { color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-workflow-trimmed { margin: 2px 0; }
 #codex-overleaf-panel .run-workflow-command,
 #codex-overleaf-panel .run-workflow-output,
@@ -4986,7 +5009,7 @@
 #codex-overleaf-panel .run-final-answer__fact[data-tone="warn"] { color: var(--tl-review); }
 #codex-overleaf-panel .run-final-answer__fact[data-tone="warn"][data-fact="skip"]::before { content: "\26A0\FE0E  "; }
 #codex-overleaf-panel .run-final-answer__fact[data-tone="fail"] { color: var(--tl-fail); }
-#codex-overleaf-panel .run-final-answer__facts-more { display: inline-flex; align-items: center; gap: 2px; color: var(--tl-fg-4); }
+#codex-overleaf-panel .run-final-answer__facts-more { display: inline-flex; align-items: center; gap: 2px; color: var(--tl-fg-3); }
 #codex-overleaf-panel .run-final-answer__facts-sum:hover .run-final-answer__facts-more { color: var(--tl-fg-2); }
 #codex-overleaf-panel .run-final-answer__facts-more .codex-glyph { width: 11px; height: 11px; transition: transform var(--m-base, 180ms) var(--m-ease, ease); }
 #codex-overleaf-panel .run-final-answer__facts[data-open="true"] .run-final-answer__facts-more .codex-glyph { transform: rotate(90deg); }
@@ -5954,7 +5977,7 @@
 #codex-overleaf-panel .codex-context-usage-percent { display: block; color: var(--tl-fg-1); font-size: 22px; font-weight: 600; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #codex-overleaf-panel .codex-context-usage-percent small { margin-left: 1px; color: var(--tl-fg-3); font-size: var(--tl-text-sm, 12px); font-weight: 500; letter-spacing: 0; }
 #codex-overleaf-panel .codex-context-usage:is([data-level="high"], [data-level="near-limit"]) .codex-context-usage-percent { color: var(--context-usage-level); }
-#codex-overleaf-panel .codex-context-usage[data-unknown="true"] .codex-context-usage-percent { color: var(--tl-fg-4); }
+#codex-overleaf-panel .codex-context-usage[data-unknown="true"] .codex-context-usage-percent { color: var(--tl-fg-3); }
 #codex-overleaf-panel .codex-context-usage-spinner { display: inline-grid; color: var(--tl-accent); }
 #codex-overleaf-panel .codex-context-usage-spinner .codex-glyph { width: 18px; height: 18px; stroke-width: 1.5; animation: tl-spin 900ms linear infinite; }
 #codex-overleaf-panel .codex-context-usage-chip { display: inline-block; padding: 2px 7px; border-radius: 999px; background: var(--tl-accent-wash); color: var(--tl-accent); font-size: var(--tl-text-xs, 11px); font-weight: 500; }
@@ -6111,7 +6134,7 @@
 #codex-overleaf-panel .codex-model-config-divider {
   height: 1px;
   margin: 6px 0;
-  background: var(--tl-surface-2);
+  background: var(--tl-border-strong);
 }
 
 /* The section rule sets display, which would override the hidden attribute. */
@@ -6679,7 +6702,7 @@
 
 #codex-overleaf-panel .codex-diff-hunk-location {
   padding: 2px 8px 0;
-  color: var(--tl-fg-4);
+  color: var(--tl-fg-3);
   font-size: var(--tl-text-xs, 11px);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -8274,7 +8297,7 @@ button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2
 #codex-overleaf-panel .run-compaction-glyph { display: inline-grid; place-items: center; color: var(--tl-accent); }
 #codex-overleaf-panel .run-compaction-glyph .codex-glyph { width: 13px; height: 13px; stroke-width: 1.5; }
 #codex-overleaf-panel .run-compaction[data-state="running"] .run-compaction-glyph::before { content: ""; box-sizing: border-box; width: 11px; height: 11px; border: 2px solid var(--tl-border-strong); border-top-color: var(--tl-accent); border-radius: 50%; animation: tl-spin var(--tl-m-spin) linear infinite; }
-#codex-overleaf-panel .run-compaction-time { color: var(--tl-fg-4); font-variant-numeric: tabular-nums; }
+#codex-overleaf-panel .run-compaction-time { color: var(--tl-fg-3); font-variant-numeric: tabular-nums; }
 #codex-overleaf-panel .run-compaction-time:empty { display: none; }
 #codex-overleaf-panel .run-compaction-sub { margin-top: 6px; color: var(--tl-fg-3); font-size: var(--tl-text-xs, 11px); line-height: 1.5; text-align: center; text-wrap: balance; }
 #codex-overleaf-panel .run-compaction-sub[hidden] { display: none; }
@@ -8394,6 +8417,8 @@ button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2
 #codex-overleaf-panel .run-status[data-presence="partly-written"],
 #codex-overleaf-panel .run-status[data-presence="not-written"] { color: var(--tl-review) !important; }
 #codex-overleaf-panel .run-status[data-presence="check-overleaf"] { color: var(--tl-fail) !important; }
+/* Changes the user chose to skip: a neutral header, never a warning. */
+#codex-overleaf-panel .run-status[data-presence="declined"] { color: var(--tl-fg-2) !important; }
 #codex-overleaf-panel .run-card[data-outcome-tone="neutral"] .run-status { color: var(--tl-fg-2) !important; }
 #codex-overleaf-panel .run-card:has(.run-outcome [data-recovery-action="edit-resend"]) [data-run-edit] { display: none; }
 #codex-overleaf-panel .run-card:has(.run-completion-report :is([data-recovery-action="retry-sync"], [data-recovery-action="check-save"])) [data-run-sync-retry] { display: none; }

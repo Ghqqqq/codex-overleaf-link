@@ -253,7 +253,7 @@
       if (state.idle) refreshWord(state);
     }
 
-    // facts: { kind: 'done' | 'stopped' | 'failed' | 'plain', text, elapsedMs, files, added, removed,
+    // facts: { kind: 'done' | 'stopped' | 'failed' | 'declined' | 'plain', text, elapsedMs, files, added, removed,
     //          steps, compiled, projectId, animate }
     function paintSettled(el, facts = {}) {
       if (!el) return;
@@ -268,7 +268,8 @@
         el.innerHTML = settledHtml({ ...facts, firstCompile }, tx, formatElapsed);
       } else if (['failed', 'not-started', 'not-started-cancelled'].includes(facts.kind)) {
         el.innerHTML = icon(facts.kind === 'not-started-cancelled' ? 'minus' : 'alert') + '<span>' + escapeHtml(facts.text) + '</span>';
-      } else if (['didnt-finish', 'partly-written', 'not-written', 'check-overleaf'].includes(facts.kind)) {
+      } else if (['didnt-finish', 'partly-written', 'not-written', 'check-overleaf', 'declined'].includes(facts.kind)) {
+        // A declined upload or deletion is the user's choice: a neutral mark, never an alert.
         el.innerHTML = icon(facts.kind === 'check-overleaf' ? 'alert' : facts.kind === 'partly-written' ? 'half' : 'minus') + '<span>' + escapeHtml(facts.text) + '</span>'
           + (Number.isFinite(facts.elapsedMs) ? '<span class="run-summary-sep">·</span><span>' + escapeHtml(formatElapsed(facts.elapsedMs)) + '</span>' : '');
       } else {

@@ -39,7 +39,9 @@
     'antigravity_rate_limited', 'antigravity_prompt_too_large', 'antigravity_runtime_error',
     'provider_rate_limited', 'provider_quota_exceeded', 'provider_connection_timeout',
     // The task never started; once the other task ends, sending it again is the fix.
-    'codex_project_locked'
+    'codex_project_locked',
+    // Nothing was sent and nothing was found; sending again reruns the check.
+    'sensitive_scan_unavailable'
   ]);
   const NATIVE_SETUP_FAILURE_CODES = new Set([
     'native_bridge_unavailable', 'native_protocol_incompatible'

@@ -69,6 +69,10 @@
         notices.set(report, { notice: outcomeTarget, unconfirmed, failure, file: safeProjectPath(failure?.file), brand });
         return;
       }
+      // Declining an upload or a deletion is the user's choice, not a failure to report.
+      const failures = Array.isArray(facts.failures) && facts.failures.length ? facts.failures : failure ? [failure] : [];
+      if (!unconfirmed && failures.length && !facts.compaction?.omittedFailures
+        && failures.every(item => FailureReasons?.isUserDeclinedFailure?.(item))) return;
 
       const notice = documentRef.createElement('aside');
       notice.className = 'run-feedback';

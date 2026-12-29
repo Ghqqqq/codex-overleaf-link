@@ -521,7 +521,7 @@
     renderMarkdownInlineText,
     renderMarkdownBlockText,
     decorateCompletionReport: (container, options) => Modules.MarkdownDomRenderer.decorateCompletionReport(container,
-      { ...options, formatOperationType, openChangedFile: openProjectFileForFailure,
+      { ...options, formatOperationType, openChangedFile: openProjectFileForFailure, showToast: showPluginToast,
         countPatchLines: change => Modules.WrittenChangesView?.countPatchLines?.(change) ?? null }),
     sanitizeAssistantVisibleText,
     sanitizeAssistantVisibleValue,
@@ -2628,7 +2628,7 @@
             reason: finding.detectorId || 'sensitive'
           }))
         });
-        await finishRunView(tx('Blocked: sensitive content review required', '已阻止：需要处理敏感内容'), 'failed');
+        await finishRunView(sensitiveStopStatus(sensitiveFindings), 'failed');
         return;
       }
       if (sensitiveFindings.findings.length) {
@@ -2683,7 +2683,7 @@
               path: finding.path || finding.source || 'task', reason: finding.detectorId || 'sensitive'
             }))
           });
-          await finishRunView(tx('Blocked: sensitive content review required', '已阻止：需要处理敏感内容'), 'failed');
+          await finishRunView(sensitiveStopStatus(retryFindings), 'failed');
           return;
         }
         if (retryFindings.findings.length) {
@@ -4344,6 +4344,14 @@
       ? StorageDb.buildAuditLogRecord(final)
       : final;
     return StorageDb.putRecord('auditLogs', record).catch(() => null);
+  }
+
+  // A scan that could not run found nothing; only real findings need review.
+  function sensitiveStopStatus(result) {
+    const scanOnly = result?.scanFailed === true && (result.findings || [])
+      .every(finding => finding?.detectorId === 'mirror-sensitive-scan-unavailable');
+    return scanOnly ? tx('Stopped: the sensitive content check did not finish', '已停止：敏感内容检查未完成')
+      : tx('Blocked: sensitive content review required', '已阻止：需要处理敏感内容');
   }
 
   async function runSensitivePreflight(options) {
@@ -9417,6 +9425,12 @@
     }
     if (key === 'localWorkspaceCreate') {
       return tx('Synced a new file from the local workspace.', '同步本地工作区中的新文件。');
+    }
+    if (key === 'localWorkspaceBinaryCreate') {
+      return tx('Uploaded a new file from the local workspace.', '从本地工作区上传了新文件。');
+    }
+    if (key === 'localWorkspaceBinaryOverwrite') {
+      return tx('Replaced this file with the local workspace version.', '用本地工作区中的版本替换了这个文件。');
     }
     return localizeVisibleReason(operation?.reason || '');
   }
