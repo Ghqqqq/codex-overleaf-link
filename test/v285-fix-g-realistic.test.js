@@ -43,6 +43,30 @@ const corpus = [
     body: 'HTTP 429: ' + JSON.stringify({ message: 'Retry later. ' + apiKey }) },
   { name: 'status-prefixed request data', status: 429, code: rate, cliCode: rate, reason: 'HTTP 429:',
     body: 'HTTP 429: {"message":"private-draft quota","model":"m","input":"x"}' },
+  { name: 'qualified Bad Request with an explicit context code', status: 400, code: context, reason: 'Request too long.',
+    body: 'HTTP 400 Bad Request (request id: req_123): {"error":{"code":"context_length_exceeded","message":"Request too long."}}' },
+  { name: 'qualified numeric status', status: 400, code: context, reason: 'Context length exceeded.',
+    body: '400 (Bad Request): {"message":"Context length exceeded."}' },
+  { name: 'qualified Python error', status: 400, code: context, reason: 'Context length exceeded.',
+    body: "Error (code 400): {'message':'Context length exceeded.'}" },
+  { name: 'qualified quota status', status: 429, code: quota, cliCode: quota, reason: 'Insufficient quota.',
+    body: "HTTP 429 Too Many Requests (request id: abc): {'message':'Insufficient quota.'}" },
+  { name: 'context with a trailing request id', status: 400, code: context, reason: 'Context length exceeded.',
+    body: 'HTTP 400: {"message":"Context length exceeded."} (request id: abc)' },
+  { name: 'context with a trailing request object', status: 400, code: context, reason: 'Context length exceeded.',
+    body: 'HTTP 400: {"message":"Context length exceeded."} request={"id":"abc"}' },
+  { name: 'Python context with trailing trace and metadata', status: 400, code: context, reason: 'Context length exceeded.',
+    body: "HTTP 400: {'message':'Context length exceeded.'} (trace: x) metadata={'a':1}" },
+  { name: 'quota with a trailing trace token', status: 429, code: quota, cliCode: quota, reason: 'Insufficient quota.',
+    body: 'HTTP 429: {"message":"Insufficient quota."} trace=req_123' },
+  { name: 'throttling with a hidden credential and misleading metadata', status: 429, code: rate, cliCode: rate,
+    reason: 'Retry later.', body: 'HTTP 429: {"message":"Retry later."} (request id: ' + apiKey + ' quota) metadata={billing:true}' },
+  { name: 'qualified rate label', status: 429, code: rate, cliCode: rate, reason: '',
+    body: 'Rate limit (per minute): {"message":"x"}' },
+  { name: 'request object followed by a request id', status: 400, cliCode: 'provider_request_rejected', reason: 'HTTP 400:',
+    body: 'HTTP 400: {"message":"private-draft","model":"m"} (request id: abc)' },
+  { name: 'message followed by retry prose', status: 400, cliCode: 'provider_request_rejected', reason: 'HTTP 400:',
+    body: 'HTTP 400: {"message":"private-draft"} Please retry.' },
   { name: 'context followed by a qualified request label', status: 400, code: context, reason: overflow,
     body: overflow + ' Request body (truncated): {"message":"private-draft"}' },
   { name: 'context followed by a qualified headers label', status: 400, code: context, reason: 'HTTP 400: ' + overflow,
@@ -164,6 +188,14 @@ for (const { name, status, body, reason = body, code, cliCode } of corpus) {
         else assert.doesNotMatch(protocolError.message, /private-draft|quota/, wireApi + ' HTTP 200');
         if (wireApi === 'chat') {
           assert.equal(protocolError.code, typed ? 'context_length_exceeded' : 'provider_upstream_error');
+          if (typed) {
+            const frame = new Response('data: ' + JSON.stringify(envelope) + '\n\n', {
+              headers: { 'content-type': 'text/event-stream' }
+            });
+            const streamed = await exchange(frame, true);
+            assert.equal(streamed.code, 'context_length_exceeded');
+            assert.equal(streamed.message, reason);
+          }
         }
       } finally {
         await prepared.close();

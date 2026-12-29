@@ -17,12 +17,15 @@ const MAX_LITERAL_DEPTH = 64;
 const OVERSIZED_ERROR = 'The provider returned an oversized error response.';
 // Match a label only at a fragment boundary. HTTP reason phrases (including
 // their last two words for longer phrases) and status codes are prose.
-const FRAGMENT_LABEL = /(?<=((?:[\w-]+[ \t]+)?[\w-]+(?:[ \t]*\([^()\r\n]*\))?\s*[:=]\s*))/y;
+const LABEL = /(?:[\w-]+[ \t]+)?[\w-]+(?:[ \t]*\([^()\r\n]*\))?\s*[:=]\s*/y;
+const FRAGMENT_LABEL = new RegExp('(?<=(' + LABEL.source + '))', 'y');
 const STATUS_PHRASES = new Set(Object.values(STATUS_CODES).map(phrase => phrase.toLowerCase()));
 const STATUS_LABELS = new Set([...STATUS_PHRASES].map(phrase => phrase.split(' ').slice(-2).join(' ')));
 const BRACKETED_PROSE = /\[\s*(?:\d+|\d{4}-\d\d-\d\d(?:[ T][\d:.+Z-]+)?|provider_\w+|codex_context_limit|redacted)\s*\]/iy;
 const ARRAY_OPEN = /\[\s*(?=["[{\d\]-]|true|false|null)/y;
-const FRAGMENT_TRAILER = /^[\s.,;:!?]*$/;
+const ARRAY_TRAILER = /^[\s.,;:!?]*$/;
+const TRAILER_GROUP = /[\s.,;:!?]+|\([^()]*\)/y;
+const TRAILER_VALUE = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;!?()[\]{}"']+/y;
 const OBJECT_OPEN = /\{\s*["}]/y;
 const LITERAL_PREFIX = /[\s[({]*/y;
 const BARE_KEY = /(?<=[_\p{ID_Start}]\p{ID_Continue}*\s*)[:=]/uy;
@@ -46,24 +49,55 @@ function isProviderQuotaError(status, evidence) {
   return QUOTA_MARKERS.test(normalized) || LIMIT_REACHED.test(normalized) || PLAN_EXHAUSTED.test(normalized);
 }
 
+function isStatusLabel(label) {
+  if (!label.trimEnd().endsWith(':')) return false;
+  const words = label.slice(0, label.search(/[:(]/)).trim().toLowerCase().replace(/[ \t]+/g, ' ');
+  return /\b(?:error|\d{3})$/.test(words) || STATUS_LABELS.has(words.replace(/^\d{3} /, ''));
+}
+
 function fragmentStart(text, at) {
   if (!at || !/[:=\s]/.test(text[at - 1])) return at;
   FRAGMENT_LABEL.lastIndex = at;
   const label = FRAGMENT_LABEL.exec(text)?.[1];
-  if (!label) return at;
-  if (label.includes(':') && !label.includes('(')) {
-    const words = label.slice(0, label.indexOf(':')).trim().toLowerCase().replace(/[ \t]+/g, ' ');
-    if (/\b(?:error|\d{3})$/.test(words) || STATUS_LABELS.has(words.replace(/^\d{3} /, ''))) return at;
-  }
-  return at - label.length;
+  return label && !isStatusLabel(label) ? at - label.length : at;
 }
 
 // A label only sees the end of an HTTP phrase. For ambiguous fragments
 // the entire prefix must be status wording, never an example ending in a status.
 function isStatusPrefix(prefix) {
-  const words = prefix.toLowerCase().replace(/\s+/g, ' ').replace(/ ?[:-]$/, '');
+  let words = prefix.toLowerCase().replace(/\s+/g, ' ').replace(/ ?[:-]$/, '');
+  const qualifier = words.indexOf('(');
+  if (qualifier >= 0) {
+    if (!/^(?:\([^()]*\) ?)+$/.test(words.slice(qualifier))) return false;
+    words = words.slice(0, qualifier).trimEnd();
+  }
   const status = /^(?:(?:http(?:\/[\d.]+)? |error code: ?)?\d{3}|\[ ?\d{3} ?\])(?: (.+))?$/.exec(words);
   return status ? !status[1] || STATUS_PHRASES.has(status[1]) : words === 'error' || STATUS_PHRASES.has(words);
+}
+
+// Consume the entire suffix without interpreting any of its values as
+// evidence. Unlabeled prose or an incomplete value disqualifies the object.
+function isDiagnosticTrailer(text, at) {
+  while (at < text.length) {
+    TRAILER_GROUP.lastIndex = at;
+    if (TRAILER_GROUP.test(text)) {
+      at = TRAILER_GROUP.lastIndex;
+      continue;
+    }
+    LABEL.lastIndex = at;
+    const label = LABEL.exec(text)?.[0];
+    if (!label || isStatusLabel(label)) return false;
+    at = LABEL.lastIndex;
+    if (text[at] === '{' || text[at] === '[') {
+      at = candidateEnd(text, at).end;
+      if (at < 0) return false;
+    } else {
+      TRAILER_VALUE.lastIndex = at;
+      if (!TRAILER_VALUE.test(text)) return false;
+      at = TRAILER_VALUE.lastIndex;
+    }
+  }
+  return true;
 }
 
 // Only an oversized input may use a partial envelope for evidence. Remember
@@ -246,8 +280,11 @@ function scanDiagnosticText(text, truncated = false) {
   function standaloneEnvelope(value, start, end) {
     const prefix = text.slice(0, start).trim();
     if (prefix && !isStatusPrefix(prefix)) return;
-    if (!Array.isArray(value)) return isDiagnosticEnvelope(value) ? value : undefined;
-    if (truncated || !value.length) return;
+    if (!Array.isArray(value)) {
+      if (isDiagnosticEnvelope(value) && (end < 0 || isDiagnosticTrailer(text, end))) return value;
+      return;
+    }
+    if (truncated || !value.length || !ARRAY_TRAILER.test(text.slice(end))) return;
     // Only a standalone array can carry provider-specific metadata. Every
     // item must be an envelope even though only the first supplies evidence.
     const whole = !prefix && !text.slice(end).trim();
@@ -316,7 +353,7 @@ function scanDiagnosticText(text, truncated = false) {
       if (whole || (candidate !== rejected && (python || ENVELOPE_FIELD.test(candidate)))) {
         const body = python ? pythonEnvelope(candidate) : parseFragment(candidate);
         if (body && (whole || isErrorEnvelope(body))) return { body, start: i, hidden };
-        if (body && !lastEnd && (end < 0 || FRAGMENT_TRAILER.test(text.slice(end)))) {
+        if (body && !lastEnd) {
           const envelope = standaloneEnvelope(body, i, end);
           if (envelope) return { body: envelope, start: i };
         }
@@ -328,7 +365,7 @@ function scanDiagnosticText(text, truncated = false) {
     if (end < 0) break;
     i = end - 1;
   }
-  if (arrayEnd > arrayStart && FRAGMENT_TRAILER.test(text.slice(arrayEnd))) {
+  if (arrayEnd > arrayStart && ARRAY_TRAILER.test(text.slice(arrayEnd))) {
     const items = parseFragment(text.slice(arrayStart, arrayEnd));
     // Gemini wraps its error in a top-level array. A trailing example or
     // request dump remains excluded, even if it also contains an error.
