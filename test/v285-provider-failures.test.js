@@ -8,6 +8,7 @@ const path = require('node:path');
 const { translateRawError } = require('../extension/src/shared/agentTranscript');
 const { prepareProviderLaunch } = require('../native-host/src/codexProviderLaunch');
 const { classifyProviderFailure } = require('../native-host/src/codexProviderTest');
+const { sanitizeProviderMessage } = require('../native-host/src/providerRedaction');
 const { handleProviderRequest, providerErrorResponse } = require('../native-host/src/providerRuntime');
 
 const draft = {
@@ -99,12 +100,16 @@ test('provider save retains the specific validation reason without copying crede
   assert.doesNotMatch(JSON.stringify(invalidModel), /test-fixture/);
 });
 
-test('a provider test retains the upstream code and reason when the CLI reports only the HTTP status', async t => {
+function probeEnvironment(t) {
   const env = isolatedStore(t);
   const root = env.CODEX_OVERLEAF_PROVIDER_STORE_DIR;
   const command = path.join(root, process.platform === 'win32' ? 'codex.cmd' : 'codex');
   const script = path.join(root, 'probe.cjs');
   fs.writeFileSync(script, `
+    if (process.env.TEST_CLI_ERROR) {
+      console.error(process.env.TEST_CLI_ERROR);
+      process.exit(1);
+    }
     const config = require('node:fs').readFileSync(process.env.CODEX_HOME + '/config.toml', 'utf8');
     const url = JSON.parse(config.split('\\n').find(line => line.includes('.base_url=')).split('=')[1]);
     fetch(url + '/responses', {
@@ -119,17 +124,167 @@ test('a provider test retains the upstream code and reason when the CLI reports 
   fs.writeFileSync(command, process.platform === 'win32'
     ? '@"%TEST_NODE%" "%TEST_SCRIPT%"\r\n'
     : `#!${process.execPath}\nrequire(${JSON.stringify(script)});\n`, { mode: 0o755 });
+  return { ...process.env, ...env, CODEX_OVERLEAF_CODEX_PATH: command,
+    TEST_NODE: process.execPath, TEST_SCRIPT: script, TEST_CLI_ERROR: '' };
+}
+
+test('a provider test retains the upstream code and reason when the CLI reports only the HTTP status', async t => {
   const upstream = t.mock.method(global, 'fetch', async () => Response.json({
     error: { code: 'insufficient_quota', message: 'Workspace suspended for synthetic-secret, Bearer demo-token' }
   }, { status: 429 }));
   const result = await handleProviderRequest({
     id: 'test', method: 'codex.providers.test',
     params: { draft, operationId: 'probe', secretMutation: { kind: 'replace', value: 'synthetic-secret' } }
-  }, {
-    ...process.env, ...env, CODEX_OVERLEAF_CODEX_PATH: command, TEST_NODE: process.execPath, TEST_SCRIPT: script
-  });
+  }, probeEnvironment(t));
   assert.equal(upstream.mock.callCount(), 1);
   assert.equal(result.error.code, 'provider_quota_exceeded');
   assert.match(result.error.message, /Workspace suspended/);
   assert.doesNotMatch(JSON.stringify(result), /synthetic-secret|demo-token/);
+});
+
+const send = global.fetch;
+
+async function bridgeFailure(options, status) {
+  const prepared = await prepareProviderLaunch({
+    wireApi: 'responses', baseUrl: draft.baseUrl, modelId: draft.defaultModelId, ...options
+  });
+  try {
+    const response = await send(prepared.launch.baseUrl + '/responses', {
+      method: 'POST', headers: { authorization: 'Bearer ' + prepared.launch.apiKey },
+      body: JSON.stringify({ model: draft.defaultModelId, input: 'probe' })
+    });
+    assert.equal(response.status, status);
+    return (await response.json()).error;
+  } finally {
+    await prepared.close();
+  }
+}
+
+for (const wireApi of ['responses', 'chat', 'anthropic']) {
+  test(wireApi + ' redacts normalized and folded wire credentials', async t => {
+    const upstream = t.mock.method(global, 'fetch', async (_url, { headers }) => Response.json({
+      error: { message: 'Payment required for ' + headers.get('X-Vendor-Auth') + ', X-Vendor-Auth: known-\nmarker' }
+    }, { status: 402 }));
+    const error = await bridgeFailure({
+      wireApi, apiKey: 'known-marker ', authMode: 'custom', apiKeyHeaderName: 'X-Vendor-Auth'
+    }, 402);
+    assert.equal(upstream.mock.calls[0].arguments[1].headers.get('X-Vendor-Auth'), 'known-marker');
+    assert.match(error.message, /Payment required/);
+    assert.doesNotMatch(error.message, /known-|marker/);
+  });
+}
+
+test('a stored key stays private when Headers trims its trailing space', async t => {
+  const env = probeEnvironment(t);
+  const saved = await handleProviderRequest({
+    id: 'save', method: 'codex.providers.upsert',
+    params: { draft, secretMutation: { kind: 'replace', value: 'known-marker ' } }
+  }, env);
+  assert.equal(saved.ok, true);
+  t.mock.method(global, 'fetch', async () => Response.json({
+    error: { message: 'Payment required for known-marker' }
+  }, { status: 402 }));
+  const result = await handleProviderRequest({
+    id: 'probe', method: 'codex.providers.test',
+    params: { draft, operationId: 'saved', profileId: saved.result.savedProviderId,
+      expectedRevision: 1, secretMutation: { kind: 'unchanged' } }
+  }, env);
+  assert.equal(result.error.code, 'provider_quota_exceeded');
+  assert.match(result.error.message, /Payment required/);
+  assert.doesNotMatch(result.error.message, /known-marker/);
+});
+
+test('authorization parsing preserves the a294c48 bearer redaction through CLI and RPC', () => {
+  const input = 'Authorization: invalid Bearer sample-marker';
+  const baseline = 'Authorization: invalid Bearer [redacted]';
+  const failure = classifyProviderFailure(input, 1);
+  const rpc = providerErrorResponse('test', failure);
+  // Additional masking of the invalid authorization scheme is allowed.
+  assert.equal(sanitizeProviderMessage(input), sanitizeProviderMessage(baseline));
+  assert.doesNotMatch(failure.message + rpc.error.message, /sample-marker/);
+  assert.match(rpc.error.message, /\[redacted\]/);
+});
+
+const custom = { customHeaders: { 'X-Auth': 'header-marker' }, queryParams: { auth: 'query-marker' } };
+const reflected = 'Account disabled for header-marker, query-marker, https://example.invalid/?auth=url-marker&other=extra-marker';
+
+test('reflected header and query values stay out of bridge and RPC diagnostics', async t => {
+  const upstream = t.mock.method(global, 'fetch', async () => Response.json({
+    error: { message: reflected }
+  }, { status: 402 }));
+  const env = probeEnvironment(t);
+  const bridge = await bridgeFailure(custom, 402);
+  const rpc = await handleProviderRequest({
+    id: 'probe', method: 'codex.providers.test', params: { draft: { ...draft, ...custom }, operationId: 'custom' }
+  }, env);
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.equal(rpc.error.code, 'provider_quota_exceeded');
+  upstream.mock.mockImplementation(async () => Response.json({ error: { message: reflected } }, { status: 403 }));
+  const forbidden = await bridgeFailure(custom, 403);
+  for (const error of [bridge, rpc.error, forbidden]) {
+    assert.match(error.message, /Account disabled/);
+    assert.doesNotMatch(error.message, /-marker/);
+  }
+  const invalid = await handleProviderRequest({
+    id: 'save', method: 'codex.providers.upsert',
+    params: { draft: { ...draft, models: ['header-marker!query-marker'],
+      customHeaders: JSON.stringify(custom.customHeaders), queryParams: JSON.stringify(custom.queryParams) } }
+  }, env);
+  assert.equal(invalid.error.code, 'provider_model_not_configured');
+  assert.doesNotMatch(invalid.error.message, /-marker/);
+});
+
+test('the CLI fallback redacts configured headers and reflected query parameters without an HTTP response', async t => {
+  const result = await handleProviderRequest({
+    id: 'probe', method: 'codex.providers.test', params: { draft: { ...draft, ...custom }, operationId: 'cli' }
+  }, { ...probeEnvironment(t), TEST_CLI_ERROR: reflected });
+  assert.match(result.error.message, /Account disabled/);
+  assert.doesNotMatch(result.error.message, /-marker/);
+});
+
+for (const status of [403, 429]) {
+  test('HTTP ' + status + ' uses nested quota evidence without displaying diagnostic metadata', async t => {
+    const body = { error: { message: 'Account disabled', details: [{ reason: 'INSUFFICIENT_QUOTA' }] } };
+    t.mock.method(global, 'fetch', async () => Response.json(body, { status }));
+    const bridge = await bridgeFailure({}, status);
+    const failure = classifyProviderFailure('HTTP ' + status + ': ' + JSON.stringify(body), 1);
+    assert.equal(failure.code, 'provider_quota_exceeded');
+    assert.equal(translateRawError(bridge.message).failureCode, 'provider_quota_exceeded');
+    for (const { message } of [bridge, failure]) {
+      assert.match(message, /Account disabled/);
+      assert.doesNotMatch(message, /INSUFFICIENT_QUOTA/);
+    }
+  });
+}
+
+test('an Unlimited plan name does not override a credential rejection', () => {
+  assert.equal(classifyProviderFailure('HTTP 403 Invalid API key for this plan (Unlimited)', 1).code,
+    'provider_auth_rejected');
+});
+
+test('per-minute throttling on a named plan stays distinct from plan exhaustion', () => {
+  assert.equal(classifyProviderFailure('HTTP 429 Too many requests for plan Pro. Rate limit 5 requests/minute.', 1).code,
+    'provider_rate_limited');
+  for (const cause of ['plan limit reached', 'balance is too low', 'payment required', 'exceeded your current quota']) {
+    assert.equal(classifyProviderFailure('HTTP 429 ' + cause, 1).code, 'provider_quota_exceeded');
+  }
+});
+
+test('a padded quota error preserves its specific reason within the byte budget', async t => {
+  t.mock.method(global, 'fetch', async () => Response.json({
+    error: { message: 'Account disabled', code: 'insufficient_quota' }, padding: 'x'.repeat(65536)
+  }, { status: 429 }));
+  const error = await bridgeFailure({}, 429);
+  assert.equal(translateRawError(error.message).failureCode, 'provider_quota_exceeded');
+  assert.match(error.message, /Account disabled/);
+  assert.doesNotMatch(error.message, /padding/);
+});
+
+test('a multibyte error beyond the diagnostic byte budget reports its size without a body fragment', async t => {
+  t.mock.method(global, 'fetch', async () => Response.json({
+    error: { message: 'private-marker' }, padding: '測'.repeat(96 * 1024)
+  }, { status: 402 }));
+  const error = await bridgeFailure({}, 402);
+  assert.match(error.message, /oversized|too large|size limit/i);
+  assert.doesNotMatch(error.message, /marker|測/);
 });

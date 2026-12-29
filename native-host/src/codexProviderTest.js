@@ -11,6 +11,7 @@ const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexComman
 const { applyProviderEnvironment, buildProviderConfigArgs, prepareProviderLaunch } = require('./codexProviderLaunch');
 const { describeProviderFailure } = require('./providerHttp');
 const { providerError } = require('./providerProfile');
+const { providerDiagnosticSecrets } = require('./providerRedaction');
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const TEST_PROMPT = 'Use the shell tool to read provider-step-one.txt. It contains the name of a second file. Then use a separate shell tool call to read that second file. Reply only with the exact contents of the second file.';
@@ -23,7 +24,8 @@ async function runProviderConnectionTest({ launch, env = process.env, signal } =
     try {
       throwIfTestCancelled(ownedSignal);
       return await runProviderConnectionTestProcess({
-        launch: prepared.launch, env, signal: ownedSignal, secrets: [launch.apiKey, prepared.launch.apiKey]
+        launch: prepared.launch, env, signal: ownedSignal,
+        secrets: [...providerDiagnosticSecrets(launch), prepared.launch.apiKey]
       });
     } finally {
       await prepared.close();

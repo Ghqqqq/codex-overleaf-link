@@ -1,47 +1,67 @@
 'use strict';
 
 const { providerError } = require('./providerProfile');
-const { sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
+const { providerDiagnosticSecrets, sanitizeProviderMessage, sanitizeProviderReason } = require('./providerRedaction');
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'];
-const MAX_ERROR_BYTES = 64 * 1024; // Same diagnostic window as the three bridges.
-// Match AgentTranscript's billing and plan limits plus balance errors.
-const QUOTA_MARKERS = /quota|billing|credits?(?![a-z])|balance(?![a-z])|(?:usage|credit|spend(?:ing)?)[_ -]?(?:hard[_ -]?)?limit|(?:^|[^a-z])plan.{0,40}(?:limit|exhausted)|余额不足|额度不足|配额不足/i;
+// Parse a complete error before the bridges' smaller forwarding window. Never
+// parse or display a byte-truncated JSON string or a partial credential.
+const MAX_ERROR_BYTES = 256 * 1024;
+const QUOTA_MARKERS = [
+  /\b(?:billing|payment required|credit balance)\b/i,
+  /\b(?:insufficient|exhausted|depleted|low|no|not enough|out of) (?:account )?(?:quota|balance|credits?)\b/i,
+  /\bexceeded (?:your |the )?(?:current )?quota\b/i,
+  /\b(?:quota|balance|credits?) (?:(?:is|are|has been) )?(?:insufficient|exhausted|depleted|exceeded|reached|(?:too )?low|empty|used up)\b/i,
+  /\bplan (?:(?:is|has been) )?exhausted\b/i,
+  /\b(?:quota|usage|credit|spend(?:ing)?|plan) (?:hard )?limit (?:(?:has been|is) )?(?:reached|exceeded|exhausted)\b/i,
+  /余额不足|额度不足|配额不足|配额已用尽/
+];
 const errorContexts = new WeakMap();
 
 function isProviderQuotaError(status, evidence) {
-  return status === 402 || ([403, 429].includes(status) && QUOTA_MARKERS.test(evidence));
+  if (status === 402) return true;
+  if (status !== 403 && status !== 429) return false;
+  const normalized = evidence.replace(/[_ \t-]+/g, ' ');
+  return QUOTA_MARKERS.some(pattern => pattern.test(normalized));
 }
 
-// The CLI may wrap an upstream error in a log line. Only display diagnostic
-// fields, never a serialized request, headers, or the entire CLI transcript.
-function providerErrorFields(text) {
+// Look only in diagnostic envelopes, including details[].reason. Metadata can
+// classify a failure but is never a substitute for a display message.
+function quotaEvidence(value, depth = 0) {
+  if (!value || depth > 5) return '';
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(item => quotaEvidence(item, depth + 1)).join('\n');
+  const fields = [value.code, value.error_code, value.type, value.status, value.reason, value.message,
+    value.description, value.msg, value.error_description].filter(item => typeof item === 'string');
+  for (const nested of [value.error, value.errors, value.detail, value.details]) {
+    if (nested) fields.push(quotaEvidence(nested, depth + 1));
+  }
+  return fields.join('\n');
+}
+
+function parseProviderError(text) {
+  if (typeof text !== 'string') return null;
   const start = text.indexOf('{');
   if (start === -1) return null;
   try {
-    const body = JSON.parse(text.slice(start, text.lastIndexOf('}') + 1));
-    const error = body.error || body.errors?.[0] || body;
-    return [error.message, body.message, error, error.detail, body.detail, error.reason,
-      error.description, body.error_description, error.msg, error.code, body.code,
-      error.error_code, body.error_code, error.type, body.type]
-      .filter(item => typeof item === 'string' && item.trim());
+    return JSON.parse(text.slice(start, text.lastIndexOf('}') + 1));
   } catch (_) {
     return null;
   }
 }
 
-function describeProviderFailure(status, value, secrets = []) {
-  const text = String(value || '').trim();
-  const fields = providerErrorFields(text);
+function describeProviderFailure(status, value, secrets = [], body = parseProviderError(value)) {
   let reason;
   let evidence;
-  if (fields) {
-    reason = fields[0];
-    evidence = fields.length ? fields.join('\n') : text;
+  if (body) {
+    const error = body.error || body.errors?.[0] || body;
+    reason = [error.message, body.message, error, error.detail, body.detail, error.description,
+      body.error_description, error.msg, error.reason].find(item => typeof item === 'string' && item.trim());
+    evidence = quotaEvidence(body);
   } else {
     // Redact before selecting a line so a wrapped Authorization value cannot
     // lose its label. Avoid echoing fragments of malformed JSON.
-    evidence = text && sanitizeProviderMessage(text, secrets, Infinity);
+    evidence = value ? sanitizeProviderMessage(value, secrets, Infinity) : '';
     const lines = evidence.split('{', 1)[0].trim().split(/\r?\n/);
     reason = lines.findLast(line => /\berror:/i.test(line)) || lines.at(-1);
   }
@@ -74,10 +94,10 @@ async function fetchProvider(url, options, launch = {}) {
     const response = await fetch(current, { ...options, method, body, headers, redirect: 'manual' });
     const location = response.headers.get('location');
     if (!REDIRECT_STATUSES.has(response.status) || location === null) {
-      if (!response.ok && (launch.connectionTest || [402, 403, 429].includes(response.status))) {
+      if (!response.ok) {
         const failure = { status: response.status, quota: response.status === 402 };
         if (launch.connectionTest) launch.connectionTest.failure = failure;
-        errorContexts.set(response, { failure, apiKey: launch.apiKey });
+        errorContexts.set(response, { failure, secrets: providerDiagnosticSecrets(launch, headers) });
       }
       return response;
     }
@@ -105,38 +125,62 @@ async function fetchProvider(url, options, launch = {}) {
 // The bridges forward only error.message, and the CLI can discard even that.
 // Retain the sanitized failure for this probe only, using the same body read
 // and idle deadline as the bridge. Preserve a quota marker for ordinary runs.
-function providerResponseText(response, text) {
+function providerResponseText(response, text, oversized = false) {
   const context = errorContexts.get(response);
   if (!context) return text;
   errorContexts.delete(response);
-  const { failure, apiKey } = context;
-  // Never take a partial credential from an oversized error body.
-  if (text.length > MAX_ERROR_BYTES) failure.quota = isProviderQuotaError(response.status, text);
-  else Object.assign(failure, describeProviderFailure(response.status, text, [apiKey]));
-  if (!failure.quota) return text;
+  const { failure, secrets } = context;
+  if (oversized) {
+    failure.quota = isProviderQuotaError(response.status, text);
+    failure.reason = 'The provider returned an oversized error response.';
+  } else {
+    const body = parseProviderError(text);
+    Object.assign(failure, describeProviderFailure(response.status, text, secrets, body));
+    if (!failure.quota) {
+      // Preserve the error codes and fields used by Chat context recovery and
+      // Anthropic request correction while masking the message they forward.
+      if (!body) return text && sanitizeProviderMessage(text, secrets, Infinity);
+      const target = body.error?.message ? body.error : body;
+      if (!target.message) return text;
+      const safe = typeof target.message === 'string'
+        ? sanitizeProviderMessage(target.message, secrets, Infinity)
+        : failure.reason || 'The provider returned an invalid error message.';
+      if (safe === target.message) return text;
+      target.message = safe;
+      return JSON.stringify(body);
+    }
+  }
   const reason = failure.reason || 'The provider quota or billing limit was reached.';
-  return JSON.stringify({ error: { message: '[provider_quota_exceeded] ' + reason } });
+  return JSON.stringify({ error: { message: failure.quota ? '[provider_quota_exceeded] ' + reason : reason } });
 }
 
-// Preserve ordinary Response.text()/json() capacity and UTF-8 semantics while
-// reporting each body chunk to the existing idle lifecycle. Compact/SSE limits
-// remain in their own readers; this does not introduce a new response cap.
+// Keep successful bodies unchanged. Drain failed requests on the same idle
+// lifecycle but retain only a byte-bounded prefix for oversized diagnostics.
 async function readProviderText(response, onActivity = () => {}) {
   if (!response.body) return providerResponseText(response, '');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const chunks = [];
+  const diagnostic = errorContexts.has(response);
+  let bytes = 0;
   let complete = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       onActivity();
-      chunks.push(decoder.decode(value, { stream: true }));
+      let chunk = value;
+      if (diagnostic) {
+        const available = MAX_ERROR_BYTES - bytes;
+        bytes += value.byteLength;
+        if (available <= 0) continue;
+        if (available < value.byteLength) chunk = value.subarray(0, available);
+      }
+      chunks.push(decoder.decode(chunk, { stream: true }));
     }
     complete = true;
     chunks.push(decoder.decode());
-    return providerResponseText(response, chunks.join(''));
+    return providerResponseText(response, chunks.join(''), diagnostic && bytes > MAX_ERROR_BYTES);
   } finally {
     if (!complete) await reader.cancel().catch(() => {});
     reader.releaseLock();
