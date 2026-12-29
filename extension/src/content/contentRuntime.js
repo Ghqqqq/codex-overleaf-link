@@ -1084,7 +1084,9 @@
   let runQueueScheduler = null;
   let deferredSessionStart = null;
   let runInputCoordinator = null;
-  const activeTurnControl = ActiveTurnControl.create({ chrome });
+  const activeTurnControl = ActiveTurnControl.create({
+    chrome, getAccountScopeId: () => currentRunView?.runAccountScopeId
+  });
   let saveStateTimer = null;
   // Panel width and auto-recompile are global. A choice made while stored
   // state was loading is newer than that snapshot, so hydration keeps it.
@@ -1190,6 +1192,23 @@
   chatQuoteView.start();
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === 'codex-overleaf/run-journal/owner-lost') {
+      sharedSessionViewSync?.showOwnerLoss(message.runId, () => {
+        const display = activeTurnControl.observedOwnerLoss(message, _sender, {
+          accountScopeId: cachedAccountScopeId, projectId: getCurrentProjectId(), session: getActiveSession(state),
+          liveRun: currentRunView, statusText: tr('runOwnerLost')
+        });
+        if (!display) return false;
+        const card = panel?.querySelector(`[data-run-id="${cssEscape(display.id)}"]`);
+        if (card) {
+          const next = renderRunCard(display);
+          next.querySelector('[data-run-status]').style.whiteSpace = 'normal';
+          card.replaceWith(next);
+        }
+        return true;
+      });
+      return false;
+    }
     if (message?.type === 'codex-overleaf/runtime-health-probe') {
       sendResponse?.({
         ok: true, runOwnerProtocol: 2, runOwners: [activeTurnControl.getOwner(), ...(runInputCoordinator?.getQueueOwners() || [])].filter(Boolean),
@@ -3079,7 +3098,19 @@
       setRunning(false);
       nativeChannel.clearActiveRequest();
       stopRunElapsedTick();
-      await flushQueuedSaveState().catch(() => {});
+      const terminal = settlement.requestId && settledView.terminalStatus && Modules.StorageDb.sharedSessionsEnabled?.()
+        && settledView.runProjectId === getCurrentProjectId() && settledView.runAccountScopeId === cachedAccountScopeId;
+      let saved = true;
+      try {
+        await flushQueuedSaveState(terminal ? { requireDurable: true } : null);
+      } catch (error) {
+        saved = false;
+        if (terminal && settledView.runProjectId === getCurrentProjectId()
+          && settledView.runAccountScopeId === cachedAccountScopeId) {
+          if (error.code === 'shared_session_conflict') showTerminalSaveConflict(settledView, settledRecord);
+          else appendStorageNoticeOnce('save-failed', tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`));
+        }
+      }
       // The card is already settled. Retain the owner while Native stops so
       // neither ordinary promotion nor a deferred session start races its lock.
       if (settlement.continueQueue) {
@@ -3089,15 +3120,42 @@
       runCancellationRequested = false;
       runCancellationController = null;
       syncComposerSendAvailability();
-      activeTurnControl.release(settlement.requestId);
+      activeTurnControl.release(settlement.requestId, undefined, !saved);
       if (isExperimentalOtEnabled() || otWarmMirror.requiresMirrorResync(getCurrentProjectId())) {
         try { await resumeOtWarmMirror('run-settled', getPendingMirrorRefresh?.()); }
         catch (_error) { updateOtStatusDisplay('unavailable'); }
       }
-      if (settlement.requestId) {
+      if (settlement.requestId && saved) {
         activeTurnControl.acknowledge(settlement.requestId).catch(() => {});
       }
       runQueueScheduler?.afterSettlement(settlement).catch(() => {});
+    }
+  }
+
+  const terminalSaveConflicts = new Map();
+  function showTerminalSaveConflict(owner, record) {
+    const text = tr('terminalSaveConflict');
+    showPluginToast(text, { status: 'failed', sticky: true, key: 'bgsw-save-conflict:' + owner.recordId });
+    const region = panel?.querySelector('[data-toast-region]');
+    const toast = Array.from(region?.children || []).findLast(item => item.dataset.baseText === text);
+    terminalSaveConflicts.set(owner.nativeRequestId, {
+      accountScopeId: owner.runAccountScopeId, projectId: owner.runProjectId,
+      sessionId: owner.sessionId, runId: owner.recordId, status: owner.terminalStatus, finishedAt: record?.finishedAt,
+      reportAt: record?.events?.findLast(event => event.kind === 'report')?.timestamp, toast
+    });
+  }
+
+  function clearSavedTerminalConflicts(written) {
+    for (const [requestId, conflict] of terminalSaveConflicts) {
+      const session = written?.find(item => item.id === conflict.sessionId && item.accountScopeId === conflict.accountScopeId
+        && item.projectId === conflict.projectId);
+      const run = session?.runs?.find(item => item.id === conflict.runId && item.nativeRequestId === requestId);
+      if (!run || run.forkSnapshot || run.runProjectId !== conflict.projectId || run.status !== conflict.status
+        || !run.finishedAt || run.finishedAt !== conflict.finishedAt
+        || (conflict.reportAt && !run.events?.some(event => event.kind === 'report' && event.timestamp === conflict.reportAt))) continue;
+      terminalSaveConflicts.delete(requestId);
+      if (!Array.from(terminalSaveConflicts.values()).some(item => item.toast === conflict.toast)) conflict.toast?.remove();
+      activeTurnControl.acknowledge(requestId).catch(() => {});
     }
   }
 
@@ -3968,6 +4026,16 @@
         && currentRunView.sessionId === session.id && currentRunView.runProjectId === projectKey,
       getActiveSession: () => getActiveSession(state),
       createInterruptedRun: journal => ActiveTurnControl.createInterruptedRun(journal, projectKey, tr('restoredRunStoppedStatus')),
+      recoverAnswer: (session, record, answer, at) => {
+        const assistantMessage = sanitizeAssistantVisibleText(answer);
+        const result = buildSessionHistoryResult({ assistantMessage });
+        return {
+          report: { kind: 'report', status: 'completed', title: tx('Task report', '本轮完成报告'),
+            timestamp: at, detailStructured: { conclusion: assistantMessage } },
+          history: session.history?.some(entry => entry.at === at && entry.result === result)
+            ? session.history : recordSessionResult(session, { task: record.task, result, at }).history
+        };
+      },
       onRawEvent: (raw, { record, session, sequence }) => storeContextUsage(raw, record, session, sequence),
       mapEvent: (raw, journal) => ActiveTurnControl.mapRecoveredEvent(raw, journal, {
         mapActivity: value => mapAgentEventToActivity(value, {
@@ -6589,6 +6657,7 @@
           });
         }
         if (committed.ok) {
+          clearSavedTerminalConflicts(written);
           if (savedDraft && pendingDraftSave === savedDraft) {
             const captured = stateSnapshot.sessions.find(item => item.id === stateSnapshot.activeSessionId);
             const stored = (written || []).find(session => session.id === stateSnapshot.activeSessionId);
@@ -6649,6 +6718,15 @@
         emitStorageQuotaFailure(error, fallbackError);
       }
       if (typeof appendStorageNoticeOnce === 'function') {
+        // Earlier snapshots can conflict transiently. The final durable
+        // flush owns the notice, including later saves of this same draft.
+        if (error?.code === 'shared_session_conflict') {
+          const owner = readLiveRunViewForSaveStateGuard();
+          if (owner?.nativeRequestId && owner.runProjectId === getCurrentProjectId()
+            && owner.runAccountScopeId === cachedAccountScopeId && (owner.terminalStatus || owner.sessionId === state.activeSessionId)) return;
+          if (Array.from(terminalSaveConflicts.values()).some(item => item.projectId === getCurrentProjectId()
+            && item.accountScopeId === cachedAccountScopeId && item.sessionId === state.activeSessionId)) return;
+        }
         appendStorageNoticeOnce('save-failed', tx(`Failed to save session state: ${localizeVisibleReason(error.message)}`, `保存会话状态失败：${localizeVisibleReason(error.message)}`));
       } else {
         throw error;
