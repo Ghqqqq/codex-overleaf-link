@@ -294,6 +294,15 @@ test('folded short keys and authentication headers are redacted before whitespac
     'q7M\n4x and r8 Y5', /q7M|4x|r8|Y5/);
 });
 
+test('encoded credential reflections stay out of RPC, CLI and bridge diagnostics', async t => {
+  await checkReflection(t, { ...vendorAuth, apiKey: 'unit+demo/AB==' },
+    'https://example.invalid/unit%2Bdemo%2FAB%3D%3D and "unit+demo\\/AB=="', /unit|demo|AB/);
+  const secrets = providerDiagnosticSecrets({ customHeaders: { 'X-Auth': 'ab+ cd"/' } });
+  for (const echo of ['ab%2B%20cd%22%2F', 'ab+%20cd%22/', 'ab%2B+cd%22%2F', 'ab+ cd\\"/', 'YWIrIGNkIi8=']) {
+    assert.equal(sanitizeProviderMessage(echo, secrets), '[redacted]', echo);
+  }
+});
+
 for (const status of [403, 429]) {
   test('HTTP ' + status + ' uses nested quota evidence without displaying diagnostic metadata', async t => {
     const body = { error: { message: 'Account disabled', details: [{ reason: 'INSUFFICIENT_QUOTA' }] } };

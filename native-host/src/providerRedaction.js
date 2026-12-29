@@ -25,6 +25,31 @@ function providerDiagnosticSecrets(launch, headers) {
   return { credentials, configured };
 }
 
+function credentialVariants(credentials) {
+  const raw = new Set();
+  for (const value of credentials) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    raw.add(value);
+    raw.add(trimmed);
+    raw.add(trimmed.replace(/^(?:Bearer|Basic)\s+/i, ''));
+  }
+  // Encode each original or wire value once. Never re-encode a variant.
+  const variants = new Set(raw);
+  for (const value of raw) {
+    const uri = value.toWellFormed();
+    const json = JSON.stringify(value).slice(1, -1);
+    variants.add(encodeURIComponent(uri));
+    variants.add(encodeURI(uri));
+    variants.add(new URLSearchParams([['', value]]).toString().slice(1));
+    variants.add(json);
+    variants.add(json.replaceAll('/', '\\/'));
+    variants.add(Buffer.from(value).toString('base64'));
+  }
+  return variants;
+}
+
 // Each first capture is the label to preserve. Collect all spans against the
 // original input so an overlapping setting or auth scheme cannot hide a label.
 const CREDENTIAL_PATTERNS = [
@@ -59,10 +84,7 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   // Only credentials can span whitespace inserted by a diagnostic.
   let compact;
   let offsets;
-  for (const credential of credentials) {
-    if (typeof credential !== 'string') continue;
-    const key = credential.trim().replace(/^(?:Bearer|Basic)\s+/i, '');
-    if (!key) continue;
+  for (const key of credentialVariants(credentials)) {
     const token = key.replace(/\s/g, '');
     const fold = token.length >= 4;
     const source = fold ? (compact ??= text.replace(/\s/g, '')) : text;
