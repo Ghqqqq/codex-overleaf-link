@@ -163,11 +163,19 @@
     const version = runningVersion();
     if (!/^\d+\.\d+\.\d+$/.test(version) || typeof storage?.get !== 'function' || typeof storage.set !== 'function') return;
     let previous;
+    let recorded = false;
     try {
       previous = storedVersion(await storage.get(LAST_SEEN_VERSION_KEY));
+      if (previous === version) {
+        // Another tab recorded this version silently (a first install, or an
+        // update from a release without this key) and no tab has announced it:
+        // this tab may still claim it once the coordinator proves the update.
+        if ((await storage.get(LAST_SEEN_CLAIM_KEY))?.[LAST_SEEN_CLAIM_KEY]?.version === version) return;
+        previous = '';
+        recorded = true;
+      }
     } catch (_) { return; }
-    if (previous === version) return;
-    seenCandidate = { version, previous };
+    seenCandidate = recorded ? { version, previous, recorded } : { version, previous };
     if (previous) {
       // A downgrade shows nothing; only the stored version moves on.
       if (isNewerStableVersion(version, previous)) showUpdatedOnce(version);
@@ -605,7 +613,9 @@
     if (!currentView.showPanel) {
       // An active update notice always wins; the one-time result waits behind
       // it until the coordinator reports the update settled on this version.
-      if (updatedVersion && settledOn(currentView, updatedVersion) && ownsUpdatedNotice()) {
+      // A claim that completed after the panel closed (or the tab hid) stays
+      // this tab's, unseen, and shows when the panel next opens.
+      if (updatedVersion && settledOn(currentView, updatedVersion) && ownsUpdatedNotice() && canSeeNotice()) {
         renderUpdatedNotice();
         return;
       }

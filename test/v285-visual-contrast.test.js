@@ -56,6 +56,31 @@ test('informative small text meets WCAG AA (4.5:1) on every panel surface in bot
   }
 });
 
+// Translucent ink as the browser paints it: blended over the surface in sRGB.
+function composite(fg, bg, alpha) {
+  const channels = hex => hex.replace('#', '').match(/../g).map(part => parseInt(part, 16));
+  const [f, b] = [channels(fg), channels(bg)];
+  return '#' + f.map((value, index) => Math.round(value * alpha + b[index] * (1 - alpha)).toString(16).padStart(2, '0')).join('');
+}
+
+test('the Skills search placeholder meets WCAG AA on its field in both themes', () => {
+  const WORKBENCH = '.codex-settings-workbench';
+  const wbTokens = selector => rules.find(rule => rule.selectors.includes(selector) && '--wb-muted' in rule.decls).decls;
+  const themes = {
+    dark: { ...THEMES.dark, ...wbTokens(`${PANEL} ${WORKBENCH}`) },
+    light: { ...THEMES.light, ...wbTokens(`${PANEL} ${WORKBENCH}`), ...wbTokens(`${LIGHT} ${WORKBENCH}`) }
+  };
+  const field = `${PANEL} ${WORKBENCH} .codex-skills-search`;
+  const placeholder = `${field} .codex-skills-search-input::placeholder`;
+  for (const [name, theme] of Object.entries(themes)) {
+    const surface = resolve(declaration(field, 'background'), theme);
+    const opacity = parseFloat(declaration(placeholder, 'opacity') ?? '1');
+    const ink = composite(resolve(declaration(placeholder, 'color'), theme), surface, opacity);
+    const ratio = contrast(ink, surface);
+    assert.ok(ratio >= 4.5, `Skills search placeholder ${name}: ${ratio.toFixed(2)}:1`);
+  }
+});
+
 test('the Send icon ink meets WCAG AA on the accent fill in both themes', () => {
   const selector = `${PANEL} .codex-composer-toolbar [data-run]`;
   for (const [name, theme] of Object.entries(THEMES)) {

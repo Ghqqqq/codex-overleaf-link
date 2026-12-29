@@ -473,6 +473,7 @@
     showPluginToast,
     // sessionManager is composed below; forks run only after startup.
     ensureSessionRoom: options => sessionManager.ensureSessionRoom(options),
+    reserveSessionSlot: sourceSessionId => sessionManager.reserveSessionSlot(sourceSessionId),
     tr
   });
   const runResultActions = Modules.RunResultActions.create({
@@ -4260,9 +4261,11 @@
       pluginConfirmController = PanelRenderer.createConfirmController({
         getPanel: () => panel,
         ensurePanelOpen,
-        getIconUrl: () => AgentBrand?.iconUrl
-          ? AgentBrand.iconUrl(getPanelBrandId(), 'dialog', path => chrome.runtime.getURL(path))
+        // options.brandId: the brand of the record the dialog is about.
+        getIconUrl: brandId => AgentBrand?.iconUrl
+          ? AgentBrand.iconUrl(brandId || getPanelBrandId(), 'dialog', path => chrome.runtime.getURL(path))
           : chrome.runtime.getURL('assets/icons/codex-overleaf-dialog-icon.png'),
+        getBrandLabel: brandId => AgentBrand?.brandText?.(rawTr('confirmBrand'), brandId),
         tr
       });
     }
@@ -5934,10 +5937,11 @@
         reason,
         at: new Date().toISOString()
       };
-      appendPlainLog(tx(
+      // A failure, with one stable key: a repeat replaces the earlier notice in place.
+      showPluginToast(tx(
         `Could not persist the completed run to its original project (${reason}). Reopen that project to recover the interrupted record.`,
         `无法将已完成运行保存到原项目（${reason}）。请重新打开该项目以恢复中断记录。`
-      ));
+      ), { status: 'failed', key: 'post-navigation-persistence' });
       return {
         ok: false,
         reason
@@ -7332,10 +7336,10 @@
         failure
       });
     } else {
-      appendPlainLog(tx(
+      showPluginToast(tx(
         `Storage quota exceeded: ${primaryError?.message || ''}`,
         `存储配额超限：${primaryError?.message || ''}`
-      ));
+      ), { status: 'failed', key: 'storage-quota-exceeded' });
     }
   }
 

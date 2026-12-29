@@ -858,13 +858,16 @@
     // a run, so the heuristic alone must never be the last line of defense
     // for deleting what could be a live Codex thread.
     var storedRunning = Boolean(StorageDb) && StorageDb.derivePrimaryStatusBadge(record) === 'running';
+    var antigravity = SessionState?.isAntigravitySession?.(record) === true;
     var approved = await showPluginConfirm({
+      // The dialog header names the record's agent, not the dashboard's default.
+      brandId: antigravity ? 'antigravity' : 'codex',
       title: tr('deleteSessionTitle'),
       message: [
         sessionRecordDisplayTitle(record),
         '',
         // The dashboard has no active agent; the record says what Native can clear.
-        SessionState?.isAntigravitySession?.(record)
+        antigravity
           ? tr(storedRunning ? 'recentProjects_zombieDeleteConfirmAntigravity' : 'deleteSessionMessageAntigravity')
           : tr(storedRunning ? 'recentProjects_zombieDeleteConfirm' : 'deleteSessionMessage')
       ].join('\n'),

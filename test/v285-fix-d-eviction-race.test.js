@@ -138,7 +138,10 @@ test('New session at the cap still deletes an unchanged session at the revision 
   assert.ok(!['s19', 's00'].includes(view.state.activeSessionId), 'the new session is active');
 });
 
-test('the over-limit cleanup skips the session that changed and still deletes the unchanged ones', async context => {
+// v2.8.5 fix-k: the approved list is checked as a whole before anything is
+// deleted, so one changed session keeps every listed session (it used to skip
+// only the changed one and delete the rest without making room).
+test('the over-limit cleanup deletes nothing when one listed session changed in another tab', async context => {
   const network = createNetwork();
   context.after(() => network.close());
   const tab = await sharedTab(network, sessions(22, 'x'), 'x21');
@@ -148,20 +151,22 @@ test('the over-limit cleanup skips the session that changed and still deletes th
   const listed = calls.confirms[0].message.split('\n').filter(line => line.startsWith('• '));
   assert.deepEqual(listed, ['• Session x00', '• Session x01', '• Session x02']);
   for (const id of ['x00', 'x02']) {
-    assert.equal(storedRow(network, id), undefined, id);
-    assert.ok(tombstone(network, id), id);
+    assert.equal(storedRow(network, id).revision, 1, id);
+    assert.equal(tombstone(network, id), undefined, id);
   }
   assert.equal(storedRow(network, 'x01').revision, 2);
   assert.equal(tombstone(network, 'x01'), undefined);
-  assert.deepEqual(plain(calls.native.map(request => request.params.sessionId)), ['x00', 'x02']);
+  assert.deepEqual(plain(calls.native), []);
+  assert.deepEqual(plain(calls.saves), []);
+  // One notice for the batch: nothing was deleted, and which session stopped it.
   assert.deepEqual(plain(calls.toasts.map(toast => [toast.message, toast.key])), [
-    [CHANGED.en, 'delete-session:x01'],
-    [I18n.t('en', 'sessionEvictExcessDoneToast', { count: 2 }), 'session-limit']
+    [I18n.t('en', 'sessionEvictExcessKeptToast', { summary: I18n.t('en', 'sessionEvictExcessNoneDeletedToast'),
+      reason: CHANGED.en, title: 'Session x01' }), 'session-limit']
   ]);
-  // One deletion short of room: nothing is created, and x01 is still listed.
-  assert.equal(view.state.sessions.length, 20);
+  // No room was made: nothing is created, and every listed session stays.
+  assert.equal(view.state.sessions.length, 22);
   assert.equal(view.state.activeSessionId, 'x21');
-  assert.ok(view.state.sessions.some(item => item.id === 'x01'));
+  assert.ok(['x00', 'x01', 'x02'].every(id => view.state.sessions.some(item => item.id === id)));
 });
 
 test('a fork at the cap keeps a session another tab saved while the dialog was open, and does not fork', async context => {

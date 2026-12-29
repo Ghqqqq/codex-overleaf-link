@@ -903,7 +903,8 @@
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-search-mark { position: relative; display: inline-block; flex: 0 0 11px; width: 11px; height: 11px; margin-right: 3px; border: 1.3px solid var(--wb-muted); border-radius: 50%; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-search-mark::after { position: absolute; content: ""; width: 5px; height: 1.3px; background: var(--wb-muted); right: -4px; bottom: -2px; transform: rotate(45deg); }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-search .codex-skills-search-input { flex: 1 1 auto; width: 100%; min-width: 0; min-height: 30px; margin: 0; padding: 4px 0; border: 0; border-radius: 0; background: transparent; color: var(--wb-fg); font-size: var(--tl-text-sm, 12px); cursor: text; outline: none; }
-#codex-overleaf-panel .codex-settings-workbench .codex-skills-search .codex-skills-search-input::placeholder { color: var(--wb-muted); opacity: .8; }
+/* Full-strength muted ink: 12px placeholder text needs 4.5:1 on the field in both themes. */
+#codex-overleaf-panel .codex-settings-workbench .codex-skills-search .codex-skills-search-input::placeholder { color: var(--wb-muted); opacity: 1; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog { margin: 0 0 25px; }
 #codex-overleaf-panel .codex-settings-workbench .codex-skills-catalog-head {
   display: grid;
@@ -2081,9 +2082,11 @@
   font-weight: 500;
 }
 
+/* A 24px target; the -1px margin keeps the 22px grid track, so the toast's layout is unchanged. */
 #codex-overleaf-panel .codex-toast-close {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
+  margin: -1px;
   border-radius: 4px;
   color: var(--tl-fg-3);
 }

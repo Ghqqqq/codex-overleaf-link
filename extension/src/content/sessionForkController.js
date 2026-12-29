@@ -11,7 +11,18 @@
       applyStateToPanel, showPluginToast, tr
     } = deps;
 
+    // Until a fork is added or dropped it holds a place, so a New session
+    // started meanwhile counts it (deps.reserveSessionSlot returns the release).
     async function forkRunFromNode(runId) {
+      const slot = { release: null };
+      try {
+        return await forkRun(runId, slot);
+      } finally {
+        slot.release?.();
+      }
+    }
+
+    async function forkRun(runId, slot) {
       const previousState = getState();
       const skillPreferences = {
         loadCodexLocalSkills: previousState.loadCodexLocalSkills !== false,
@@ -52,6 +63,7 @@
       // before any Native thread exists. The source is never offered.
       if (deps.ensureSessionRoom && !await deps.ensureSessionRoom({ excludeIds: [session.id] })) return null;
       if (!sameScope() || !currentSource()) return null;
+      slot.release = deps.reserveSessionSlot?.(session.id) || null;
       let response;
       try {
         const resolveLocalSkills = deps.captureLocalSkillIdsForFork || deps.getEnabledCodexLocalSkillIds;
@@ -137,6 +149,9 @@
       const installedSnapshot = JSON.stringify(installed);
       const forkSnapshot = JSON.stringify(forked);
       setState(installed);
+      // The fork is a session now: it no longer holds a separate place.
+      slot.release?.();
+      slot.release = null;
       try {
         // Keep the visible composer and active-session owner aligned during save.
         applyStateToPanel();
@@ -172,9 +187,13 @@
       return forked;
     }
 
+    // The empty active session counts as taken: a fork that does not become
+    // active leaves it as the place the user types next.
     function hasSessionRoom(state) {
       const sessions = (state?.sessions || []).filter(item => SessionState.isDisplayableSession?.(item) !== false);
-      return sessions.length < (SessionState.SESSION_LIMIT || 20);
+      const active = SessionState.getActiveSession?.(state);
+      const activeEmpty = active && SessionState.isDisplayableSession?.(active) === false ? 1 : 0;
+      return sessions.length + activeEmpty < (SessionState.SESSION_LIMIT || 20);
     }
 
     async function clearFork(threadId, sessionId) {
