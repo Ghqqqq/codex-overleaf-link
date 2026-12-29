@@ -428,8 +428,8 @@
   function projectGovernanceSkippedBody(body, tx) {
     const locale = tx('en', 'zh');
     const lookup = key => I18n.t(locale, key);
-    const operationLabels = { edit: '编辑', create: '新建', delete: '删除', move: '移动', rename: '重命名' };
-    const pattern = /(^|\n)- ([^\r\n]+?)(?:: (edit|create|delete|move|rename|binary-create|overwrite-binary) was not written|：(编辑|新建|删除|移动|重命名|binary-create|overwrite-binary)没有写入)\n([ \t]*)(?:Reason|原因): ([^\r\n]+)\n\5(?:Stage|阶段): (?:unknown|preflight)\n\5(?:Code|代码): (unknown_legacy_failure|governance_blocked|governance_readonly|governance_writable_allowlist)\n\5(?:Next|下一步): ([^\r\n]+)(?=\n- |$)/g;
+    const operationLabels = { edit: '编辑', create: '新建', delete: '删除', move: '移动', rename: '重命名', upload: '上传', replace: '替换' };
+    const pattern = /(^|\n)- ([^\r\n]+?)(?:: (edit|create|delete|move|rename|upload|replace|binary-create|overwrite-binary) was not written|：(编辑|新建|删除|移动|重命名|上传|替换|binary-create|overwrite-binary)没有写入)\n([ \t]*)(?:Reason|原因): ([^\r\n]+)\n\5(?:Stage|阶段): (?:unknown|preflight)\n\5(?:Code|代码): (unknown_legacy_failure|governance_blocked|governance_readonly|governance_writable_allowlist)\n\5(?:Next|下一步): ([^\r\n]+)(?=\n- |$)/g;
     return body.replace(pattern, (block, prefix, file, enOperation, zhOperation, indent, message, code, next) => {
       const display = FailureReasons.formatFailureReasonForDisplay({ code: 'unknown_legacy_failure', userMessage: message }, locale, lookup);
       if (!['governance_blocked', 'governance_readonly', 'governance_writable_allowlist'].includes(display.code)) return block;
@@ -468,6 +468,9 @@
         value: tx('The run recorded these folders at completion; their current status has not been rechecked: ',
           '本轮结束时记录了以下文件夹，当前状态尚未重新核验：') + paths.join(', ') });
     }
+    // Write in My Style travels with the run snapshot; name the style it applied.
+    const styleLabel = String(run.executionSnapshot?.writingStyle?.label || '').trim();
+    if (styleLabel) rows.push({ key: 'writingStyle', label: tx('Writing style', '写作风格'), value: styleLabel });
     const retentionOmitted = hasOmittedRecoveryRetention(run);
     const undoUnavailable = !undone && run.trackedChangeStatus !== 'accepted'
       ? projectRunSettlement?.(run).undoUnavailable || [] : [];
@@ -552,7 +555,8 @@
   // One summary line for the meta rows: what was written, whether it can be
   // undone, and a pending save. The rows themselves stay behind the disclosure,
   // which opens by itself only when something needs the user's attention.
-  function summarizeCompletionMeta(rows, run, { tx, failed = false, unconfirmed = false } = {}) {
+  // `changeSummary` says the answer already shows the synced-files header.
+  function summarizeCompletionMeta(rows, run, { tx, failed = false, unconfirmed = false, changeSummary = false } = {}) {
     const find = key => String(rows.find(row => row?.key === key)?.value || '').trim();
     const counts = find('writeResult').match(/wrote (\d+) items?, skipped (\d+)|已写入 (\d+) 项，跳过 (\d+) 项/);
     const wrote = Number(counts?.[1] ?? counts?.[3] ?? 0), skipped = Number(counts?.[2] ?? counts?.[4] ?? 0);
@@ -565,7 +569,8 @@
       && run.undoOperations?.some(operation => operation?.undoCreatedFile?.v === 1 || operation?.type === 'create');
     const facts = [];
     if (failed) facts.push({ key: 'write', tone: 'fail', text: unconfirmed ? tx('Write not confirmed', '写入结果未确认') : tx('Write incomplete', '写入未完成') });
-    else if (wrote) facts.push({ key: 'write', text: tx(`Wrote ${wrote} item${wrote === 1 ? '' : 's'}`, `已写入 ${wrote} 项`) });
+    // Each written item is one operation, so the unit is edits; the header counts files.
+    else if (wrote) facts.push({ key: 'write', text: tx(`Wrote ${wrote} edit${wrote === 1 ? '' : 's'}`, `已写入 ${wrote} 项修改`) });
     else if (find('alreadyPresent')) facts.push({ key: 'write', text: tx(I18n.t('en', 'writeAlreadyPresent'), I18n.t('zh', 'writeAlreadyPresent')) });
     else if (reason && !GENERIC_UNCHANGED_REASONS.has(reason)) facts.push({ key: 'write', text: tx('Not written: ', '未写入：') + reason.replace(/[.。]$/, '') });
     else facts.push({ key: 'write', text: tx('No files written', '未写入文件') });
@@ -576,7 +581,8 @@
         : run?.trackedChangeStatus === 'accepted' ? tx('Changes accepted', '修改已接受')
           : pendingFileUndo || run?.undoStatus === 'partial'
             ? (hasUndoProgress(run) ? tx('Partly undone', '已撤销部分修改') : tx('Undo incomplete', '撤销未完成'))
-            : undoable ? tx(`${undoable} undoable`, `可撤销 ${undoable} 项`)
+            // The undo count uses another unit than the write count; the details keep it.
+            : undoable ? tx('Undo available', '可撤销')
               // With nothing written, "Nothing to undo" repeats the write fact; the
               // expanded details still carry the full Undo row.
               : undoUnavailable ? tx('Undo incomplete', '撤销未完成')
@@ -587,6 +593,8 @@
         ? tx('Folder observations not retained after reload', '刷新后文件夹观测记录未保留')
         : tx('Recovery data not retained after reload', '刷新后恢复材料未保留') });
     if (savePending) facts.push({ key: 'save', tone: 'warn', text: tx('Save pending', '保存待确认') });
+    // The synced-files header already counts a clean write; keep one count in view.
+    if (changeSummary && !failed && wrote && facts[0]?.key === 'write' && facts.length > 1) facts.shift();
     const attention = failed || skipped > 0 || retentionOmitted || undoUnavailable;
     const warnKeys = new Set([...(failed || skipped > 0 ? ['writeResult', 'nextStep'] : []),
       ...(retentionOmitted || undoUnavailable ? ['recoveryRetention'] : []), ...(savePending ? ['saveState'] : [])]);

@@ -80,6 +80,12 @@
           .map(read).join('\t');
       }).filter(row => row !== null).join('\n');
     }
+    // The synced-files header is chrome; each change chip copies as its
+    // "file: operation" line rather than the glued visible parts.
+    if (node.classList?.contains('run-change-summary')) return '';
+    if (node.classList?.contains('run-change-receipt') && node.getAttribute?.('aria-label')) {
+      return node.getAttribute('aria-label');
+    }
     let text = '';
     let previousBlock = false;
     for (const child of children) {

@@ -30,10 +30,11 @@
           previousKind: change.previousKind || '',
           previousSize: Number.isFinite(Number(change.previousSize)) ? Number(change.previousSize) : undefined,
           ...(typeof change.previousSha256 === 'string' ? { previousSha256: change.previousSha256 } : {}),
+          // Reports localize through reasonKey; this English text is the stored fallback.
           reasonKey: change.type === 'overwrite-binary' ? 'localWorkspaceBinaryOverwrite' : 'localWorkspaceBinaryCreate',
           reason: change.type === 'overwrite-binary'
-            ? 'Synced a binary asset replacement from the local workspace.'
-            : 'Synced a new binary asset from the local workspace.'
+            ? 'Replaced this file with the local workspace version.'
+            : 'Uploaded a new file from the local workspace.'
         };
       }
       if (change.type === 'delete') {
