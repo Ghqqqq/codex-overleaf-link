@@ -207,7 +207,11 @@ function fixture() {
           entry.response = { ok: false, error: options.failure || { code: 'shared_session_conflict', message: 'Concurrent save' } };
           return Promise.resolve(entry.response);
         }
-        return new Promise(resolve => runtime.onMessage.emit(entry.message, sender, response => {
+        return new Promise(resolve => runtime.onMessage.emit(entry.message, sender, async response => {
+          if (message.method === 'get' && !message.lockToken && options.holdUnlockedGet === message.id) {
+            options.holdUnlockedGet = null;
+            await new Promise(resume => { options.resumeGet = resume; });
+          }
           entry.response = structuredClone(response);
           resolve(entry.response);
         }));
@@ -803,6 +807,31 @@ test('a terminal conflict with no free history slot does not promise recovery on
   assert.ok(!h.stored().runs.some(run => run.id === h.run.params.clientRunId));
   const notice = owner.toasts().find(item => item.toastKey === 'bgsw-save-conflict:' + h.run.params.clientRunId);
   assert.ok(notice?.status === 'failed' && notice.baseText !== i18n.t('en', 'terminalSaveConflict'));
+});
+
+test('a delayed unlocked history read cannot suppress the terminal conflict notice', async () => {
+  const h = await fullHistory();
+  const owner = await h.open(1), previous = h.run;
+  await saveDraft(owner, 'Question without a saved run');
+  owner.submit();
+  await until(() => h.run !== previous, 'The new turn did not dispatch');
+  await collide(h, owner);
+  const { id, params: { clientRunId, clientSessionId } } = h.run;
+  owner.options.holdUnlockedGet = clientSessionId;
+  h.native.onMessage.emit({ id, ok: true, result: { assistantMessage: answer, syncChanges: [] } });
+  await until(() => owner.options.resumeGet, 'No unlocked history read after the conflict');
+  assert.ok(h.session[prefix + id]?.pendingRecovery);
+  assert.ok(!h.stored().runs.some(run => run.id === clientRunId));
+  const notice = () => owner.toasts().find(item => item.toastKey === 'bgsw-save-conflict:' + clientRunId);
+  assert.equal(notice()?.status, 'warning');
+  owner.tick(1500);
+  await h.drain();
+  assert.equal(notice()?.status, 'failed');
+  assert.equal(notice().sticky, 'true');
+  assert.match(notice().baseText, /copy .*before closing/i);
+  owner.options.resumeGet();
+  await until(owner.idle, 'The delayed read did not drain');
+  assert.equal(notice()?.status, 'failed');
 });
 
 async function retryThread({ restart = false, peerThread = '' } = {}) {

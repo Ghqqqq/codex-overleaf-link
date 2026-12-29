@@ -3131,7 +3131,13 @@
       } else if (saveError) Promise.resolve(receipt).then(async retained => {
         const recoverable = retained && !settledView.retryUnverified;
         const conflict = recoverable && saveError.code === 'shared_session_conflict';
-        const stored = conflict && await Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }).catch(() => null);
+        // Bounded: an unanswered shared read must not hold back the notice; null
+        // falls back to the conservative copy-before-closing message.
+        let readTimer;
+        const stored = conflict && await Promise.race([
+          Modules.StorageDb.getRecord('sessions', settledView.sessionId, { adopt: false }).catch(() => null),
+          new Promise(resolve => { readTimer = setTimeout(() => resolve(null), 1500); })
+        ]).finally(() => clearTimeout(readTimer));
         if (pendingTerminalSaves.has(settlement.requestId) && settledView.runProjectId === getCurrentProjectId()
           && settledView.runAccountScopeId === cachedAccountScopeId) {
           if (conflict && (!stored || (stored.runs?.length >= 20 && !stored.runs.some(run => run.id === settledView.recordId)))) {
