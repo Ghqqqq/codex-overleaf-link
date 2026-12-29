@@ -184,7 +184,9 @@
         button.classList.add('is-running');
         try {
           await forkRunFromNode(run.id);
-        } catch (_error) {
+        } catch (_error) { /* The fork path already showed why. */ } finally {
+          // Also after a cancelled cap dialog or a superseded fork (null):
+          // the button never stays disabled and marked running.
           button.disabled = false;
           button.classList.remove('is-running');
         }

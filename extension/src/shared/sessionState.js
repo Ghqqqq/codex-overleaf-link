@@ -574,7 +574,8 @@
   // The least recently used sessions that may be deleted to make room, oldest
   // first: never an excluded one (the active or fork source), the session
   // another tab last opened in this project (options.activeSessionByProject),
-  // one changed in shared storage in the last ten minutes (options.shared),
+  // one changed in shared storage in the last ten minutes (options.shared; by
+  // this view's copy or the stored record's, options.storedUpdatedAt[id]),
   // or one with running, queued or undo work. Ties keep creation order.
   function pickSessionsToEvict(sessions, count, options = {}) {
     const peerActiveId = options.projectId && options.activeSessionByProject
@@ -584,8 +585,9 @@
       .filter(id => typeof id === 'string' && id));
     const isBusy = typeof options.isBusy === 'function' ? options.isBusy : () => false;
     const now = Number.isFinite(options.now) ? options.now : Date.now();
+    const stored = options.storedUpdatedAt && typeof options.storedUpdatedAt === 'object' ? options.storedUpdatedAt : {};
     const changedRecently = session => options.shared === true
-      && now - Date.parse(session.updatedAt || '') < RECENT_SHARED_CHANGE_MS;
+      && [session.updatedAt, stored[session.id]].some(value => now - Date.parse(value || '') < RECENT_SHARED_CHANGE_MS);
     return (Array.isArray(sessions) ? sessions : [])
       .map((session, index) => ({ session, index }))
       .filter(({ session }) => session?.id && !excluded.has(session.id) && isDisplayableSession(session)
@@ -628,6 +630,7 @@
     const placeholder = String(options.placeholderTitle || '').trim();
     const isCustom = Boolean(cleanTitle)
       && (!placeholder || cleanTitle !== placeholder)
+      && !isLegacyPlaceholderTitle(cleanTitle)
       && cleanTitle !== derived;
     return normalizePanelState({
       ...state,
@@ -635,6 +638,14 @@
         ? { ...session, title: isCustom ? cleanTitle : derived, titleSource: isCustom ? 'manual' : 'auto' }
         : session))
     });
+  }
+
+  // Releases before 2.8.5 showed an untitled session as "New Session".
+  // Committing that legacy placeholder is not a custom title either; titles
+  // already stored are never rewritten.
+  const LEGACY_PLACEHOLDER_TITLES = new Set(['New Session']);
+  function isLegacyPlaceholderTitle(title) {
+    return LEGACY_PLACEHOLDER_TITLES.has(String(title || '').trim());
   }
 
   function normalizeTitleSource(value, rawTitle, derivedTitle) {
@@ -1931,6 +1942,7 @@
       normalizePanelState,
       deriveSessionTitle,
     renameSession,
+    isLegacyPlaceholderTitle,
       recordSessionResult,
     selectVisibleSessionsForList,
     setActiveSession,

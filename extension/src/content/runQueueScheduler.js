@@ -12,13 +12,24 @@
   }
 
   // A steer delivers only the message text into the running turn. Anything
-  // else the item carries (quoted passages, a skill, selected text) would be
-  // lost, so such items stay queued and run as the next message.
-  function getSteerBlocker(item) {
+  // else the item carries (quoted passages, a skill, selected text, a writing
+  // style the running turn does not already use) would be lost, so such items
+  // stay queued and run as the next message.
+  function getSteerBlocker(item, run) {
     if (getQueuedChatQuotes(item).length) return 'chat_quotes';
     const snapshot = item?.executionSnapshot || item?.payload?.executionSnapshot || item?.payload;
     if (item?.payload?.submissionContext?.skillInvocation || snapshot?.selectionContext) return 'context';
+    if (snapshot?.writingStyle && !sameWritingStyle(snapshot.writingStyle, run?.executionSnapshot?.writingStyle)) {
+      return 'writing_style';
+    }
     return '';
+  }
+
+  // The running turn's prompt already carries its own writing style, so a
+  // steer keeps an item's style only when it is that exact style.
+  function sameWritingStyle(style, runStyle) {
+    return Boolean(style && runStyle)
+      && ['accountScopeId', 'projectId', 'version', 'bundleHash'].every(key => style[key] === runStyle[key]);
   }
 
   function getQueueOwner(scope, sessionId, itemId, status) {
@@ -257,6 +268,12 @@
     function formatResumeError(error) {
       return formatQueueError(error, resumeErrorKeys, 'queuedInputResumeFailed');
     }
+    // One steer at a time. A steer is in flight from its first status change
+    // until its attempt settles; its row may be hidden behind the timeline
+    // preview, so this reads the attempts and the complete queue.
+    function isSteerInFlight(session) {
+      return guidanceAttempts.size > 0 || Boolean(session?.pendingInputs?.some(item => item?.status === 'steering'));
+    }
     function getQueueOwners() {
       const owners = [...startingClaims.values()];
       for (const { scope, identity } of guidanceAttempts.values()) {
@@ -331,13 +348,19 @@
     async function guide(itemId) {
       const session = options.getActiveSession?.();
       const item = (session?.pendingInputs || []).find(entry => entry.id === itemId);
-      const blocker = item?.status === 'queued' ? getSteerBlocker(item) : '';
-      if (blocker) {
-        options.toast?.(options.tr?.(blocker === 'chat_quotes'
-          ? 'queuedInputGuideQuotesUnsupported' : 'queuedInputGuideContextUnsupported'), 'info');
+      // Cmd/Ctrl+Enter and every row's Steer arrive here: a second steer
+      // stays queued with the shortcut's existing notice.
+      if (item && isSteerInFlight(session)) {
+        options.toast?.(options.tr?.('composerSteerNotReady'), 'info');
         return;
       }
       const run = options.getCurrentRun?.();
+      const blocker = item?.status === 'queued' ? getSteerBlocker(item, run) : '';
+      if (blocker) {
+        options.toast?.(options.tr?.(blocker === 'chat_quotes' ? 'queuedInputGuideQuotesUnsupported'
+          : blocker === 'writing_style' ? 'queuedInputGuideStyleUnsupported' : 'queuedInputGuideContextUnsupported'), 'info');
+        return;
+      }
       if (options.isGuideSupported && options.isGuideSupported(run) === false) {
         options.toast?.(options.tr?.('queuedInputGuideUnsupportedAntigravity'), 'info');
         return;
@@ -555,7 +578,9 @@
         running: Boolean(run),
         resumeBlocked: Queue.hasActive(session?.pendingInputs),
         canGuide: Boolean(guideSupported && run?.activeTurn?.turnId),
-        canSteerItem: item => !getSteerBlocker(item),
+        // From the complete queue: the in-flight row may be hidden above.
+        steering: isSteerInFlight(session),
+        canSteerItem: item => !getSteerBlocker(item, run),
         guideUnsupportedReason: guideSupported ? '' : 'queuedInputGuideUnsupportedAntigravity',
         pullBack: item => pullBack(item, session, scope)
       });

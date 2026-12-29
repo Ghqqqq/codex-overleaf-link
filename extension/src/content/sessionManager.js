@@ -187,6 +187,11 @@
       return room;
     }
     const titles = victims.map(evictionTitle);
+    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
+    // The dialog approves these versions only: work another tab saves into a
+    // listed session while the dialog is open must not be deleted with it.
+    const versions = await captureEvictionVersions(victims, shared);
+    if (getDraftScope?.() !== draftScope) return room;
     const choice = await showPluginConfirm(needed > 1 ? {
       title: tr('sessionEvictExcessTitle'),
       message: [tr('sessionEvictExcessMessage', { count, limit: SESSION_LIMIT, excess: needed }), '',
@@ -213,12 +218,18 @@
       return room;
     }
     if (choice !== 'delete') return room;
-    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
     const quiet = needed > 1;
     for (const victim of victims) {
-      const cleanup = await deleteFromView(victim.id, shared, { approved: true, quiet });
-      // deleteFromView already explained a refusal; without room, stop here.
-      if ((getState().sessions || []).some(session => session.id === victim.id)) break;
+      let skipped = false;
+      const cleanup = await deleteFromView(victim.id, shared, { approved: true, quiet,
+        version: versions.get(victim.id), onSkipped: () => { skipped = true; } });
+      // deleteFromView already explained a refusal. A session that changed or
+      // became busy elsewhere is skipped like the project cleanup skips it;
+      // any other refusal stops here. Either way there is no room.
+      if ((getState().sessions || []).some(session => session.id === victim.id)) {
+        if (skipped && getDraftScope?.() === draftScope) continue;
+        break;
+      }
       room.deleted.push({ sessionId: victim.id, cleanup });
       if (getDraftScope?.() !== draftScope) break;
     }
@@ -227,6 +238,28 @@
     }
     room.ready = room.deleted.length === needed && getDraftScope?.() === draftScope;
     return room;
+  }
+
+  // Each victim's version as the dialog names it: the fields the delete path
+  // compares, and with shared sessions the stored revision (null: stored once
+  // but gone now), mirroring projectSessionCleanup's approved records.
+  async function captureEvictionVersions(victims, shared) {
+    const versions = new Map();
+    for (const victim of victims) {
+      const { createdAt, updatedAt, task, codexThreadId: threadId = '' } = victim;
+      const version = { createdAt, updatedAt, task, threadId };
+      if (shared) {
+        try {
+          const record = await StorageDb.getRecord('sessions', victim.id, { adopt: false });
+          if (record || StorageDb.wasSharedSessionStored(victim.id)) version.revision = record?.sharedRevision ?? null;
+        } catch (error) {
+          // Unverifiable now: the delete refuses with this error's notice.
+          version.error = error;
+        }
+      }
+      versions.set(victim.id, version);
+    }
+    return versions;
   }
 
   function evictionTitle(session) {
@@ -248,8 +281,21 @@
         }
       } catch (_error) { /* keep the other exclusions */ }
     }
-    return { projectId: scope.projectId || '', activeSessionByProject,
-      shared: StorageDb?.sharedSessionsEnabled?.() === true };
+    const shared = StorageDb?.sharedSessionsEnabled?.() === true;
+    // This view can lag behind another tab's saves: the stored records say
+    // when each session last changed. (No per-tab presence exists, so an idle
+    // session open elsewhere is protected only as that project's last open one.)
+    const storedUpdatedAt = {};
+    if (shared && scope.projectId) {
+      try {
+        for (const record of await StorageDb.getAllByIndex('sessions', 'projectId', scope.projectId) || []) {
+          if (record?.id && (!scope.accountScopeId || record.accountScopeId === scope.accountScopeId)) {
+            storedUpdatedAt[record.id] = record.updatedAt;
+          }
+        }
+      } catch (_error) { /* this view's own times still apply */ }
+    }
+    return { projectId: scope.projectId || '', activeSessionByProject, shared, storedUpdatedAt };
   }
 
   // Fork gate: same cap and dialog as a new session. Never evicts the source.
@@ -333,7 +379,12 @@
     };
     let localOnly = false;
     let committed = false;
+    // Set for a session deleted to make room: the version its dialog named.
+    const { version } = options;
     try {
+      if (version?.error) throw version.error;
+      if (version && (version.createdAt !== createdAt || version.updatedAt !== updatedAt
+        || version.task !== task || version.threadId !== threadId)) throw changed();
       let expectedRevision;
       if (shared) {
         assertCurrent();
@@ -349,7 +400,9 @@
           if (!record || record.id !== sessionId || record.accountScopeUnavailable
             || record.accountScopeId !== scope.accountScopeId || record.projectId !== scope.projectId
             || (record.codexThreadId || '') !== threadId || (empty && isDisplayableSession(record))
-            || !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1) throw changed();
+            || !Number.isSafeInteger(record.sharedRevision) || record.sharedRevision < 1
+            || (version?.revision !== undefined && record.sharedRevision !== version.revision)) throw changed();
+          // Background deletes only this revision, so a later save still wins.
           expectedRevision = record.sharedRevision;
         }
       }
@@ -357,10 +410,10 @@
       // A session deleted to make room was already confirmed by name.
       const approved = empty || options.approved === true || await showPluginConfirm({
         title: lastSession ? tr('resetSessionTitle') : tr('deleteSessionTitle'),
+        // The record's own agent decides what Native can clear, not the panel's.
         message: lastSession
-          ? tr('resetSessionMessage')
+          ? tr(isAntigravitySession?.(target) ? 'resetSessionMessageAntigravity' : 'resetSessionMessage')
           : [getSessionDisplayTitle(target), '',
-            // The record's own agent decides what Native can clear, not the panel's.
             tr(isAntigravitySession?.(target) ? 'deleteSessionMessageAntigravity' : 'deleteSessionMessage')].join('\n'),
         confirmLabel: lastSession ? tr('resetSessionConfirm') : tr('deleteSessionConfirm'),
         cancelLabel: tr('confirmDefaultCancel'),
@@ -398,6 +451,7 @@
             ? tx('This session has active or queued work and was not deleted.', '此会话有正在进行或排队的操作，未被删除。')
             : tx('Could not confirm session deletion. Refresh the page and check your history.', '无法确认会话是否已删除，请刷新页面并检查历史记录。');
       showPluginToast(message, { status: 'warning', sticky: uncertain, key: toastKey });
+      if (!uncertain && inScope()) options.onSkipped?.();
       return;
     }
 
@@ -458,12 +512,13 @@
     const cleanTitle = String(title || '').replace(/\s+/g, ' ').trim();
     const derived = deriveSessionTitle(session.runs, session.task);
     // Only a value that is genuinely a custom title becomes a pinned manual
-    // title. An empty value, the localized New Session placeholder, or the
-    // auto-derived title itself all stay 'auto' — otherwise renaming an empty
-    // session would promote the placeholder into a real title (resurrecting the
-    // ghost the prune/reuse-guard eliminate) and a no-op blur would freeze an
-    // auto title.
-    const isCustom = Boolean(cleanTitle) && cleanTitle !== tr('newSessionFallback') && cleanTitle !== derived;
+    // title. An empty value, the localized New Session placeholder (or the
+    // legacy "New Session" one), or the auto-derived title itself all stay
+    // 'auto' — otherwise renaming an empty session would promote the
+    // placeholder into a real title (resurrecting the ghost the
+    // prune/reuse-guard eliminate) and a no-op blur would freeze an auto title.
+    const isCustom = Boolean(cleanTitle) && cleanTitle !== tr('newSessionFallback')
+      && !SessionState.isLegacyPlaceholderTitle?.(cleanTitle) && cleanTitle !== derived;
     replaceSessionInState({
       ...session,
       title: isCustom ? cleanTitle : derived,
