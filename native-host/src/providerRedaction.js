@@ -1,6 +1,6 @@
 'use strict';
 
-const { providerMarkers } = require('./providerContextError');
+const { explicitProviderCode, providerMarkers } = require('./providerContextError');
 
 // Short settings often coincide with diagnostic words (quota, billing) or
 // locale codes. Only match them in context, never as unlabeled free text.
@@ -85,9 +85,10 @@ function credentialVariants(credentials, stripScheme = true) {
 
 // Each first capture is the label to preserve. Collect all spans against the
 // original input so an overlapping setting or auth scheme cannot hide a label.
+const GENERIC_LABEL = /((?:api[_ -]?key|token|password|client[_ -]?secret|\bkey)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi;
 const CREDENTIAL_PATTERNS = [
   /(Bearer\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
-  /((?:api[_ -]?key|token|password|client[_ -]?secret|\bkey)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+  GENERIC_LABEL,
   /(authorization["']?\s*[:=]\s*)(?:[\w.-]+\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
   /([?&][^?&=\s#"'<>]+=)[^&\s#"'<>]+/g,
   /\bsk-[\w.-]+/gi
@@ -145,9 +146,12 @@ function secretMatcher(text, folded, mark, compact = false) {
     }
     return offsets[index];
   }
-  return (value, { whole = false, label = '', query = false, exact = false } = {}) => {
-    const needle = foldCase(compact ? value.replace(/\s/g, '') : value);
+  return (value, { whole = false, label = '', query = false, exact = false, tokenEdges = false } = {}) => {
+    const token = compact ? value.replace(/\s/g, '') : value;
+    const needle = foldCase(token);
     const anchor = label ? foldCase(label.replace(/\s/g, '')) : needle;
+    const leftEdge = tokenEdges && /[A-Za-z0-9]/.test(token.charAt(0));
+    const rightEdge = tokenEdges && /[A-Za-z0-9]/.test(token.slice(-1));
     // Walk the two ordered match streams once. Rechecking a long value at
     // every occurrence of a repeated label could otherwise be quadratic.
     const values = label && matchStarts(source, needle);
@@ -176,6 +180,10 @@ function secretMatcher(text, folded, mark, compact = false) {
       const end = start + needle.length;
       const from = original(start);
       const to = original(end - 1) + 1;
+      // Check the original neighbors, not the whitespace-compacted view.
+      // A credential "Token" must not erase "tokens" from context evidence.
+      if ((leftEdge && /[A-Za-z0-9]/.test(text.charAt(from - 1)))
+        || (rightEdge && /[A-Za-z0-9]/.test(text.charAt(to)))) continue;
       if (whole && /[A-Za-z0-9_-]/.test(text.charAt(original(at) - 1) + text.charAt(to))) continue;
       if (exact && text.slice(from, to) !== value) continue;
       if (pending === -1 || from > coveredEnd) {
@@ -196,13 +204,23 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   return safe.length === maxLength ? maskProviderText(safe, secrets, maxLength) : safe;
 }
 
-function collectMasks(text, secrets, mark, configuredOnly) {
+function collectMasks(text, secrets, mark, mode) {
+  const configuredOnly = mode === 'evidence';
   const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
   for (const pattern of configuredOnly ? [] : CREDENTIAL_PATTERNS) {
     for (const match of text.matchAll(pattern)) {
-      mark(match.index + (match[1]?.length || 0), match.index + match[0].length);
+      const start = match.index + (match[1]?.length || 0);
+      const end = match.index + match[0].length;
+      // Only the marker scan can exempt an entire known code after a
+      // generic label. Configured credentials have already been excluded.
+      if (mode === 'markers' && pattern === GENERIC_LABEL && text[start] === '[') {
+        const marker = providerMarkers(text.slice(start, end)).next().value;
+        if (marker?.start === 0 && marker.end === end - start) continue;
+      }
+      mark(start, end);
     }
   }
+  if (mode === 'markers') return;
   const folded = foldCase(text);
   const match = secretMatcher(text, folded, mark);
   let compact;
@@ -225,7 +243,7 @@ function collectMasks(text, secrets, mark, configuredOnly) {
     const token = key.replace(/\s/g, '');
     if (foldCase(token).length >= 4) {
       compact ??= secretMatcher(text, folded, mark, true);
-      compact(key);
+      compact(key, { tokenEdges: configuredOnly });
     } else match(key, { whole: true, exact: true });
   }
 }
@@ -233,7 +251,7 @@ function collectMasks(text, secrets, mark, configuredOnly) {
 // A decoded message may itself quote a JSON diagnostic. Decode one escape
 // layer for matching only. Map each decoded boundary back to the original
 // before joining spans, so neither literal backslashes nor escapes are lost.
-function collectEscapedMasks(text, secrets, mark, configuredOnly) {
+function collectEscapedMasks(text, secrets, mark, mode) {
   if (!text.includes('\\')) return;
   const offsets = new Uint32Array(text.length + 1);
   let original = 0;
@@ -246,7 +264,7 @@ function collectEscapedMasks(text, secrets, mark, configuredOnly) {
   });
   if (decoded === text) return;
   while (original <= text.length) offsets[next++] = original++;
-  collectMasks(decoded, secrets, (start, end) => mark(offsets[start], offsets[end]), configuredOnly);
+  collectMasks(decoded, secrets, (start, end) => mark(offsets[start], offsets[end]), mode);
 }
 
 // A word shared with a protocol identifier is not the identifier. Conversely
@@ -265,28 +283,32 @@ function providerCodeIsCredential(code, secrets) {
 }
 
 // Keep raw diagnostic evidence such as ?error=insufficient_quota, excluding
-// configured reflections with the very same spans used for display.
+// configured reflections at token boundaries. Display masks remain stricter.
 function sanitizeProviderEvidence(text, secrets = [], end = text.length) {
   if (!end || (Array.isArray(secrets) && !secrets.length)) return text.slice(0, end);
-  return maskProviderText(text, secrets, Infinity, true, end);
+  return maskProviderText(text, secrets, Infinity, 'evidence', end);
 }
 
-function maskProviderText(text, secrets, maxLength, configuredOnly = false, sourceEnd = text.length) {
+function providerDiagnosticMarker(evidence) {
+  return explicitProviderCode(maskProviderText(evidence, [], Infinity, 'markers'));
+}
+
+function maskProviderText(text, secrets, maxLength, mode = 'display', sourceEnd = text.length) {
   let hidden;
   function mark(start, end) {
     hidden ||= new Uint8Array(text.length);
     hidden.fill(1, start, end);
   }
-  collectMasks(text, secrets, mark, configuredOnly);
-  collectEscapedMasks(text, secrets, mark, configuredOnly);
-  if (/provider_|codex_context_limit/i.test(text)) {
+  collectMasks(text, secrets, mark, mode);
+  collectEscapedMasks(text, secrets, mark, mode);
+  if (mode !== 'markers' && /provider_|codex_context_limit/i.test(text)) {
     const collisions = new Map();
     for (const { code, start, end } of providerMarkers(text, true)) {
       if (!collisions.has(code)) collisions.set(code, providerCodeIsCredential(code, secrets));
       if (collisions.get(code)) mark(start, end);
       // An incidental word overlap ("limited") must not destroy a fixed
       // marker. Never restore a match that crosses a marker boundary.
-      else if (configuredOnly && hidden && text[start] === '[' && text[end - 1] === ']'
+      else if (mode === 'evidence' && hidden && text[start] === '[' && text[end - 1] === ']'
         && !hidden[start] && !hidden[end - 1]) hidden.fill(0, start, end);
     }
   }
@@ -318,5 +340,6 @@ function sanitizeProviderReason(value, secrets = []) {
 }
 
 module.exports = {
-  providerDiagnosticSecrets, providerCodeIsCredential, sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
+  providerDiagnosticSecrets, providerCodeIsCredential, providerDiagnosticMarker,
+  sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
 };

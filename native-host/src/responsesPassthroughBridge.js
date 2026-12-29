@@ -4,8 +4,8 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, providerBridgeMessage, readProviderText } = require('./providerHttp');
-const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
+const { fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText } = require('./providerHttp');
+const { sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -29,8 +29,7 @@ async function startResponsesPassthroughBridge({ launch, signal } = {}) {
     throw providerError('provider_base_url_invalid', 'Responses routing requires a provider Base URL.');
   }
   const clientToken = crypto.randomBytes(32).toString('base64url');
-  const headers = new Headers(buildUpstreamHeaders(launch));
-  const secrets = providerDiagnosticSecrets(launch, headers);
+  const { headers, secrets } = prepareProviderHeaders(launch, buildUpstreamHeaders(launch));
   const activeRequests = new Set();
   const history = new Map();
   const server = http.createServer((req, res) => {

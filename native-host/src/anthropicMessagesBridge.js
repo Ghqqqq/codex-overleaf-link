@@ -13,8 +13,8 @@ const {
 const { writeConvertedResponseAsSse } = require('./chatBridgeResponse');
 const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
-const { fetchProvider, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
-const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
+const { fetchProvider, prepareProviderHeaders, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
+const { sanitizeProviderMessage } = require('./providerRedaction');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -32,8 +32,7 @@ const REASONING_CONTINUATION_MARKER = '[codex-overleaf-provider-reasoning-contin
 async function startAnthropicMessagesBridge({ launch, signal } = {}) {
   if (!launch?.baseUrl) throw providerError('provider_base_url_invalid', 'Anthropic routing requires a provider Base URL.');
   const clientToken = crypto.randomBytes(32).toString('base64url');
-  const headers = new Headers(buildAnthropicHeaders(launch));
-  const secrets = providerDiagnosticSecrets(launch, headers);
+  const { headers, secrets } = prepareProviderHeaders(launch, buildAnthropicHeaders(launch));
   const activeRequests = new Set();
   const history = new Map();
   const continuationState = { anchorMessages: [], attempts: 0, responseId: '' };

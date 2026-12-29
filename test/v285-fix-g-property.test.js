@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { prepareProviderLaunch } = require('../native-host/src/codexProviderLaunch');
+const { normalizeProviderDraft } = require('../native-host/src/providerProfile');
 const { describeProviderFailure } = require('../native-host/src/providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('../native-host/src/providerRedaction');
 const { classifyProviderFailure } = require('../native-host/src/codexProviderTest');
@@ -195,6 +196,93 @@ test('ordinary single-word header names need punctuation and unknown markers hav
   assert.notEqual(translateRawError('[provider_quota_exceeded_unknown] Denied.').failureCode, quota);
 });
 
+test('D1 an auth header word inside tokens preserves context evidence but stays masked for display', async t => {
+  const request = bridgeHarness(t);
+  const options = { customHeaders: { 'X-Auth-Type': 'Token' } };
+  for (const status of [200, 400, 413, 422, 429]) {
+    for (const stream of [false, true]) {
+      const source = status === 200 ? { message: overflow } : { error: { message: overflow } };
+      const result = await request('chat', stream, status, source, options);
+      if (status === 429) assert.equal(translateRawError(result.error.message).failureCode, context);
+      else checkTyped(result, stream);
+      assert.doesNotMatch(result.error.message, /token/i);
+      assert.match(result.error.message, /\[redacted\]/);
+    }
+  }
+  for (const key of ['quot', 'uota']) {
+    const failure = describeProviderFailure(429, 'Insufficient quota.', [key]);
+    assert.equal(failure.classification.code, quota);
+    assert.ok(!failure.reason.includes(key));
+  }
+  assert.equal(describeProviderFailure(429, 'Retry later, quota.', ['quota']).classification.code, rate);
+});
+
+const prefixes = ['Invalid messages[0].content: ', '[2026-12-29 10:00:00] ', '[400] '];
+
+test('D2 Chat keeps bracketed diagnostic prefixes and excludes trailing JSON evidence', async t => {
+  const request = bridgeHarness(t);
+  for (const prefix of prefixes) {
+    for (const stream of [false, true]) {
+      const result = await request('chat', stream, 200, { message: prefix + overflow });
+      checkTyped(result, stream);
+      assert.equal(result.error.message, prefix + overflow);
+    }
+    const lead = prefix + 'Retry later.';
+    for (const suffix of [' metadata={"billing":true} (trace)', ' [{"message":"quota","detail":"} ]"}]']) {
+      const failure = describeProviderFailure(429, lead + suffix);
+      assert.equal(failure.classification.code, rate);
+      assert.equal(failure.reason, lead);
+    }
+  }
+  const quotaLead = 'Insufficient quota:';
+  const failure = describeProviderFailure(429, quotaLead + ' request={"id":"xyz"}');
+  assert.equal(failure.classification.code, quota);
+  assert.equal(failure.reason, quotaLead);
+});
+
+test('D3 invalid custom header names fail each bridge request without failing launch or reaching upstream', async t => {
+  const profile = normalizeProviderDraft({
+    name: 'Fixture', baseUrl: 'https://provider.invalid/v1', models: ['test-model'], defaultModelId: 'test-model',
+    customHeaders: { 'X Team': 'fixture-tenant' }
+  });
+  const upstream = t.mock.method(global, 'fetch', async () => Response.json({}));
+  for (const wireApi of apis) {
+    const prepared = await prepareProviderLaunch({
+      wireApi, baseUrl: profile.baseUrl, modelId: profile.defaultModelId, customHeaders: profile.customHeaders, apiKey: 'Team'
+    });
+    try {
+      for (const stream of [false, true]) {
+        const response = await send(prepared.launch.baseUrl + '/responses', {
+          method: 'POST', headers: { authorization: 'Bearer ' + prepared.launch.apiKey },
+          body: JSON.stringify({ model: profile.defaultModelId, input: 'probe', stream })
+        });
+        assert.equal(response.status, 502);
+        const { error } = await response.json();
+        assert.equal(error.code, 'provider_bridge_failed');
+        assert.ok(error.message);
+        assert.doesNotMatch(error.message, /team|fixture-tenant/i);
+      }
+    } finally {
+      await prepared.close();
+    }
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('D4 a known marker after an API key label only has authority when independent of credentials', async t => {
+  const request = bridgeHarness(t);
+  const marker = '[' + context + ']';
+  const message = 'Invalid API key: ' + marker + ' Request too long.';
+  for (const stream of [false, true]) {
+    checkTyped(await request('chat', stream, 200, { message }, { apiKey: 'Synthetic-ordinary' }), stream);
+    for (const apiKey of [marker, context, 'prefix-' + marker + '-suffix']) {
+      const result = await request('chat', stream, 200, { message }, { apiKey });
+      assert.equal(result.error.code, 'provider_upstream_error');
+      assert.ok(!result.text.includes(context));
+    }
+  }
+});
+
 function generator(seed) {
   return limit => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -232,7 +320,7 @@ function echoForms(key) {
     JSON.stringify({ 'X-Vendor': [' ' + key.toLowerCase() + ' '] }), split('\n')];
 }
 
-test('seeded provider error matrix covers 468 real bridge exchanges', async t => {
+test('seeded provider error matrix covers 516 real bridge exchanges', async t => {
   const request = bridgeHarness(t);
   const random = generator(0x285f12);
   const token = length => Array.from({ length }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[random(36)]).join('');
@@ -271,5 +359,24 @@ test('seeded provider error matrix covers 468 real bridge exchanges', async t =>
       }
     }
   }
-  assert.equal(count, 468);
+  for (const [name, word] of [['X-Auth-Type', 'Token'], ['X-Auth-Scheme', 'Bearer'],
+    ['X-Session-Mode', 'Basic'], ['X-Auth-Kind', 'Key']]) {
+    for (const prefix of prefixes) {
+      for (const expected of [context, quota]) {
+        const status = expected === quota ? 429 : [200, 400, 413, 422][random(4)];
+        const wireApi = status === 200 ? 'chat' : apis[random(apis.length)];
+        const message = prefix + word + '. ' + (expected === context ? overflow : 'Insufficient quota.');
+        for (const stream of [false, true]) {
+          const result = await request(wireApi, stream, status, status === 200 ? { message } : message,
+            { customHeaders: { [name]: word } });
+          if (wireApi === 'chat' && expected === context) checkTyped(result, stream);
+          else assert.equal(translateRawError(result.error.message).failureCode, expected);
+          if (status !== 200) assert.equal(result.probe.classification.code, expected);
+          assert.ok(!result.error.message.includes(word));
+          count++;
+        }
+      }
+    }
+  }
+  assert.equal(count, 516);
 });

@@ -1,9 +1,10 @@
 'use strict';
 
 const { providerError } = require('./providerProfile');
-const { explicitProviderCode, isContextLimitError, hasContextTokenCounts } = require('./providerContextError');
+const { isContextLimitError, hasContextTokenCounts } = require('./providerContextError');
 const {
-  providerDiagnosticSecrets, providerCodeIsCredential, sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
+  providerDiagnosticSecrets, providerCodeIsCredential, providerDiagnosticMarker,
+  sanitizeProviderEvidence, sanitizeProviderMessage, sanitizeProviderReason
 } = require('./providerRedaction');
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location', 'content-type', 'content-length'];
@@ -12,8 +13,8 @@ const BODY_HEADERS = ['content-encoding', 'content-language', 'content-location'
 const MAX_ERROR_BYTES = 256 * 1024;
 const MAX_DIAGNOSTIC_CHARS = 2 * 1024 * 1024;
 const OVERSIZED_ERROR = 'The provider returned an oversized error response.';
-// A bracketed HTTP status is part of the diagnostic, not a JSON array.
-const JSON_START = /\{|\[(?!\s*\d{3}\s*\])(?=\s*(?:["[{\d\]-]|true|false|null))/;
+// Bracketed indices, statuses and timestamps can precede the actual error.
+const ENVELOPE_START = /\{|\[(?!\s*\d+(?:\s*\]|-))(?=\s*(?:["[{\d\]-]|true|false|null))/;
 const FAILURE_MARKERS = /\[(?:provider_[a-z0-9_]+|codex_context_limit)\]/gi;
 // A credential such as "limited" can also occur inside the echoed marker.
 const MASKED_MARKERS = /\[[a-z0-9_]*\[redacted\](?:[a-z0-9_]|\[redacted\])*\]/gi;
@@ -63,12 +64,41 @@ function completeFields(prefix) {
   return prefix.slice(0, end) + closing.reverse().join('');
 }
 
-// Embedded JSON can occur in a decoded message as well as in plain text.
-// It is not another diagnostic envelope to search for status or codes.
+// Locate one balanced suffix from the end, ignoring brackets in strings.
+// Parsing at every potential opener would rescan long, bracket-heavy prose.
+function trailingJsonStart(text) {
+  const end = text.trimEnd().length;
+  if (text[end - 1] !== '}' && text[end - 1] !== ']') return -1;
+  let depth = 0;
+  let quoted = false;
+  for (let i = end - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === '"') {
+      const quote = i;
+      while (i > 0 && text[i - 1] === '\\') i--;
+      if ((quote - i) % 2 === 0) quoted = !quoted;
+    } else if (!quoted) {
+      if (ch === '}' || ch === ']') depth++;
+      else if ((ch === '{' || ch === '[') && --depth === 0) {
+        const suffix = text.slice(i, end);
+        if (suffix.length > MAX_DIAGNOSTIC_CHARS || suffix.search(ENVELOPE_START) !== 0) return -1;
+        try { JSON.parse(suffix); return i; }
+        catch (_) { return -1; }
+      }
+    }
+  }
+  return -1;
+}
+
+// A decoded message or plain diagnostic can include request metadata.
+// An unlabeled brace or bracket in prose is not enough to discard evidence.
 function diagnosticLead(text, secrets) {
-  const start = text.search(JSON_START);
+  if (!text.includes('{') && !text.includes('[')) return text;
+  const label = text.search(INLINE_METADATA);
+  const suffix = trailingJsonStart(text);
+  const start = label >= 0 && (suffix < 0 || label < suffix) ? label : suffix;
   if (start < 0) return text;
-  const lead = text.slice(0, start).trimEnd().replace(/\b\w+[ \t]*[:=]$/, '').trimEnd();
+  const lead = text.slice(0, start).trimEnd();
   return secrets ? sanitizeProviderEvidence(text, secrets, lead.length) : lead;
 }
 
@@ -76,7 +106,7 @@ function diagnosticLead(text, secrets) {
 // followed by request={...} is plain text with unrelated trailing metadata.
 function diagnosticParts(source, truncated) {
   const text = source.trim();
-  const start = text.startsWith('"') ? 0 : text.search(JSON_START);
+  const start = text.startsWith('"') ? 0 : text.search(ENVELOPE_START);
   if (start < 0) return { plain: text };
   const prefix = text.slice(0, start).trimEnd();
   if (prefix && !/(?:\b\d{3}|\[\d{3}\])(?:[ \t][a-z \t]*)?:?$/i.test(prefix)) return { plain: text };
@@ -118,7 +148,7 @@ function diagnosticMessage(body) {
 function classifyProviderDiagnostic(status, diagnostic, secrets, classify) {
   const raw = diagnosticEvidence(diagnostic, secrets);
   let evidence = sanitizeProviderEvidence(raw, secrets);
-  const marker = evidence.includes('[') && explicitProviderCode(sanitizeProviderMessage(evidence, [], Infinity));
+  const marker = evidence.includes('[') && providerDiagnosticMarker(evidence);
   if (marker) return { code: marker, explicit: true, fallback: 'Provider operation failed.' };
   if (evidence.includes('[')) evidence = evidence.replace(FAILURE_MARKERS, '');
   if (isProviderQuotaError(status, evidence)) {
@@ -179,6 +209,18 @@ function describeProviderFailure(status, value, secrets = [], classify) {
   };
 }
 
+// Profile validation accepts some names that Fetch rejects. Keep the
+// bridge available and report the failure only on an upstream request.
+function prepareProviderHeaders(launch, init) {
+  let headers;
+  try { headers = new Headers(init); }
+  catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    headers = null;
+  }
+  return { headers, secrets: providerDiagnosticSecrets(launch, headers) };
+}
+
 function carriesEndpointCredentials(headers, launch) {
   const namedHeader = String(launch.apiKeyHeaderName || '').toLowerCase();
   return [...headers].some(([name, value]) => value && (
@@ -192,6 +234,7 @@ function carriesEndpointCredentials(headers, launch) {
 // this endpoint never authorize a request to a different origin.
 async function fetchProvider(url, options, launch = {}) {
   if (launch.connectionTest) launch.connectionTest.failure = null;
+  if (options.headers === null) throw providerError('provider_bridge_failed', 'The provider request headers are invalid.');
   let current = new URL(url);
   let method = String(options.method || 'GET').toUpperCase();
   let body = options.body;
@@ -297,5 +340,6 @@ async function readProviderJson(response, onActivity) {
 }
 
 module.exports = {
-  classifyProviderDiagnostic, describeProviderFailure, fetchProvider, providerBridgeMessage, readProviderText, readProviderJson
+  classifyProviderDiagnostic, describeProviderFailure, prepareProviderHeaders,
+  fetchProvider, providerBridgeMessage, readProviderText, readProviderJson
 };
