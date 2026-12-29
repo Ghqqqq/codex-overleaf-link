@@ -35,12 +35,13 @@ With Track on, each rewritten sentence becomes one tracked change and small fixe
 
 - Auto doesn't ask before each edit, but deleting files and adding or replacing images and PDFs always ask first.
 - If a file is edited again after the run, Undo stops at that file instead of overwriting it.
-- **Cancel** stops a run. Files already written stay and can still be undone.
+- **Stop** (the square button) stops a run; while you type during a run it stays next to Send. Files already written stay and can still be undone.
+- During a run, Enter queues your message for after the run and Cmd/Ctrl+Enter steers it into the current run.
 - Track Changes depends on the project owner's Overleaf plan. When it isn't available, the panel asks before the run whether to write without tracking.
 
 ### Context
 
-Attach project files with `@` or **＋**, add `@compile-log` for a compile problem, or select lines in the editor and choose **Add to Chat** to reference them as a range such as `main.tex:22-24`. **Edit Selection** limits the edit to the selected text. PDFs and images can be attached for Codex to read; they are never added to the project. The line above the composer shows what Codex will read next: the current file, the selected files, or the whole project.
+Attach project files with `@` or **＋**, add `@compile-log` for a compile problem, or select lines in the editor and choose **Add to Chat** to reference them as a range such as `main.tex:22-24`. **Edit Selection** limits the edit to the selected text. PDFs and images can be attached with the paperclip button in the composer toolbar for Codex to read; they are never added to the project. The line above the composer shows what Codex will read next: the current file, the selected files, or the whole project.
 
 Up to five project files stay attached across turns. Attachments are limited to 8 per turn, 12 MiB each and 32 MiB in total.
 
@@ -182,7 +183,7 @@ Contributor notes on the architecture are in [docs/architecture](docs/architectu
 
 **Providers.** In **Settings → All projects → Models & connections → Add provider**, enter the base URL (HTTPS, except for localhost), the API key and the model IDs your endpoint accepts, and pick the protocol: Auto, Responses, Chat Completions or Anthropic Messages. **Test connection** sends one real request. The choice applies to the current project; other projects keep theirs. Keys are stored by the native host, and task context goes to the endpoint you chose.
 
-**Skills.** The plugin's Codex home copies your Codex login and config, but not `~/.codex/AGENTS.md`, `personality`, `rules` or `memories`. **Load local Codex skills** adds `~/.codex/skills` and your local plugins; **Load Codex Overleaf skills** adds `~/.codex-overleaf/skills`. Both are on by default.
+**Skills.** The plugin's Codex home copies your Codex login and config, but not `~/.codex/AGENTS.md`, `personality`, `rules` or `memories`. The **Local Codex skills** switch adds `~/.codex/skills` and your local plugins; the **Codex Overleaf skills** switch adds `~/.codex-overleaf/skills`. Both are on by default. The bundled **Annotated rewrite** skill stays off until you turn it on.
 
 **Data.** There is no hosted backend and no telemetry. Task context goes to Codex, Antigravity or the provider you configured, after a check for tokens and keys. Path rules decide what Codex may write; they don't hide files from it.
 
