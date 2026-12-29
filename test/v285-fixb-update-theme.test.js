@@ -81,9 +81,12 @@ test('"Updated to vX" never shows before the update coordinator has answered', a
   const tab = loadNotice({ storage: memoryStorage({ [LAST_SEEN]: '1.0.0' }) });
   await tick();
   assert.equal(tab.state(), 'hidden', 'no view yet: the update may still be checked or rolled back');
-  assert.equal(tab.storage.data[LAST_SEEN], tab.running, 'the claim itself is recorded');
+  // v2.8.5 fix-e S6/E9: the version is claimed only when the notice shows.
+  assert.equal(tab.storage.data[LAST_SEEN], '1.0.0', 'nothing is claimed before the notice can show');
   tab.push(quiet({ state: 'idle', currentVersion: tab.running, latestVersion: tab.running, lastCheckedAt: 1 }));
+  await tick();
   assert.equal(tab.state(), 'updated');
+  assert.equal(tab.storage.data[LAST_SEEN], tab.running, 'the shown notice records the claim');
 });
 
 test('"Updated to vX" from a stored previous version waits until the update has settled on this version', async () => {
@@ -97,6 +100,7 @@ test('"Updated to vX" from a stored previous version waits until the update has 
   tab.push(quiet({ state: 'committed', currentVersion: '1.0.0', latestVersion: '9.9.9', lastCheckedAt: 3 }));
   assert.equal(tab.state(), 'hidden', 'not for a commit that names another version');
   tab.push(quiet({ state: 'committed', currentVersion: running, latestVersion: running, lastCheckedAt: 4 }));
+  await tick();
   assert.equal(tab.state(), 'updated');
 });
 

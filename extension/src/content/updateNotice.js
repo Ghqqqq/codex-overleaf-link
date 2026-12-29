@@ -31,6 +31,14 @@
   let confirmDialog = null;
   let lastSeenStorage;
   let lastSeenClaimStarted = false;
+  let tabVisibleWait = false;
+  // Whether the user can see the panel that holds the notice (mount may inject it).
+  let isPanelVisible = () => true;
+  // The version change this tab may announce: { version, previous } as read.
+  let seenCandidate = null;
+  // The version this tab moved the stored value to; its notice may show.
+  let seenConsumedVersion = '';
+  let seenConsumeInFlight = false;
   // Set while the one-time "Updated to vX" notice is waiting to show or showing.
   let updatedVersion = '';
   // First run of this key: only coordinator evidence of this update may show the notice.
@@ -40,6 +48,8 @@
   const LAST_SEEN_VERSION_KEY = 'codex-overleaf-last-seen-version-v1';
   // The tab whose token is still stored after its own write owns the notice.
   const LAST_SEEN_CLAIM_KEY = 'codex-overleaf-last-seen-claim-v1';
+  // Serializes the read-check-write of the stored version across this origin's tabs.
+  const LAST_SEEN_LOCK = 'codex-overleaf-last-seen-version-v1';
 
   function mount(panelLike, options = {}) {
     if (typeof options.getLocale === 'function') {
@@ -47,6 +57,7 @@
     }
     if (typeof options.confirm === 'function') confirmDialog = options.confirm;
     if (options.storage) lastSeenStorage = options.storage;
+    if (typeof options.isPanelVisible === 'function') isPanelVisible = options.isPanelVisible;
     const panel = panelLike?.panelEl || panelLike;
     if (!panel) return;
     if (mountedPanel === panel) {
@@ -112,53 +123,114 @@
     return String(Compatibility?.BUILD_TARGET_VERSION || manifestVersion || '').replace(/^v/i, '');
   }
 
-  // Claims the version change for the first visible Overleaf tab, so the
-  // "Updated to" notice appears once and in a tab the user is looking at.
+  // Reads the version change once the tab is visible. Reading consumes nothing:
+  // the stored version moves on only when the "Updated to" notice is actually
+  // in view (tab visible, panel open), or right away when nothing will show.
   function startLastSeenClaim() {
-    if (lastSeenClaimStarted) return;
+    if (lastSeenClaimStarted || tabHidden()) return;
     lastSeenClaimStarted = true;
+    void readLastSeenVersion();
+  }
+
+  // True while the tab is hidden; the first visible moment resumes the claim
+  // and any notice waiting to be seen.
+  function tabHidden() {
     const doc = typeof document !== 'undefined' ? document : null;
-    if (doc?.visibilityState === 'hidden' && typeof doc.addEventListener === 'function') {
+    if (doc?.visibilityState !== 'hidden' || typeof doc.addEventListener !== 'function') return false;
+    if (!tabVisibleWait) {
+      tabVisibleWait = true;
       const onVisible = () => {
         if (doc.visibilityState === 'hidden') return;
         doc.removeEventListener?.('visibilitychange', onVisible);
-        void claimLastSeenVersion();
+        tabVisibleWait = false;
+        startLastSeenClaim();
+        render();
       };
       doc.addEventListener('visibilitychange', onVisible);
-      return;
     }
-    void claimLastSeenVersion();
+    return true;
   }
 
-  async function claimLastSeenVersion() {
-    let storage = lastSeenStorage;
-    if (!storage) {
-      try { storage = chrome.storage?.local; } catch (_) { storage = null; }
-    }
+  function getLastSeenStorage() {
+    if (lastSeenStorage) return lastSeenStorage;
+    try { return chrome.storage?.local || null; } catch (_) { return null; }
+  }
+
+  const storedVersion = stored => String(stored?.[LAST_SEEN_VERSION_KEY] || '').replace(/^v/i, '');
+
+  async function readLastSeenVersion() {
+    const storage = getLastSeenStorage();
     const version = runningVersion();
     if (!/^\d+\.\d+\.\d+$/.test(version) || typeof storage?.get !== 'function' || typeof storage.set !== 'function') return;
     let previous;
     try {
-      const stored = await storage.get(LAST_SEEN_VERSION_KEY);
-      previous = String(stored?.[LAST_SEEN_VERSION_KEY] || '').replace(/^v/i, '');
+      previous = storedVersion(await storage.get(LAST_SEEN_VERSION_KEY));
     } catch (_) { return; }
     if (previous === version) return;
-    // Two tabs can both read the old version before either writes. Each writes
-    // its own token and re-reads it; only the tab whose token survived shows.
-    const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-    try {
-      await storage.set({ [LAST_SEEN_VERSION_KEY]: version, [LAST_SEEN_CLAIM_KEY]: { version, token } });
-      const claim = (await storage.get(LAST_SEEN_CLAIM_KEY))?.[LAST_SEEN_CLAIM_KEY];
-      if (claim?.token !== token || claim?.version !== version) return;
-    } catch (_) { return; }
+    seenCandidate = { version, previous };
     if (previous) {
+      // A downgrade shows nothing; only the stored version moves on.
       if (isNewerStableVersion(version, previous)) showUpdatedOnce(version);
+      else void consumeLastSeenVersion();
       return;
     }
     // Nothing stored: a first install shows nothing. An update from a release
     // without this key is recognised only by the coordinator's own record.
     updateEvidenceVersion = version;
     if (provesUpdateTo(currentView, version)) showUpdatedOnce(version);
+    else if (currentView) void consumeLastSeenVersion();
+  }
+
+  // Moves the stored version to the running one only if it still holds the
+  // value this tab read, so exactly one tab shows the notice. Web Locks make the
+  // read-check-write atomic across this origin's tabs; without them the token
+  // re-read narrows the race. Tabs of different Overleaf origins do not share a
+  // lock and may each show the notice once.
+  async function consumeLastSeenVersion() {
+    const candidate = seenCandidate;
+    const storage = getLastSeenStorage();
+    if (!candidate || typeof storage?.get !== 'function' || typeof storage.set !== 'function') return false;
+    seenCandidate = null;
+    const attempt = async () => {
+      if (storedVersion(await storage.get(LAST_SEEN_VERSION_KEY)) !== candidate.previous) return false;
+      const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      await storage.set({ [LAST_SEEN_VERSION_KEY]: candidate.version, [LAST_SEEN_CLAIM_KEY]: { version: candidate.version, token } });
+      const claim = (await storage.get(LAST_SEEN_CLAIM_KEY))?.[LAST_SEEN_CLAIM_KEY];
+      return claim?.token === token && claim?.version === candidate.version;
+    };
+    let won = false;
+    try {
+      const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
+      won = typeof locks?.request === 'function' ? await locks.request(LAST_SEEN_LOCK, attempt) === true : await attempt();
+    } catch (_) { won = false; }
+    if (won) seenConsumedVersion = candidate.version;
+    return won;
+  }
+
+  // The settled notice shows only once this tab owns the version change, which
+  // it claims only while the user can see the notice.
+  function ownsUpdatedNotice() {
+    if (updatedVersion && seenConsumedVersion === updatedVersion) return true;
+    if (seenConsumeInFlight || !canSeeNotice()) return false;
+    seenConsumeInFlight = true;
+    const version = updatedVersion;
+    consumeLastSeenVersion().then(won => {
+      seenConsumeInFlight = false;
+      // Another tab already announced this version.
+      if (!won && updatedVersion === version) updatedVersion = '';
+      render();
+    });
+    return false;
+  }
+
+  function canSeeNotice() {
+    if (tabHidden()) return false;
+    try { return isPanelVisible() !== false; } catch (_) { return false; }
+  }
+
+  // The panel was opened: a notice that waited for it can show now.
+  function panelShown() {
+    if (mountedPanel) render();
   }
 
   function provesUpdateTo(view, version) {
@@ -250,6 +322,9 @@
     if (updateEvidenceVersion && provesUpdateTo(view, updateEvidenceVersion)) {
       updatedVersion = updateEvidenceVersion;
       updateEvidenceVersion = '';
+    } else if (updateEvidenceVersion && seenCandidate?.version === updateEvidenceVersion) {
+      // No record of an update: a first install records the version silently.
+      void consumeLastSeenVersion();
     }
   }
 
@@ -493,7 +568,7 @@
     if (!currentView.showPanel) {
       // An active update notice always wins; the one-time result waits behind
       // it until the coordinator reports the update settled on this version.
-      if (updatedVersion && settledOn(currentView, updatedVersion)) {
+      if (updatedVersion && settledOn(currentView, updatedVersion) && ownsUpdatedNotice()) {
         renderUpdatedNotice();
         return;
       }
@@ -1128,5 +1203,5 @@
     return /^zh\b/i.test(locale) ? chinese : english;
   }
 
-  return Object.freeze({ mount, refreshLocale: render });
+  return Object.freeze({ mount, refreshLocale: render, panelShown });
 });

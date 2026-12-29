@@ -122,7 +122,9 @@
   });
   const presence = RunPresence?.create({ tx: baseTx, getLocale, formatElapsed });
   const getNotStartedRun = run => RunResultActions.projectNotStartedRun?.(run, getLocale());
-  const getFinishedRun = run => RunResultActions.projectFinishedRun?.(run, getLocale(), { projectRunSettlement });
+  // The reviewed-in-Overleaf projection is transient: it shapes the Next text, never saved history.
+  const getFinishedRun = run => RunResultActions.projectFinishedRun?.(run, getLocale(), { projectRunSettlement,
+    reviewedInOverleaf: isRunReviewedInOverleaf?.(run) === true });
   const displayRun = run => RunFailureNotice?.projectResolvedUndo?.(run) || run;
   const displayLocalizedRun = run => {
     const displayed = displayRun(run);
@@ -734,7 +736,8 @@
   const splitFlatCompletionReport = text => RunResultActions.splitFlatCompletionReport(text, tx);
   const projectCompletionMeta = (meta, run) => RunResultActions.projectCompletionMeta(meta, run, {
     tx, getLocale, tr, trackedChangeInFlight, isTrackedChangeLifecycleRun, projectRunSettlement,
-    projectId: getCurrentProjectId?.(), accountScopeId: getAccountScopeId?.()
+    projectId: getCurrentProjectId?.(), accountScopeId: getAccountScopeId?.(),
+    reviewedInOverleaf: isRunReviewedInOverleaf?.(run) === true
   });
 
   // The user's own open/closed choice per run survives card re-renders.
@@ -888,9 +891,12 @@
     appendRecoveryActionForFailure(report, event, run);
 
     const details = createOutcomeDetails(run);
+    // Like the facts path: suggestions handled in Overleaf leave nothing to undo here.
+    const reviewed = reviewedInOverleaf(run);
     const rows = projectCompletionMeta(event.detailStructured.meta || [], run)
       .filter(row => row?.value && row.key !== 'nextStep'
-        && !(outcome.noWrites && ['writeResult', 'undo'].includes(row.key)));
+        && !(outcome.noWrites && ['writeResult', 'undo'].includes(row.key)))
+      .map(row => reviewed && row.key === 'undo' ? { ...row, value: runTr(run, 'runReviewedInOverleaf') } : row);
     if (outcome.failure?.code) rows.unshift({ label: tr('runOutcomeCode'), value: outcome.failure.code });
     if (outcome.failure?.stage) rows.push({ label: tr('runOutcomeStage'), value: outcome.failure.stage });
     if (outcome.identityCheck) rows.push({ label: tr('identityCheckLabel'), value: outcome.identityCheck });
