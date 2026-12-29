@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const { resolveChatStreaming } = require('./chatBridgeRequest');
 const { requiresReasoningContentReplay } = require('./providerReasoning');
-const { classifyProviderDiagnostic } = require('./providerHttp');
+const { describeChatDiagnostic, sanitizeBridgeDiagnostic } = require('./providerHttp');
 const MAX_STREAM_BUFFER_BYTES = 8 * 1024 * 1024;
 // Allow a separate network flush for usage without waiting for the normal
 // idle timeout on gateways that leave the connection open after finish_reason.
@@ -516,12 +516,19 @@ function mapChatFinishReason(value) {
   return { status: 'completed', incompleteReason: null };
 }
 
+// A second scan after removing a dump could mistake an inline example for
+// a trailing array. Only these locally constructed errors are already safe.
+class ChatUpstreamError extends Error {}
+
+function chatErrorMessage(error, secrets) {
+  return error instanceof ChatUpstreamError ? error.message : sanitizeBridgeDiagnostic(error?.message, secrets);
+}
+
 function throwUpstreamError(detail, secrets) {
-  const classification = classifyProviderDiagnostic(200, detail, secrets);
-  throw responseError(
-    normalizeText(detail?.message) || normalizeText(detail) || 'Upstream provider returned an error.',
-    classification?.code === 'codex_context_limit' ? 'context_length_exceeded' : 'provider_upstream_error'
-  );
+  const { classification, message } = describeChatDiagnostic(detail, secrets);
+  const error = new ChatUpstreamError(message);
+  error.code = classification?.code === 'codex_context_limit' ? 'context_length_exceeded' : 'provider_upstream_error';
+  throw error;
 }
 
 function responseError(message, code = 'provider_response_invalid') {
@@ -635,6 +642,7 @@ function normalizeText(value) {
 }
 
 module.exports = {
+  chatErrorMessage,
   convertChatResponse,
   streamChatResponse,
   writeConvertedResponseAsSse

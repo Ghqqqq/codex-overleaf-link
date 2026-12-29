@@ -11,7 +11,7 @@ const { resolveCodexCommand, shouldUseShellForCommand } = require('./codexComman
 const { applyProviderEnvironment, buildProviderConfigArgs, prepareProviderLaunch } = require('./codexProviderLaunch');
 const { describeProviderFailure } = require('./providerHttp');
 const { providerError } = require('./providerProfile');
-const { providerCodeIsCredential, providerDiagnosticSecrets, sanitizeProviderEvidence } = require('./providerRedaction');
+const { providerCodeIsCredential, providerDiagnosticSecrets } = require('./providerRedaction');
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const TEST_PROMPT = 'Use the shell tool to read provider-step-one.txt. It contains the name of a second file. Then use a separate shell tool call to read that second file. Reply only with the exact contents of the second file.';
@@ -169,27 +169,27 @@ function runProviderConnectionTestProcess({ launch, env = process.env, signal, s
   });
 }
 
-function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) {
-  const message = String(text || '');
-  // A serialized request or metadata object can also contain a status field.
-  const start = message.search(/\{|\[(?![45]\d\d\])/);
-  const prefix = upstream?.status ? '' : sanitizeProviderEvidence(message, secrets, start < 0 ? message.length : start);
-  const status = upstream?.status || Number(
+function readProbeStatus(prefix) {
+  return Number(
     prefix.match(/^\s*\[([45]\d\d)\]/)?.[1]
     || prefix.match(/\b(?:http(?:\/[\d.]+)?|status(?:[_ ]?code)?|error code)["':=\s]+(\d{3})\b/i)?.[1]
     || prefix.match(/(?:^[ \t]*|\b(?:error|returned)[:\s]+)(402|403|429)\b/im)?.[1]
     || prefix.match(/\b(402|403|429) (?:payment required|forbidden|too many requests)\b/i)?.[1]
   );
+}
+
+function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) {
+  const message = String(text || '');
   // The CLI can retain the bridge marker while discarding the HTTP status,
   // or vice versa. Prefer the decoded HTTP reason for matching codes.
   let failure = upstream;
   if (!failure || message.includes('[')) {
-    const cli = describeProviderFailure(status, message, secrets, classifyProbeEvidence);
+    const cli = describeProviderFailure(upstream?.status, message, secrets, classifyProbeEvidence, readProbeStatus);
     if (!failure || (cli.classification?.explicit && cli.classification.code !== failure.classification?.code)) {
       failure = cli;
     }
   }
-  const { reason, quota, classification } = failure;
+  const { status, reason, quota, classification } = failure;
   // The settings RPC turns the returned code back into a bracketed marker.
   const diagnosticError = (code, message) => providerError(
     providerCodeIsCredential(code, secrets) ? 'provider_upstream_error' : code, message

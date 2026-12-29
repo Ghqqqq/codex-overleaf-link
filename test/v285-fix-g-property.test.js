@@ -2,13 +2,19 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 const { prepareProviderLaunch } = require('../native-host/src/codexProviderLaunch');
 const { normalizeProviderDraft } = require('../native-host/src/providerProfile');
 const { describeProviderFailure } = require('../native-host/src/providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('../native-host/src/providerRedaction');
 const { classifyProviderFailure } = require('../native-host/src/codexProviderTest');
+const { providerErrorResponse } = require('../native-host/src/providerRuntime');
 const { translateRawError } = require('../extension/src/shared/agentTranscript');
 
+const window = {};
+vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/providerSettingsCoordinator'), 'utf8'), { window });
+const { formatProviderError } = window.CodexOverleafProviderSettingsCoordinator;
 const send = global.fetch;
 const apis = ['responses', 'chat', 'anthropic'];
 const context = 'codex_context_limit';
@@ -61,6 +67,112 @@ function checkTyped(result, stream) {
   assert.equal(result.status, stream ? 200 : 400);
   assert.equal(result.sse, stream);
 }
+
+const contextMessage = "This model's maximum context length is 8192 tokens. However, you requested 9101 tokens.";
+const contextEnvelope = JSON.stringify({ error: { message: contextMessage, code: 'context_length_exceeded' } });
+
+for (const prefix of ['Bad Request: ', '400 Bad Request: ', '']) {
+  test('R1 Chat and CLI recover a context envelope after ' + (prefix.trim() || 'no prefix'), async t => {
+    const request = bridgeHarness(t);
+    const text = prefix + contextEnvelope;
+    const failure = describeProviderFailure(400, text);
+    assert.equal(failure.classification?.code, context);
+    assert.equal(failure.reason, contextMessage);
+    const cli = classifyProviderFailure(text, 1);
+    assert.equal(cli.code, context);
+    assert.equal(cli.message, contextMessage);
+    for (const stream of [false, true]) {
+      const result = await request('chat', stream, 400, text);
+      checkTyped(result, stream);
+      assert.equal(result.error.message, contextMessage);
+    }
+  });
+}
+
+test('R1 the first diagnostic envelope wins over surrounding prose, data and later envelopes', () => {
+  const body = '{"billing":false} [400] ' + JSON.stringify({
+    message: 'Request too long.', type: 'invalid_request_error',
+    details: [{ description: overflow }], metadata: { reason: 'quota' }
+  }) + ' [provider_quota_exceeded] {"error":"Insufficient quota."}';
+  const failure = describeProviderFailure(429, body);
+  assert.equal(failure.classification.code, context);
+  assert.equal(failure.reason, 'Request too long.');
+  assert.equal(describeProviderFailure(429, 'Error: {"error":"Insufficient quota."} (id: 123)').classification.code, quota);
+});
+
+function settingsOutput(text, secrets, probe) {
+  const failure = classifyProviderFailure(text, 1, secrets, probe);
+  const { error } = providerErrorResponse('test', failure, secrets);
+  return [failure.message, error.message, formatProviderError({ details: error }),
+    formatProviderError({ details: error }, (_en, zh) => zh)].join('\n');
+}
+
+const dumpOptions = { apiKey: 'SyntheticVendorOnly+/?=LongCredential', authMode: 'custom', apiKeyHeaderName: 'X-Vendor' };
+const partialKey = dumpOptions.apiKey.slice(0, 18);
+const fullDump = JSON.stringify({ model: 'm', input: 'private-draft', headers: { 'X-Vendor': partialKey } });
+for (const [name, text] of [
+  ['truncated request body', 'Request body: {"model":"m","headers":{"X-Vendor":"' + partialKey],
+  ['request body followed by a request ID', 'Request body: ' + fullDump + ' (request id: abc)'],
+  ['headers followed by a request ID', 'headers=' + fullDump + ' (request id: abc)'],
+  ['Python headers followed by a request ID', "headers={'X-Vendor': '" + partialKey + "'} (request id: abc)"],
+  ['truncated Python request body', "Request body: {'model': 'm', 'input': 'private-draft', 'X-Vendor': '" + partialKey]
+]) {
+  test('R2 bridges and settings suppress ' + name, async t => {
+    const request = bridgeHarness(t);
+    const secrets = providerDiagnosticSecrets(dumpOptions);
+    const leak = /Synthetic|VendorOnly|private-draft|X-Vendor|request id|request body|headers=/i;
+    for (const status of [200, 400, 429]) {
+      assert.doesNotMatch(settingsOutput('HTTP ' + status + ': ' + text, secrets), leak);
+      for (const wireApi of apis) {
+        for (const stream of [false, true]) {
+          const result = await request(wireApi, stream, status, status === 200 ? { message: text } : text, dumpOptions);
+          assert.doesNotMatch(result.text, leak);
+          assert.doesNotMatch(settingsOutput(result.error.message, secrets, result.probe), leak);
+          if (status === 429) assert.equal(result.probe.classification.code, rate);
+        }
+      }
+    }
+  });
+}
+
+test('R2 context recovery keeps prose after a balanced request while display stops before it', async t => {
+  const request = bridgeHarness(t);
+  const text = 'Failed. request={"id":"abc"} ' + overflow;
+  assert.equal(classifyProviderFailure(text, 1).code, context);
+  for (const status of [200, 400]) {
+    for (const stream of [false, true]) {
+      const result = await request('chat', stream, status, status === 200 ? { message: text } : text);
+      checkTyped(result, stream);
+      assert.equal(result.error.message, 'Failed.');
+    }
+  }
+});
+
+test('R3 field paths and inline arrays survive, while labeled and final arrays cannot supply evidence', async t => {
+  const request = bridgeHarness(t);
+  const path = 'Invalid messages[0]["content"]';
+  assert.equal(describeProviderFailure(400, path).reason, path);
+  const lead = 'Invalid option. Expected ["auto","none"]';
+  for (const stream of [false, true]) {
+    const result = await request('chat', stream, 200, { message: lead + ' {"billing":false} (trace)' });
+    assert.equal(result.error.message, lead);
+  }
+  for (const suffix of [' ["quota", [0]]', ' params=["quota"] (trace)', ' headers=[{"billing":true']) {
+    const failure = describeProviderFailure(429, path + '.' + suffix);
+    assert.equal(failure.classification.code, rate);
+    assert.equal(failure.reason, path + '.');
+  }
+});
+
+test('R5 CLI status detection skips data and retains HTTP status after brackets or balanced objects', () => {
+  for (const prefix of ['[2026-12-29 10:00:00] ', 'Failed. request={"status":402} ']) {
+    const cli = classifyProviderFailure(prefix + 'HTTP 429: {"error":"Insufficient quota."}', 1);
+    assert.equal(cli.code, quota);
+    assert.equal(cli.message, 'Insufficient quota.');
+    assert.equal(classifyProviderFailure(prefix + 'HTTP 429: Retry later.', 1).code, rate);
+  }
+  assert.notEqual(classifyProviderFailure('Failed. headers={"status":402}', 1).code, quota);
+});
 
 test('A1 bracketed status prefixes retain context and quota diagnostics', async t => {
   const request = bridgeHarness(t);
@@ -306,23 +418,23 @@ test('E2 embedded JSON is never evidence and later diagnostic prose still counts
   const request = bridgeHarness(t);
   const lead = 'Too many requests.';
   const array = JSON.stringify([{ message: 'escaped " } ]', nested: { code: markerKey } }]);
-  for (const [tail, expected, visible = ''] of [
-    ['{"billing":false} (request id: abc)', rate, ' {"billing":false} (request id: abc)'],
-    ['{"billing":false} {"trace_id":"abc"}', rate, ' {"billing":false}'],
-    ['{"context_length_exceeded":false} (request id: abc)', rate, ' {"context_length_exceeded":false} (request id: abc)'],
+  for (const [tail, expected] of [
+    ['{"billing":false} (request id: abc)', rate],
+    ['{"billing":false} {"trace_id":"abc"}', rate],
+    ['{"context_length_exceeded":false} (request id: abc)', rate],
     ['metadata=' + array + ' ' + overflow + ' {"billing":false}', context],
     ['request={"id":"abc"} ' + array + ' Insufficient quota.', quota]
   ]) {
     for (const wireApi of apis) {
       const result = await request(wireApi, false, 429, lead + ' ' + tail);
       assert.equal(result.probe.classification.code, expected);
-      assert.equal(result.error.message, '[' + expected + '] ' + lead + visible);
+      assert.equal(result.error.message, '[' + expected + '] ' + lead);
     }
   }
   for (const prefix of ['HTTP 429', ...requestPrefixes.map(value => value.trim())]) {
     const result = describeProviderFailure(429, prefix + ' {"billing":false} ' + overflow + ' {"trace_id":"abc"}');
     assert.equal(result.classification.code, context);
-    assert.equal(result.reason, prefix + ' {"billing":false} ' + overflow);
+    assert.equal(result.reason, prefix);
   }
   const maximum = 'Maximum context length is 8192 tokens.';
   const requested = 'You requested 9101 tokens.';
@@ -377,11 +489,11 @@ test('F2 inline examples and field paths survive while trailing JSON stays outsi
       assert.equal(result.classification.code, rate);
     }
   }
-  for (const [example, expected] of [['["quota"]', quota], ['["context_length_exceeded"]', context],
-    ['[{"billing":false}]', rate]]) {
+  for (const [example, expected, visible] of [['["quota"]', quota], ['["context_length_exceeded"]', context],
+    ['[{"billing":false}]', rate, 'Invalid option']]) {
     const message = 'Invalid option ' + example + ' in the request.';
     const result = describeProviderFailure(429, message);
-    assert.equal(result.reason, message);
+    assert.equal(result.reason, visible ?? message);
     assert.equal(result.classification.code, expected);
   }
 });
@@ -492,8 +604,7 @@ test('seeded provider error matrix covers 600 real bridge exchanges', async t =>
           const result = await request(wireApi, stream, 429, message, { apiKey });
           assert.equal(result.probe.classification.code, expected);
           assert.equal(translateRawError(result.error.message).failureCode, expected);
-          assert.equal(result.probe.reason, lead.replace(apiKey, '[redacted]')
-            + ' {"context_length_exceeded":false} ' + prose + ' {"billing":false}');
+          assert.equal(result.probe.reason, lead.replace(apiKey, '[redacted]'));
           assert.ok(!result.text.includes(apiKey));
           count++;
         }
@@ -520,4 +631,58 @@ test('seeded provider error matrix covers 600 real bridge exchanges', async t =>
     }
   }
   assert.equal(count, 600);
+});
+
+test('seeded diagnostic fragments keep envelope evidence and exclude object contents across bridges and settings', async t => {
+  const request = bridgeHarness(t);
+  const random = generator(0x285f13);
+  const token = () => Array.from({ length: 20 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[random(36)]).join('');
+  const labels = ['', 'request body: ', 'headers=', 'payload = ', 'params:', 'vendor info: '];
+  const statusPrefixes = ['Error: ', '[400] ', 'Bad Request: ', '400 Bad Request: '];
+  for (const [index, label] of labels.entries()) {
+    const apiKey = token() + '+?/="';
+    const options = { apiKey, authMode: 'custom', apiKeyHeaderName: 'X-Vendor' };
+    const secrets = providerDiagnosticSecrets(options);
+    const variants = echoForms(apiKey);
+    const echo = () => variants[random(variants.length)];
+    const document = 'draft-' + token();
+    const dump = JSON.stringify({ billing: false, context_length_exceeded: false, document,
+      headers: { 'X-Vendor': echo() }, note: 'escaped " } ]', trace: markerKey });
+    const lead = inlineProse[index % inlineProse.length];
+    const prefix = statusPrefixes[index % statusPrefixes.length];
+    const envelope = JSON.stringify({ error: { message: lead + ' ' + echo(), error_code: 'context_length_exceeded' } });
+    const forbidden = [document, apiKey.slice(0, 12), ...variants, ...base64Forms(apiKey), encodeURI(apiKey),
+      new URLSearchParams({ q: apiKey }).toString().slice(2), JSON.stringify(apiKey).slice(1, -1).replaceAll('/', '\\/')];
+    const check = value => {
+      const output = value.toLowerCase().replace(/\s/g, '');
+      for (const variant of forbidden) assert.ok(!output.includes(variant.toLowerCase().replace(/\s/g, '')));
+    };
+    for (const [message, expected] of [
+      [prefix + envelope + ' (request id: abc)', context],
+      [lead + ' ' + label + dump, rate],
+      [lead + ' ' + label + dump + ' (request id: abc)', rate],
+      [lead + ' ' + label + dump.slice(0, -2) + ' ' + overflow, rate],
+      [lead + ' ' + label + '{bad: ' + document + ', billing: false} ' + overflow, context],
+      [lead + ' ' + label + dump + ' Insufficient quota.', quota],
+      [lead + ' ' + (label || 'headers=') + '[' + dump + ', "quota"] (trace)', rate]
+    ]) {
+      const cli = classifyProviderFailure('HTTP 429: ' + message, 1, secrets);
+      assert.equal(cli.code, expected);
+      check(settingsOutput('HTTP 429: ' + message, secrets));
+      for (const wireApi of apis) {
+        for (const status of [200, 429]) {
+          for (const stream of [false, true]) {
+            const result = await request(wireApi, stream, status, status === 200 ? { message } : message, options);
+            check(result.text + '\n' + result.error.message);
+            check(settingsOutput(result.error.message, secrets, result.probe));
+            assert.ok(result.error.message.includes(lead));
+            if (status === 429) {
+              assert.equal(result.probe.classification.code, expected);
+              assert.equal(translateRawError(result.error.message).failureCode, expected);
+            } else if (wireApi === 'chat' && expected === context) checkTyped(result, stream);
+          }
+        }
+      }
+    }
+  }
 });
