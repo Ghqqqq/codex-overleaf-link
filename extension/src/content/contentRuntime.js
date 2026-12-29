@@ -2901,7 +2901,7 @@
             }
         });
         // Only a block this page just saw may offer a live Force-release.
-        if (response.error?.code === 'project_locked') Modules.RunRecoveryActions.markLiveBlockedRun?.(currentRunView?.recordId);
+        if (response.error?.code === 'project_locked') Modules.RunRecoveryActions.markLiveBlockedRun?.(currentRunView?.recordId, response.lockOwnerToken);
         appendRunEvent({
           title: translated.conclusion,
           status: response.error?.code === 'project_locked' ? 'blocked' : 'failed',
@@ -4082,14 +4082,14 @@
     pageBridgeClient.cancelActiveRequests();
   }
 
-  // Recovery path for the case where a previous Codex run leaked the
-  // project lock (idle watchdog should normally catch this, but a stuck run
-  // from a pre-watchdog binary, or a process bug, could still strand the
-  // lock). Sends codex.cancel with `force: true` so the native host
-  // unconditionally drops the lock entry when no controller is registered.
-  // Surfaced from the completion-report when a codex_project_locked
-  // failure is rendered.
+  // Recovery targets the exact lock that blocked this card, including a
+  // stranded lock with no controller. Never infer the owner at click time.
   async function forceCancelStuckTaskForCurrentProject(options = {}) {
+    const { lockOwnerToken } = options;
+    if (typeof lockOwnerToken !== 'string' || !lockOwnerToken.trim()) {
+      appendPlainLog(tr('runOutcomeLockedNext'), 'warning');
+      return { ok: false, reason: 'stale' };
+    }
     const projectKey = currentRunView?.runProjectId || getCurrentProjectId() || '';
     if (!projectKey) {
       appendPlainLog(tx(
@@ -4109,20 +4109,31 @@
       destructive: true
     });
     if (confirmed !== true) return { ok: false, reason: 'not_confirmed' };
-    // A newer run, another blocked run or an active task may have made the
-    // card stale while the dialog was open: check again and send nothing.
-    if (typeof options.isStillEligible === 'function' && options.isStillEligible() !== true) {
+    // Recheck after confirmation and across the compatibility ping. Native
+    // separately compares the token at the point of cancellation.
+    const stale = new Error('Stale force-release');
+    const assertCurrent = () => {
+      if (projectKey !== getCurrentProjectId()
+        || (typeof options.isStillEligible === 'function' && options.isStillEligible() !== true)) throw stale;
+    };
+    let response;
+    try {
+      assertCurrent();
+      response = await sendBackgroundNative({
+        method: 'codex.cancel',
+        params: { projectKey, force: true, lockOwnerToken }
+      }, { assertCurrent });
+    } catch (error) {
+      if (error !== stale) throw error;
       appendPlainLog(tx('Force-release was not sent: this blocked run is no longer the latest one.',
         '未发送强制释放：这个被阻止的任务已不是最新的任务。'), 'warning');
       return { ok: false, reason: 'stale' };
     }
-    const response = await sendBackgroundNative({
-      method: 'codex.cancel',
-      params: {
-        projectKey,
-        force: true
-      }
-    });
+    const code = response?.error?.code;
+    if (code === 'codex_project_lock_owner_changed' || code === 'codex_project_lock_owner_unavailable') {
+      appendPlainLog(tr(code === 'codex_project_lock_owner_changed' ? 'forceReleaseOwnerChanged' : 'runOutcomeLockedNext'), 'warning');
+      return { ...response, reason: 'stale' };
+    }
     appendPlainLog(Modules.RunRecoveryActions.formatForceCancelOutcome(response, tx),
       Modules.RunRecoveryActions.forceCancelOutcomeStatus?.(response) || (response?.ok === true ? 'info' : 'failed'));
     if (response?.ok !== true && response?.error?.message) appendPlainLog(localizeVisibleReason(response.error.message), 'failed');

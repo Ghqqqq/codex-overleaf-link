@@ -8,12 +8,15 @@
   // it can offer a live Force-release: a newer blocked run replaces it, a newly
   // started run clears it, and a card restored from storage or history never
   // has it.
-  let liveBlockedRunId = '';
-  function markLiveBlockedRun(runId) {
-    if (typeof runId === 'string' && runId) liveBlockedRunId = runId;
+  let liveBlockedRun = null;
+  function markLiveBlockedRun(runId, lockOwnerToken) {
+    // An older host cannot identify the lock. Keep Edit & resend only, and
+    // supersede any previous card even when this block has no token.
+    liveBlockedRun = typeof runId === 'string' && runId && typeof lockOwnerToken === 'string' && lockOwnerToken.trim()
+      ? { runId, lockOwnerToken } : null;
   }
   function clearLiveBlockedRun() {
-    liveBlockedRunId = '';
+    liveBlockedRun = null;
   }
 
   // Toast status for a Force-release outcome: a failed request is an error, a
@@ -137,11 +140,10 @@
     return button.dataset.recoveryAction;
   }
 
-  // Force-release cancels whatever holds this project's lock, in any tab. Offer
-  // it only on the newest run of the session, when it is the run this page
-  // most recently saw blocked, and while no other run here is active.
+  // Offer recovery only for the newest run of the session, when it is the
+  // run this page most recently saw blocked and no other run here is active.
   function canOfferForceRelease(run) {
-    if (!run?.id || run.id !== liveBlockedRunId || typeof forceCancelStuckTaskForCurrentProject !== 'function') return false;
+    if (!run?.id || run.id !== liveBlockedRun?.runId || typeof forceCancelStuckTaskForCurrentProject !== 'function') return false;
     const runs = getState?.()?.runs;
     if (!Array.isArray(runs) || runs.at(-1)?.id !== run.id) return false;
     const active = getCurrentRunView?.();
@@ -149,9 +151,11 @@
   }
 
   function appendForceRelease(report, run, failureCode) {
+    const blocked = liveBlockedRun;
+    const isStillEligible = () => liveBlockedRun === blocked && canOfferForceRelease(run);
     const button = buildRecoveryButton(failureCode, tx('Force-release the stuck task', '强制释放卡住的任务'), tx(
-      'Stops any running task for this project, including one in another tab. A sent request does not confirm that the task has stopped.',
-      '停止此项目中正在运行的任何任务，包括其他标签页中的任务；请求已发送不代表任务已经停止。'
+      'Requests cancellation of the task that blocked this run, even if it is in another tab.',
+      '请求取消阻止本轮运行的任务，即使该任务在其他标签页中。'
     ));
     button.dataset.recoveryAction = 'force-release';
     // A stale card hides the button. Focus on it (or already lost to <body>
@@ -163,24 +167,19 @@
       if (!report.hasAttribute?.('tabindex')) report.setAttribute?.('tabindex', '-1');
       report.focus?.({ preventScroll: true });
     };
-    button.addEventListener('click', event => {
-      event.stopPropagation();
-      // A newer run or session event makes this card stale; never act from it.
-      if (!canOfferForceRelease(run)) {
-        retire();
-        return;
-      }
+    // A timeline redraw during confirmation must follow the same decision
+    // rather than offering a second release or leaving a stale button behind.
+    const showPending = () => {
       button.disabled = true;
       button.textContent = tx('Releasing…', '正在释放…');
-      // The card can go stale while the confirmation is open; the runtime
-      // checks again after it closes and then sends nothing.
-      forceCancelStuckTaskForCurrentProject({ isStillEligible: () => canOfferForceRelease(run) }).then(result => {
+      blocked.pending.then(result => {
         if (result?.reason === 'not_confirmed') {
           button.disabled = false;
           button.textContent = tx('Force-release the stuck task', '强制释放卡住的任务');
           return;
         }
         if (result?.reason === 'stale') {
+          if (liveBlockedRun === blocked && result.error) clearLiveBlockedRun();
           retire();
           return;
         }
@@ -190,6 +189,18 @@
         button.disabled = false;
         button.textContent = tx('Release failed — refresh the tab, then try again.', '释放失败，请刷新页面后重试。');
       });
+    };
+    if (blocked.pending) showPending();
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      if (!isStillEligible()) {
+        retire();
+        return;
+      }
+      if (blocked.pending) return;
+      blocked.pending = forceCancelStuckTaskForCurrentProject({ lockOwnerToken: blocked.lockOwnerToken, isStillEligible })
+        .finally(() => { blocked.pending = null; });
+      showPending();
     });
     report.append(button);
   }

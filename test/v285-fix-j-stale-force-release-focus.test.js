@@ -14,7 +14,7 @@ function blockedCard({ release }) {
   const dom = createDom();
   const run = { id: 'fix-j-locked', mode: 'auto', status: 'failed' };
   const world = { state: { runs: [run] } };
-  RunRecoveryActions.markLiveBlockedRun(run.id);
+  RunRecoveryActions.markLiveBlockedRun(run.id, 'owner-token');
   const actions = RunRecoveryActions.create({ document: dom.document, window: {}, tx: en => en,
     refillComposerForRetry() {}, forceCancelStuckTaskForCurrentProject: release,
     getCurrentRunView: () => null, getState: () => world.state });

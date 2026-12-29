@@ -36,7 +36,7 @@ test('a retained cancelled run does not cancel session catalogs or bypass reques
   assert.deepEqual(sent.sort(), ['codex.models', 'codex.providers.list']);
 });
 
-test('a stale cancellation cannot abort a different Native run, while explicit recovery can', async () => {
+test('a stale request ID cannot abort a different Native run, even with explicit recovery', async () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const vm = require('node:vm');
@@ -76,11 +76,13 @@ test('a stale cancellation cannot abort a different Native run, while explicit r
       assert.equal(response.result.reason, 'request_not_active');
       assert.equal(signal.aborted, false);
     }
+    const blocked = await handleRequest({ id: 'blocked', method: 'codex.run',
+      params: { projectId: 'project', operation: 'compact', threadId: 'thread' } }, {});
     const recovery = await handleRequest({ id: 'recover', method: 'codex.cancel',
-      params: { requestId: 'old-run', projectKey: 'project', force: true } }, {});
-    assert.equal(recovery.result.cancelled, true);
-    assert.equal(recovery.result.requestId, 0);
-    assert.equal(signal.aborted, true);
+      params: { requestId: 'old-run', projectKey: 'project', force: true, lockOwnerToken: blocked.lockOwnerToken } }, {});
+    assert.equal(recovery.ok, false);
+    assert.equal(recovery.error.code, 'codex_project_lock_owner_changed');
+    assert.equal(signal.aborted, false);
   } finally {
     finish();
     await running;
