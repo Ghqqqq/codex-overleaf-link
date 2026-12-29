@@ -361,9 +361,12 @@
     return typeof id === 'string' && /^[a-f0-9]{24}$/.test(id) && !PROJECT_EDITOR_RESERVED_IDS.has(id);
   }
 
-  function openProjectFromRow(projectId) {
+  // Always absolute: opportunisticEnrichmentFromDom reads relative
+  // `a[href^="/project/"]` anchors as Overleaf's own project list, so the
+  // dashboard's links must never match that selector.
+  function projectHref(projectId) {
     if (!isValidProjectId(projectId)) {
-      return;
+      return '';
     }
     var origin = 'https://www.overleaf.com';
     try {
@@ -373,7 +376,57 @@
         origin = current.origin;
       }
     } catch (_error) { /* Non-page callers retain the canonical fallback. */ }
-    window.location.assign(origin + '/project/' + encodeURIComponent(projectId));
+    return origin + '/project/' + encodeURIComponent(projectId);
+  }
+
+  function openProjectFromRow(projectId) {
+    var href = projectHref(projectId);
+    if (href) window.location.assign(href);
+  }
+
+  // v2.8.5 D12: dashboard rows are real links. A plain click, Enter or Space
+  // keeps the in-tab path; a Cmd/Ctrl/Shift or middle click is left to the
+  // browser (new tab or window) after `rememberSelection` records which
+  // conversation that tab should open. Alt-click stays in-tab rather than
+  // triggering the browser's "download link". A link without href (rename in
+  // progress) is inert.
+  function isNewTabActivation(event) {
+    return Boolean(event) && (event.button > 0 || Boolean(event.metaKey || event.ctrlKey || event.shiftKey));
+  }
+
+  function createDashboardLink(className, projectId, attribute, text) {
+    var link = createViewElement('a', className, text);
+    link.setAttribute('href', projectHref(projectId));
+    if (attribute) link.setAttribute(attribute, '');
+    return link;
+  }
+
+  function bindDashboardLink(link, activate, rememberSelection) {
+    var inert = function () { return !link.getAttribute('href'); };
+    if (rememberSelection) {
+      // mousedown precedes the click/auxclick that opens the new tab.
+      link.addEventListener('mousedown', function (event) {
+        if (!inert() && (event.button === 1 || (event.button === 0 && isNewTabActivation(event)))) rememberSelection();
+      });
+      link.addEventListener('auxclick', function (event) {
+        if (!inert() && event.button === 1) rememberSelection();
+      });
+    }
+    link.addEventListener('click', function (event) {
+      if (inert()) return;
+      if (isNewTabActivation(event)) {
+        if (rememberSelection) rememberSelection();
+        return;
+      }
+      event.preventDefault();
+      activate();
+    });
+    link.addEventListener('keydown', function (event) {
+      if (event.target === link && event.key === ' ' && !inert()) {
+        event.preventDefault();
+        activate();
+      }
+    });
   }
 
   function renderActionsMenu(buttons) {
@@ -385,7 +438,7 @@
     actions.setAttribute('data-recent-menu-actions', '');
     buttons.forEach(function (button) { actions.appendChild(button); });
     actions.addEventListener('click', function (event) {
-      if (event.target.closest('button')) {
+      if (event.target.closest('button, a')) {
         menu.open = false;
         trigger.focus();
       }
@@ -473,7 +526,7 @@
       || !panelEl || panelEl.dataset.view !== 'recent-projects' || row.getAttribute('aria-busy') === 'true') return;
     row.setAttribute('aria-busy', 'true');
     var resume = row.querySelector('[data-session-resume]');
-    if (resume) resume.disabled = true;
+    if (resume) resume.setAttribute('aria-disabled', 'true');
     try {
       var records = await loadProjectSessionRecords(projectId);
       if (scope !== getCachedAccountScopeId() || panelEl !== getPanel()
@@ -491,7 +544,7 @@
       }
     } finally {
       row.removeAttribute('aria-busy');
-      if (resume) resume.disabled = false;
+      if (resume) resume.removeAttribute('aria-disabled');
     }
   }
 
@@ -502,11 +555,12 @@
     var valid = isValidProjectId(projectId);
     var wrap = createViewElement('div', 'recent-projects-row-wrap recent-projects-unavailable-row');
     wrap.setAttribute('data-project-id', projectId || '');
-    var link = createViewButton(undefined, null, 'data-recent-projects-row', 'recent-projects-row');
+    var link = valid ? createDashboardLink('recent-projects-row', projectId, 'data-recent-projects-row')
+      : createViewButton(undefined, null, 'data-recent-projects-row', 'recent-projects-row');
     link.setAttribute('data-project-id', projectId || '');
-    link.disabled = !valid;
+    if (!valid) link.disabled = true;
     link.appendChild(textNode(projectDisplayName(projectId), 'recent-projects-row-name'));
-    if (valid) link.addEventListener('click', function () { openProjectFromRow(projectId); });
+    if (valid) bindDashboardLink(link, function () { openProjectFromRow(projectId); });
     var cleanup = createViewButton(tr(valid ? 'recentProjects_clearProject' : 'recentProjects_cleanup'), function () {
       if (valid) projectSessionCleanup.clearProjectSessions(projectId, projectDisplayName(projectId), cleanupScope).catch(function () {});
       else cleanupDeadProjectEntry(projectId, cleanupScope).catch(showCleanupFailure);
@@ -522,6 +576,15 @@
     }
     var derived = SessionState ? SessionState.deriveSessionTitle(record && record.runs, record && record.task) : '';
     return derived || tr('newSessionFallback');
+  }
+
+  // v2.8.5 D9: rename starts from the title the row shows, like the panel's
+  // rename (sessionMenuView beginActiveSessionRename); only a session with
+  // nothing to show yet starts empty instead of with the placeholder.
+  function sessionRecordRenameSeed(record) {
+    var displayable = !SessionState || typeof SessionState.isDisplayableSession !== 'function'
+      || SessionState.isDisplayableSession(record);
+    return displayable ? sessionRecordDisplayTitle(record) : '';
   }
 
   async function loadProjectSessionRecords(projectId) {
@@ -550,7 +613,10 @@
     if (running) row.setAttribute('data-running', 'true');
     var title = textNode(sessionRecordDisplayTitle(record), 'recent-projects-session-title');
     title.title = title.textContent;
-    var copy = createViewElement('div', 'recent-projects-session-copy');
+    // v2.8.5 D12: a history row's copy is the row's link; the featured card
+    // links through its Continue action instead.
+    var copy = featured ? createViewElement('div', 'recent-projects-session-copy')
+      : createDashboardLink('recent-projects-session-copy recent-projects-session-link', projectId, 'data-session-link');
     var meta = createViewElement('div', 'recent-projects-session-meta');
     var project = textNode(projectDisplayName(projectId), 'recent-projects-row-name');
     project.title = project.textContent;
@@ -592,38 +658,37 @@
     var projectConversations = createViewButton(tr('recentProjects_projectConversations'), function () {
       renderRecentProjectsVariant({ projectFilter: projectId, showAll: true, restoreScrollTop: 0 }).catch(function () {});
     }, 'data-project-conversations');
-    var openProject = createViewButton(tr('recentProjects_openProject'), function () { openProjectFromRow(projectId); });
+    var openProject = createDashboardLink('', projectId, 'data-project-open', tr('recentProjects_openProject'));
+    bindDashboardLink(openProject, function () { openProjectFromRow(projectId); });
     var clear = createViewButton(tr('recentProjects_clearProject'), function () {
       projectSessionCleanup.clearProjectSessions(projectId, projectDisplayName(projectId), cleanupScope).catch(function () {});
     }, 'data-project-clear');
     row.appendChild(renderActionsMenu([rename, del, projectConversations, openProject, clear]));
 
     var activate = function () { openDashboardConversation(projectId, record, row).catch(function () {}); };
+    var pendingSelection = null;
+    var rememberSelection = function () {
+      if (pendingSelection || record.accountScopeId !== getCachedAccountScopeId()) return;
+      pendingSelection = rememberDashboardSession(projectId, record).then(function () { pendingSelection = null; });
+    };
     if (featured) {
       row.setAttribute('role', 'group');
       row.setAttribute('aria-label', tr('recentProjects_focusEyebrow'));
-      var resume = createViewButton(tr('recentProjects_continue'), activate, 'data-session-resume', 'recent-projects-continue');
+      var resume = createDashboardLink('recent-projects-continue', projectId, 'data-session-resume', tr('recentProjects_continue'));
       resume.title = tr('recentProjects_continueHint');
+      bindDashboardLink(resume, activate, rememberSelection);
       footer.appendChild(resume);
       row.appendChild(footer);
     } else {
       row.classList.add('recent-projects-session-row--linked');
-      row.setAttribute('role', 'button');
-      row.tabIndex = 0;
-      row.addEventListener('click', function (event) {
-        if (!event.target.closest('button, input, details')) activate();
-      });
-      row.addEventListener('keydown', function (event) {
-        if (event.target === row && (event.key === 'Enter' || event.key === ' ')) {
-          event.preventDefault();
-          activate();
-        }
-      });
+      bindDashboardLink(copy, activate, rememberSelection);
     }
     return row;
   }
 
-  async function activateSessionAndOpenProject(projectId, record) {
+  // Record the conversation the project opens next; the project page reads
+  // activeSessionByProject in StorageMigration.runMigrationIfNeeded.
+  async function rememberDashboardSession(projectId, record) {
     var Migration = StorageMigration;
     try {
       if (Migration && Migration.loadPrefs && Migration.savePrefs) {
@@ -641,6 +706,10 @@
         await Migration.savePrefs({ activeSessionByProject: map }, accountScopeId, projectId);
       }
     } catch (_error) { /* fall through: opening the project still works */ }
+  }
+
+  async function activateSessionAndOpenProject(projectId, record) {
+    await rememberDashboardSession(projectId, record);
     openProjectFromRow(projectId);
   }
 
@@ -834,12 +903,18 @@
     if (row.querySelector('input')) {
       return;
     }
-    var seed = (record.titleSource === 'manual' && record.title) ? record.title : '';
+    var seed = sessionRecordRenameSeed(record);
     var input = document.createElement('input');
     input.type = 'text';
     input.maxLength = 80;
     input.className = 'recent-projects-session-rename-input';
     input.value = seed;
+    // The input sits inside a history row's link: drop the href while editing
+    // so clicks and text selection in the input never navigate.
+    var link = titleEl.parentElement;
+    var linkHref = link.tagName === 'A' ? link.getAttribute('href') : '';
+    if (linkHref) link.removeAttribute('href');
+    var restoreLink = function () { if (linkHref) link.setAttribute('href', linkHref); };
     titleEl.hidden = true;
     titleEl.parentElement.insertBefore(input, titleEl);
     input.focus();
@@ -855,6 +930,7 @@
       if (!commit || nextRaw.trim() === seed.trim()) {
         input.remove();
         titleEl.hidden = false;
+        restoreLink();
         return;
       }
       input.readOnly = true;
@@ -869,6 +945,7 @@
       }
       input.remove();
       titleEl.hidden = false;
+      restoreLink();
       await refreshDashboardView().catch(function () { /* keep last render */ });
     };
     input.addEventListener('keydown', function (event) {
