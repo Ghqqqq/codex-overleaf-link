@@ -13,6 +13,8 @@
 
     // Until a fork is added or dropped it holds a place, so a New session
     // started meanwhile counts it (deps.reserveSessionSlot returns the release).
+    // A dropped fork gives its place back as soon as that is decided, before
+    // its Native thread's cleanup is awaited; this release only backs that up.
     async function forkRunFromNode(runId) {
       const slot = { release: null };
       try {
@@ -64,12 +66,28 @@
       if (deps.ensureSessionRoom && !await deps.ensureSessionRoom({ excludeIds: [session.id] })) return null;
       if (!sameScope() || !currentSource()) return null;
       slot.release = deps.reserveSessionSlot?.(session.id) || null;
+      const releaseSlot = () => {
+        const release = slot.release;
+        slot.release = null;
+        release?.();
+      };
+      // Every way out once the place is held frees it before anything is
+      // awaited, so a count taken meanwhile never includes a dropped fork.
+      const drop = async threadId => {
+        releaseSlot();
+        if (threadId) await clearFork(threadId);
+        return null;
+      };
+      const fail = (code, message) => {
+        releaseSlot();
+        return failFork(code, message);
+      };
       let response;
       try {
         const resolveLocalSkills = deps.captureLocalSkillIdsForFork || deps.getEnabledCodexLocalSkillIds;
         const enabledCodexLocalSkillIds = skillPreferences.loadCodexLocalSkills
           ? captureSkillIds(await resolveLocalSkills?.(skillPreferences)) : [];
-        if (!sameScope() || !currentSource()) return null;
+        if (!sameScope() || !currentSource()) return drop();
         if (resolveLocalSkills && !Array.isArray(enabledCodexLocalSkillIds)) {
           throw codedError('codex_local_skill_unavailable', tr('forkRunFailed'));
         }
@@ -78,7 +96,7 @@
         const resolveOverleafSkills = deps.captureOverleafSkillIdsForFork;
         const enabledCodexOverleafSkillIds = skillPreferences.loadCodexOverleafSkills
           ? captureSkillIds(await resolveOverleafSkills?.(skillPreferences)) : [];
-        if (!sameScope() || !currentSource()) return null;
+        if (!sameScope() || !currentSource()) return drop();
         if (resolveOverleafSkills && !Array.isArray(enabledCodexOverleafSkillIds)) {
           throw codedError('codex_overleaf_skill_unavailable', tr('forkRunFailed'));
         }
@@ -95,19 +113,18 @@
           }
         });
       } catch (error) {
-        if (!sameScope() || !currentSource()) return null;
-        return failFork(error?.code || 'session_fork_failed', error?.message || tr('forkRunFailed'));
+        if (!sameScope() || !currentSource()) return drop();
+        return fail(error?.code || 'session_fork_failed', error?.message || tr('forkRunFailed'));
       }
       if (!sameScope() || !currentSource()) {
-        if (response?.ok && response.result?.threadId) await clearFork(response.result.threadId);
-        return null;
+        return drop(response?.ok && response.result?.threadId ? response.result.threadId : '');
       }
       if (!response?.ok || !response.result?.threadId) {
         const errorCode = response?.error?.code || 'session_fork_failed';
         const errorMessage = errorCode === 'antigravity_unsupported_operation'
           ? tr('forkRunUnsupportedAntigravity')
           : (response?.error?.message || tr('forkRunFailed'));
-        return failFork(errorCode, errorMessage);
+        return fail(errorCode, errorMessage);
       }
       // Room was checked before Native answered. Another fork or a new session
       // may have taken the last place since: ask again (the same cap dialog),
@@ -115,8 +132,7 @@
       if (deps.ensureSessionRoom && !hasSessionRoom(getState())
         && (!await deps.ensureSessionRoom({ excludeIds: [session.id] }) || !sameScope() || !currentSource()
           || !hasSessionRoom(getState()))) {
-        await clearFork(response.result.threadId);
-        return null;
+        return drop(response.result.threadId);
       }
       const copiedRuns = session.runs.slice(0, runIndex + 1).map(copyRunSnapshot);
       const titleBase = String(session.title || copiedRuns[0]?.task || tr('newSessionFallback')).trim();
@@ -141,8 +157,12 @@
         forkedFromSessionId: session.id,
         forkedFromRunId: run.id
       });
-      const activeId = mergeBase.activeSessionId === requestedActiveId
-        ? forked.id : mergeBase.activeSessionId;
+      // A session change in progress (the New session limit dialog, a switch,
+      // a delete) keeps its active session and goes on: the fork joins the
+      // list without opening, and the user is told where to find it.
+      const sourceStillActive = mergeBase.activeSessionId === requestedActiveId;
+      const openLater = sourceStillActive && deps.isSessionTransitioning?.() === true;
+      const activeId = sourceStillActive && !openLater ? forked.id : mergeBase.activeSessionId;
       const installed = SessionState.setActiveSession({
         ...mergeBase, sessions: [...(mergeBase.sessions || []), forked]
       }, activeId);
@@ -150,8 +170,7 @@
       const forkSnapshot = JSON.stringify(forked);
       setState(installed);
       // The fork is a session now: it no longer holds a separate place.
-      slot.release?.();
-      slot.release = null;
+      releaseSlot();
       try {
         // Keep the visible composer and active-session owner aligned during save.
         applyStateToPanel();
@@ -183,7 +202,8 @@
       // Persistence owns its captured scope. A late result cannot render a new
       // view or delete a thread that may already have been saved in the old one.
       if (!sameScope() || !getState().sessions?.some(item => item.id === forked.id)) return null;
-      showPluginToast(tr('forkRunDone'), { status: 'completed' });
+      showPluginToast(openLater ? tr('forkRunReadyInMenu', { title: forked.title }) : tr('forkRunDone'),
+        { status: 'completed' });
       return forked;
     }
 

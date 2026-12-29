@@ -474,6 +474,8 @@
     // sessionManager is composed below; forks run only after startup.
     ensureSessionRoom: options => sessionManager.ensureSessionRoom(options),
     reserveSessionSlot: sourceSessionId => sessionManager.reserveSessionSlot(sourceSessionId),
+    // A fork that lands during a session change (New, switch, delete) does not take over.
+    isSessionTransitioning: () => sessionManager.isTransitioning(),
     tr
   });
   const runResultActions = Modules.RunResultActions.create({
