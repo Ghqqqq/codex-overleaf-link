@@ -150,7 +150,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
     }, launch);
     lifecycle.touch();
     if (!upstream.ok) {
-      await forwardUpstreamError(upstream, res, providerDiagnosticSecrets(launch), lifecycle.touch);
+      await forwardUpstreamError(upstream, res, lifecycle.touch);
       return;
     }
     if (route === 'compact') {
@@ -733,14 +733,9 @@ function buildUpstreamHeaders(launch = {}) {
   return headers;
 }
 
-async function forwardUpstreamError(upstream, res, secrets, onActivity) {
-  const text = (await readProviderText(upstream, onActivity)).slice(0, MAX_ERROR_BYTES);
-  let message = `Provider returned HTTP ${upstream.status}.`;
-  try {
-    const parsed = JSON.parse(text);
-    message = parsed?.error?.message || parsed?.message || message;
-  } catch (_error) {}
-  const failure = providerBridgeMessage(upstream, message, secrets);
+async function forwardUpstreamError(upstream, res, onActivity) {
+  await readProviderText(upstream, onActivity);
+  const failure = providerBridgeMessage(upstream);
   sendJsonError(res, upstream.status, 'provider_upstream_error', failure.message);
 }
 

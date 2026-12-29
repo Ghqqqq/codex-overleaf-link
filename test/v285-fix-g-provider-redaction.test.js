@@ -342,3 +342,161 @@ for (const { name, options = {}, status, code, message, metadata, reason = messa
     }
   });
 }
+
+test('G4-1 Chat forwards only decoded context diagnostics across both old byte limits', async t => {
+  let body, status;
+  t.mock.method(global, 'fetch', async () => Response.json(body, { status }));
+  for (status of [400, 413, 422]) {
+    for (const size of [65536, 300000]) {
+      for (const [apiKey, message] of [
+        ['SyNth-A71Zdemo', 'X-Vendor: SyNth-A7\n1Zdemo'],
+        ['Q7M', 'X-Vendor: " q7m "']
+      ]) {
+        body = { error: { message, padding: 'x'.repeat(size), code: 'context_length_exceeded' } };
+        for (const stream of [false, true]) {
+          const error = await bridgeError('chat', { ...vendor, apiKey }, null, stream ? 200 : 400, stream);
+          assert.equal(error.code, 'context_length_exceeded');
+          assert.doesNotMatch(error.message, /SyNth|1Zdemo|q7m|[{}]|padding|xxxx/i);
+          assert.ok(error.message.length > 0);
+        }
+      }
+    }
+  }
+  // Only the early, complete code is usable beyond the diagnostic scan
+  // budget. A partially decoded string must never become the display text.
+  status = 413;
+  body = { error: { code: 'context_length_exceeded', message: 'X-Vendor: " q7m "' + 'x'.repeat(3 * 1024 * 1024) } };
+  const failure = await bridgeError('chat', vendor, null, 200);
+  assert.equal(failure.code, 'context_length_exceeded');
+  assert.doesNotMatch(failure.message, /q7m|X-Vendor|xxxx|[{}]/i);
+  assert.ok(failure.message);
+});
+
+test('G4-2 canonical labels mask escaped quotes, JSON wrappers and short configured headers', async t => {
+  const options = { ...vendor, customHeaders: { 'X-Mode': 'T2J' }, queryParams: { tenant: 'Z9 h' } };
+  const secrets = providerDiagnosticSecrets(options);
+  let status, message;
+  t.mock.method(global, 'fetch', async () => Response.json({ error: { message } }, { status }));
+  for (message of [
+    JSON.stringify('X-Vendor: " q7m "'),
+    JSON.stringify({ 'X-Vendor': [' q7m '] }),
+    'X-Vendor   q7m, X-Mode t2j',
+    String.raw`{"X-\u0056endor":[{"\u0071\u0037\u006d"}]}`,
+    String.raw`X-Mode = [\" t2j \"], tenant: {" z9\th "}`
+  ]) {
+    const check = value => {
+      assert.doesNotMatch(value, /q7m|\\u0071|t2j|z9/i);
+      assert.match(value, /\[redacted\]/);
+    };
+    check(sanitizeProviderMessage(message, secrets));
+    for (status of [400, 429]) {
+      for (const wireApi of ['responses', 'chat', 'anthropic']) {
+        check((await bridgeError(wireApi, options, null, status)).message);
+      }
+      check(classifyProviderFailure('HTTP ' + status + ': ' + JSON.stringify({ error: { message } }), 1, secrets).message);
+    }
+  }
+  assert.equal(sanitizeProviderMessage('Ordinary T2J prose and q7m.', secrets), 'Ordinary T2J prose and q7m.');
+});
+
+test('G4-3 mixed text retains the leading diagnostic and excludes embedded request metadata', async t => {
+  const overflow = 'Maximum context length is 8192 tokens. You requested 9101 tokens.';
+  let status, text;
+  t.mock.method(global, 'fetch', async () => new Response(text, { status }));
+  text = overflow + ' request={"id":"xyz"}';
+  for (status of [400, 413, 422]) {
+    const error = await bridgeError('chat', {}, null, 400, false);
+    assert.equal(error.code, 'context_length_exceeded');
+    assert.equal(error.message, overflow);
+  }
+  status = 429;
+  for (const [lead, expected] of [[overflow, context], ['Insufficient quota.', quota], ['Too many requests.', rate]]) {
+    text = lead + ' request={"id":"xyz","message":"billing","code":"context_length_exceeded"}';
+    for (const wireApi of ['responses', 'chat', 'anthropic']) {
+      const error = await bridgeError(wireApi, {}, null, status);
+      assert.equal(error.message, '[' + expected + '] ' + lead);
+    }
+    const failure = classifyProviderFailure('HTTP 429: ' + text, 1);
+    assert.equal(failure.code, expected);
+    assert.doesNotMatch(failure.message, /xyz|request=|billing/);
+    const decoded = describeProviderFailure(status, JSON.stringify({ error: { message: text } }));
+    assert.equal(decoded.classification.code, expected);
+    assert.equal(decoded.reason, lead);
+  }
+  const apiKey = 'SyntheticPrefix request={"id":"xyz"}';
+  for (const source of [apiKey, JSON.stringify({ error: { message: apiKey } })]) {
+    assert.doesNotMatch(describeProviderFailure(429, source, [apiKey]).reason, /SyntheticPrefix/);
+  }
+});
+
+test('G4-4 a 1 MiB series of unmatched context prefixes is classified in linear time', () => {
+  const { isContextLimitError } = require('../native-host/src/providerContextError');
+  const prefix = 'maximum context length is 8192 tokens. ';
+  const text = prefix.repeat(Math.ceil(1024 * 1024 / prefix.length)).slice(0, 1024 * 1024);
+  const body = JSON.stringify({ error: { message: text } });
+  const start = performance.now();
+  const result = describeProviderFailure(429, body);
+  const plain = describeProviderFailure(429, text);
+  assert.equal(isContextLimitError(text), false);
+  const elapsed = performance.now() - start;
+  assert.equal(result.classification.code, rate);
+  assert.equal(plain.classification.code, rate);
+  assert.ok(elapsed < 200, 'Classification took ' + elapsed.toFixed(1) + ' ms');
+  for (const end of ['You requested 9101 tokens.', 'The request resulted in 9101 tokens.']) {
+    assert.equal(isContextLimitError(text + end), true);
+  }
+});
+
+test('G4-5 oversized errors classify only positive diagnostic fields, never metadata', async t => {
+  let body;
+  t.mock.method(global, 'fetch', async () => Response.json(body, { status: 429 }));
+  for (const metadata of [
+    { billing: false }, { context_length_exceeded: false },
+    { message: 'Insufficient quota.', code: 'context_length_exceeded', status: 402 },
+    { error: { message: '[provider_quota_exceeded] Account disabled', status: 402 } }
+  ]) {
+    body = { error: { message: 'Too many requests.' }, padding: 'x'.repeat(300000), metadata };
+    for (const wireApi of ['responses', 'chat', 'anthropic']) {
+      const error = await bridgeError(wireApi, {}, null, 429);
+      assert.equal(translateRawError(error.message).failureCode, rate);
+      assert.doesNotMatch(error.message, /billing|context_length_exceeded|metadata|xxxx/i);
+    }
+    assert.equal(classifyProviderFailure('HTTP 429: ' + JSON.stringify(body), 1).code, rate);
+  }
+  const cli = JSON.stringify({ error: { message: 'Too many requests.', status: 429 }, metadata: { status: 402 } });
+  assert.equal(classifyProviderFailure(cli, 1).code, rate);
+});
+
+test('G4-6 explicit classifications survive conflicting CLI text and missing or retained HTTP status', () => {
+  const { isContextLimitError } = require('../native-host/src/providerContextError');
+  for (const [message, expected] of [
+    ['HTTP 429: [provider_rate_limited] context_length_exceeded', rate],
+    ['[provider_upstream_error] [provider_rate_limited] Insufficient quota.', rate],
+    ['[provider_quota_exceeded] Account balance is zero.', quota],
+    ['[codex_context_limit] Account quota exhausted.', context],
+    ['[provider_configuration_invalid] context_length_exceeded', 'provider_configuration_invalid'],
+    ['HTTP 429: [provider_auth_rejected] Insufficient quota.', 'provider_auth_rejected']
+  ]) {
+    for (const upstream of [null, { status: 429 }]) {
+      const failure = classifyProviderFailure(message, 1, [], upstream);
+      assert.equal(failure.code, expected);
+      assert.doesNotMatch(failure.message, /\[(?:provider_|codex_)/);
+    }
+    assert.equal(describeProviderFailure(429, message).classification.code, expected);
+    assert.equal(isContextLimitError(message), expected === context);
+    assert.equal(isContextLimitError({ code: 'context_length_exceeded', error: { message } }), expected === context);
+    for (const locale of ['en', 'zh']) {
+      const translated = translateRawError(message, { locale, code: 'native_request_timeout' });
+      assert.equal(translated.failureCode, expected);
+      assert.doesNotMatch(translated.conclusion + translated.nextStep, /\[(?:provider_|codex_)/);
+    }
+  }
+  const secrets = providerDiagnosticSecrets({ apiKey: 'SyntheticVALUE' });
+  const reflected = describeProviderFailure(429, '[provider_syntheticvalue] Too many requests.', secrets);
+  assert.equal(reflected.classification.code, rate);
+  assert.doesNotMatch(JSON.stringify(reflected), /syntheticvalue/i);
+  const key = 'Synthetic[provider_auth_rejected]Value';
+  const cli = classifyProviderFailure('[provider_rate_limited] Denied ' + key, 1, [key, 'limited']);
+  assert.equal(cli.code, rate);
+  assert.equal(cli.message, 'Denied [redacted]');
+});

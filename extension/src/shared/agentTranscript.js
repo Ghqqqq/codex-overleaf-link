@@ -1282,15 +1282,18 @@
 
   function translateRawErrorCopy(message, context = {}) {
     const locale = normalizeLocale(context);
-    let text = String(message || '');
+    const text = String(message || '');
+    const contextLimit = () => ({
+      conclusion: textFor(locale, '本轮已停止：上下文超出模型的容量限制。', 'This run stopped because the model context limit was exceeded.'),
+      nextStep: textFor(locale, '请重试任务；如果再次超限，可使用 /compact，或新建会话并减少上下文。', 'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'),
+      failureCode: 'codex_context_limit'
+    });
     // A CLI wrapper can precede the bridge marker. Resolve the explicit code
     // without letting a heuristic match words in its accompanying reason.
-    for (const [, marker] of text.matchAll(/\[(provider_[a-z0-9_]+|codex_context_limit)\]/gi)) {
+    for (const [, marker] of text.matchAll(/\[(provider_[a-z0-9_]{1,64}|codex_context_limit)\]/gi)) {
       const code = marker.toLowerCase();
-      if (code === 'codex_context_limit') {
-        text = code;
-        break;
-      }
+      if (code === 'provider_upstream_error') continue;
+      if (code === 'codex_context_limit') return contextLimit();
       const explicit = translateProviderError('', locale, code);
       if (explicit) return explicit;
       const reasons = getFailureReasonsModule();
@@ -1298,6 +1301,12 @@
         const copy = reasons.localizeFailureReason({ code }, locale, failureI18nLookup(locale));
         return { conclusion: copy.userMessage, nextStep: copy.nextAction, failureCode: code };
       }
+      // Native can report a more specific code than this panel has copy for.
+      return {
+        conclusion: textFor(locale, '模型服务未能完成此请求。', 'The provider could not complete this request.'),
+        nextStep: textFor(locale, '请打开技术详情并检查模型服务设置。', 'Open Technical Details and check the provider settings.'),
+        failureCode: code
+      };
     }
     // Each branch returns the user-visible {conclusion, nextStep} pair and,
     // when the error maps to a structured FailureReason code in the v1.3.8
@@ -1341,13 +1350,7 @@
         failureCode: 'codex_local_skills_failed'
       };
     }
-    if (getFailureReasonsModule()?.isContextLimitError(text, context.code)) {
-      return {
-        conclusion: textFor(locale, '本轮已停止：上下文超出模型的容量限制。', 'This run stopped because the model context limit was exceeded.'),
-        nextStep: textFor(locale, '请重试任务；如果再次超限，可使用 /compact，或新建会话并减少上下文。', 'Retry the task. If the context limit is reached again, use /compact or start a new session with less context.'),
-        failureCode: 'codex_context_limit'
-      };
-    }
+    if (getFailureReasonsModule()?.isContextLimitError(text, context.code)) return contextLimit();
     const providerError = translateProviderError(text, locale, context.code);
     if (providerError) {
       return providerError;

@@ -138,7 +138,7 @@ async function handleRequest({ req, res, launch, clientToken, activeRequests, hi
     const upstream = await fetchWithRectification(launch, translated.body, controller.signal, lifecycle.touch);
     lifecycle.touch();
     if (!upstream.response.ok) {
-      forwardUpstreamError(upstream.response, upstream.errorText, res, providerDiagnosticSecrets(launch));
+      forwardUpstreamError(upstream.response, res);
       return;
     }
     const context = {
@@ -239,8 +239,9 @@ async function fetchWithRectification(launch, body, signal, onActivity) {
     signal
   }, launch);
   onActivity();
-  if (response.ok) return { response, errorText: '', requestBody };
-  let errorText = (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
+  if (response.ok) return { response, requestBody };
+  // Only the corrective retry consumes raw text. Display uses the shared diagnostic.
+  const errorText = (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
   if (response.status === 400) {
     const retryBody = JSON.parse(JSON.stringify(body));
     if (rectifyAnthropicRequestForRetry(retryBody, errorText)) {
@@ -252,10 +253,10 @@ async function fetchWithRectification(launch, body, signal, onActivity) {
         signal
       }, launch);
       onActivity();
-      errorText = response.ok ? '' : (await readProviderText(response, onActivity)).slice(0, MAX_ERROR_BYTES);
+      if (!response.ok) await readProviderText(response, onActivity);
     }
   }
-  return { response, errorText, requestBody };
+  return { response, requestBody };
 }
 
 function buildAnthropicMessagesUrl(baseUrl, launch = {}) {
@@ -289,13 +290,8 @@ function buildAnthropicHeaders(launch = {}) {
   return headers;
 }
 
-function forwardUpstreamError(response, errorText, res, secrets) {
-  let message = `Provider returned HTTP ${response.status}.`;
-  try {
-    const parsed = JSON.parse(errorText || '{}');
-    message = parsed?.error?.message || parsed?.message || message;
-  } catch (_error) {}
-  const failure = providerBridgeMessage(response, message, secrets);
+function forwardUpstreamError(response, res) {
+  const failure = providerBridgeMessage(response);
   sendJsonError(res, response.status, 'provider_upstream_error', failure.message);
 }
 

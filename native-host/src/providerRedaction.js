@@ -34,7 +34,7 @@ function providerDiagnosticSecrets(launch, headers) {
       addCredential(header, value);
     } else {
       const prose = /^\p{L}+(?:\s+\p{L}+)+$/u.test(trimmed);
-      if (header && (prose || trimmed.length >= MIN_SETTING_LENGTH)) labeled.push({ name: header, value, prose });
+      if (header) labeled.push({ name: header, value, prose });
       if (!prose && trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
     }
   }
@@ -45,7 +45,7 @@ function providerDiagnosticSecrets(launch, headers) {
     if (typeof value !== 'string' || !name.trim()) continue;
     const trimmed = value.trim();
     if (!trimmed) continue;
-    labeled.push({ name: name.trim(), value });
+    labeled.push({ name: name.trim(), value, query: true });
     if (trimmed.length >= MIN_SETTING_LENGTH) configured.push(value);
   }
   return { credentials, configured, labeled };
@@ -138,29 +138,32 @@ function secretMatcher(text, folded, mark, compact = false) {
     }
     return offsets[index];
   }
-  return (value, { whole = false, label = '', exact = false } = {}) => {
+  return (value, { whole = false, label = '', query = false, exact = false } = {}) => {
     const needle = foldCase(compact ? value.replace(/\s/g, '') : value);
     const anchor = label ? foldCase(label.replace(/\s/g, '')) : needle;
     // Walk the two ordered match streams once. Rechecking a long value at
     // every occurrence of a repeated label could otherwise be quadratic.
     const values = label && matchStarts(source, needle);
     let nextValue;
+    let separatorEnd = 0;
     // Merge overlapping spans before filling the original-text bitmap.
     let pending = -1;
     let coveredEnd = 0;
     for (const at of matchStarts(source, anchor)) {
       let start = at;
       if (label) {
-        // Labels and values are matched on the compact view, including
-        // padding inside quotes. Check token boundaries in the original.
-        start += anchor.length;
-        if (/["']/.test(source.charAt(start))) start++;
-        if (!/[:=]/.test(source.charAt(start))) continue;
-        start++;
-        while (!nextValue || (!nextValue.done && nextValue.value < start)) nextValue = values.next();
+        // JSON wrappers and padding can occur in any order. Require a
+        // separator, then scan each run of separators at most once.
+        const after = at + anchor.length;
+        // A query needs punctuation to distinguish e.g. retry=in from
+        // "retry in 10 seconds". Header labels may use whitespace alone.
+        const minimum = query || original(after) === original(after - 1) + 1 ? after + 1 : after;
+        while (!nextValue || (!nextValue.done && nextValue.value < minimum)) nextValue = values.next();
         if (nextValue.done) break;
-        if (nextValue.value !== start && /["']/.test(source.charAt(start))) start++;
-        if (nextValue.value !== start) continue;
+        start = nextValue.value;
+        separatorEnd = Math.max(separatorEnd, after);
+        while (separatorEnd < start && /["'\\[\]{}:=]/.test(source[separatorEnd])) separatorEnd++;
+        if (separatorEnd !== start) continue;
       }
       const end = start + needle.length;
       const from = original(start);
@@ -185,13 +188,8 @@ function sanitizeProviderMessage(value, secrets = [], maxLength = 1200) {
   return safe.length === maxLength ? maskProviderText(safe, secrets, maxLength) : safe;
 }
 
-function maskProviderText(text, secrets, maxLength) {
+function collectMasks(text, secrets, mark) {
   const credentials = secrets?.credentials || (Array.isArray(secrets) ? secrets : [secrets]);
-  let hidden;
-  function mark(start, end) {
-    hidden ||= new Uint8Array(text.length);
-    hidden.fill(1, start, end);
-  }
   for (const pattern of CREDENTIAL_PATTERNS) {
     for (const match of text.matchAll(pattern)) {
       mark(match.index + (match[1]?.length || 0), match.index + match[0].length);
@@ -201,14 +199,14 @@ function maskProviderText(text, secrets, maxLength) {
   const match = secretMatcher(text, folded, mark);
   let compact;
   for (const token of credentialVariants(secrets?.configured || [], false)) match(token, { whole: true });
-  for (const { name, value, prose, credential } of secrets?.labeled || []) {
+  for (const { name, value, prose, credential, query } of secrets?.labeled || []) {
     for (const token of credentialVariants([value], credential === true)) {
       // A JSON string can be identical to ordinary prose once unquoted.
       if (prose) match(token === value || token === value.trim() ? JSON.stringify(token) : token);
       // Longer credentials already match everywhere on the compact view.
       if (credential && foldCase(token.replace(/\s/g, '')).length >= 4) continue;
       compact ??= secretMatcher(text, folded, mark, true);
-      compact(token, { label: name, whole: true });
+      compact(token, { label: name, query, whole: true });
     }
   }
 
@@ -222,6 +220,35 @@ function maskProviderText(text, secrets, maxLength) {
       compact(key);
     } else match(key, { whole: true, exact: true });
   }
+}
+
+// A decoded message may itself quote a JSON diagnostic. Decode one escape
+// layer for matching only. Map each decoded boundary back to the original
+// before joining spans, so neither literal backslashes nor escapes are lost.
+function collectEscapedMasks(text, secrets, mark) {
+  if (!text.includes('\\')) return;
+  const offsets = new Uint32Array(text.length + 1);
+  let original = 0;
+  let next = 0;
+  const decoded = text.replace(/\\(?:["\\/bfnrt]|u[\da-fA-F]{4})/g, (escape, at) => {
+    while (original < at) offsets[next++] = original++;
+    offsets[next++] = at;
+    original = at + escape.length;
+    return JSON.parse('"' + escape + '"');
+  });
+  if (decoded === text) return;
+  while (original <= text.length) offsets[next++] = original++;
+  collectMasks(decoded, secrets, (start, end) => mark(offsets[start], offsets[end]));
+}
+
+function maskProviderText(text, secrets, maxLength) {
+  let hidden;
+  function mark(start, end) {
+    hidden ||= new Uint8Array(text.length);
+    hidden.fill(1, start, end);
+  }
+  collectMasks(text, secrets, mark);
+  collectEscapedMasks(text, secrets, mark);
   if (!hidden) return text.slice(0, maxLength);
   let safe = '';
   let from = 0;

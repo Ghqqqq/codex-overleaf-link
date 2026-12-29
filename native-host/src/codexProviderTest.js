@@ -171,15 +171,24 @@ function runProviderConnectionTestProcess({ launch, env = process.env, signal, s
 
 function classifyProviderFailure(text, exitCode, secrets = [], upstream = null) {
   const message = String(text || '');
+  // A serialized request or metadata object can also contain a status field.
+  const prefix = message.split(/[[{]/, 1)[0];
   const status = upstream?.status || Number(
-    message.match(/\b(?:http(?:\/[\d.]+)?|status(?:[_ ]?code)?|error code)["':=\s]+(\d{3})\b/i)?.[1]
-    || message.match(/(?:^\s*|\b(?:error|returned)[:\s]+)(402|403|429)\b/im)?.[1]
-    || message.match(/\b(402|403|429) (?:payment required|forbidden|too many requests)\b/i)?.[1]
+    prefix.match(/\b(?:http(?:\/[\d.]+)?|status(?:[_ ]?code)?|error code)["':=\s]+(\d{3})\b/i)?.[1]
+    || prefix.match(/(?:^[ \t]*|\b(?:error|returned)[:\s]+)(402|403|429)\b/im)?.[1]
+    || prefix.match(/\b(402|403|429) (?:payment required|forbidden|too many requests)\b/i)?.[1]
   );
-  const { reason, quota, classification } = upstream || describeProviderFailure(status, message, secrets, classifyProbeEvidence);
-  if (quota) {
-    return providerError('provider_quota_exceeded', reason || 'The provider quota or billing limit was reached.');
+  // The CLI can retain the bridge marker while discarding the HTTP status,
+  // or vice versa. Prefer the decoded HTTP reason for matching codes.
+  let failure = upstream;
+  if (!failure || message.includes('[')) {
+    const cli = describeProviderFailure(status, message, secrets, classifyProbeEvidence);
+    if (!failure || (cli.classification?.explicit && cli.classification.code !== failure.classification?.code)) {
+      failure = cli;
+    }
   }
+  const { reason, quota, classification } = failure;
+  if (quota) return providerError('provider_quota_exceeded', reason || 'The provider quota or billing limit was reached.');
   const match = classification || classifyProbeEvidence(status, '');
   if (match) {
     const safeReason = match.code === 'provider_stream_tool_parse_failed' ? '' : reason;

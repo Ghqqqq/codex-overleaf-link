@@ -13,7 +13,6 @@ const { classifyResponsesRoute } = require('./providerBridgeRoutes');
 const { providerError } = require('./providerProfile');
 const { fetchProvider, providerBridgeMessage, readProviderText, readProviderJson } = require('./providerHttp');
 const { providerDiagnosticSecrets, sanitizeProviderMessage } = require('./providerRedaction');
-const { isContextLimitError } = require('./providerContextError');
 const { logDebug } = require('./debugLog');
 const {
   createProviderStreamLifecycle,
@@ -22,7 +21,6 @@ const {
 } = require('./providerStreamLifecycle');
 
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-const MAX_ERROR_BYTES = 64 * 1024;
 const MAX_HISTORY_ENTRIES = 64;
 const MAX_REASONING_CONTINUATIONS = 2;
 const REASONING_CONTINUATION_MARKER = '[codex-overleaf-provider-reasoning-continuation]';
@@ -175,7 +173,7 @@ async function handleRequest({
     }, launch);
     lifecycle.touch();
     if (!upstream.ok) {
-      await forwardUpstreamError(upstream, res, providerDiagnosticSecrets(launch), lifecycle.touch, requestBody.stream !== false);
+      await forwardUpstreamError(upstream, res, lifecycle.touch, requestBody.stream !== false);
       return;
     }
     const context = {
@@ -398,18 +396,11 @@ function bridgeErrorMessage(code) {
     : 'The local provider bridge failed.';
 }
 
-async function forwardUpstreamError(upstream, res, secrets, onActivity, clientStream) {
-  const text = await readProviderText(upstream, onActivity);
-  let message = `Provider returned HTTP ${upstream.status}.`;
-  let error;
-  try {
-    const parsed = JSON.parse(text.slice(0, MAX_ERROR_BYTES));
-    error = parsed?.error || parsed;
-    message = parsed?.error?.message || parsed?.message || message;
-  } catch (_error) {}
+async function forwardUpstreamError(upstream, res, onActivity, clientStream) {
+  await readProviderText(upstream, onActivity);
   const typedContext = [400, 413, 422].includes(upstream.status);
-  const failure = providerBridgeMessage(upstream, message, secrets, typedContext ? (error ? message : text) : undefined);
-  if (typedContext && isContextLimitError(failure.code)) {
+  const failure = providerBridgeMessage(upstream, typedContext);
+  if (typedContext && failure.code === 'codex_context_limit') {
     sendContextLimitError(res, failure.message, clientStream);
     return;
   }
