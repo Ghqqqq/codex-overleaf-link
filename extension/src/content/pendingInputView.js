@@ -9,7 +9,7 @@
 
   // Queued follow-ups render as one card docked on top of the composer:
   // a header that says what will happen, the first message (two lines),
-  // "N more queued", a labelled Steer action and a hover-only remove.
+  // "N more queued", a labelled Steer action per queued row and a hover-only remove.
   const ICONS = {
     clock: ['M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Z', 'M8 5v3l2 1.4'],
     pause: ['M6 4.5v7', 'M10 4.5v7'],
@@ -91,7 +91,9 @@
       text.addEventListener('click', () => pullBack(item, state.pullBack));
       const actions = document.createElement('span');
       actions.className = 'codex-pending-input-actions';
-      if (index === 0 && state.running && item.status === 'queued' && headState === 'queued') {
+      // The Steer path sends this item's own text and removes only it, so every
+      // queued row can steer; one steer at a time (the header leaves 'queued').
+      if (state.running && item.status === 'queued' && headState === 'queued') {
         const guide = createButton('', () => options.onGuide?.(item.id));
         guide.className = 'codex-pending-steer';
         guide.dataset.action = 'guide';

@@ -1080,6 +1080,7 @@
   let globalPreferencesController = null;
   let currentRunView = null;
   let runSubmissionPending = false;
+  let composerSubmitGate = null;
   let pendingRetryReplacement = null;
   let runQueueScheduler = null;
   let deferredSessionStart = null;
@@ -2200,6 +2201,7 @@
         queueItemId: queuedInput?.id || '',
         replaceRunId
       });
+      if (options.sendHandoff) options.sendHandoff.runView = currentRunView;
       // Preparation can await project/audit work before a Native request exists.
       // Give other pages a live owner to check throughout that interval.
       const bound = await awaitRunStep(activeTurnControl.bindBrowserRun({
@@ -2227,6 +2229,7 @@
           closeSlashMenu();
           syncComposerSendAvailability(true);
         }
+        if (endSendHandoff(options.sendHandoff)) syncComposerSendAvailability(true);
         appendRunEvent({ title: tr('contextUsageCompacting'), status: 'running',
           activity: { v: 1, kind: 'lifecycle', state: 'running', target: 'context_compaction' } });
         renderContextUsage();
@@ -2288,6 +2291,8 @@
           attachmentRevision: composerAttachmentController.getRevision?.(), selectionRevision: selectionContextView.getRevision?.(),
           chatQuoteRevision };
       }
+      // The submitted draft has left the box (or was edited and stays): the hand-off is over.
+      endSendHandoff(options.sendHandoff);
       syncComposerSendAvailability(true);
       appendRunEvent({
         title: submittedSkillInvocation?.id === 'skill-installer' && !submittedSkillInvocation.scope
@@ -3402,16 +3407,26 @@
     const submittedCompactCommand = options.operation !== 'compact'
       && panel?.querySelector('[data-task]')?.value.trim() === '/compact';
     const compact = options.operation === 'compact' || submittedCompactCommand;
-    if (compact && (currentRunView || runSubmissionPending)) {
+    const route = ComposerPanel.routeSubmit({
+      compact, steer: options.steer === true, running: Boolean(currentRunView),
+      startPending: runSubmissionPending, submitting: isComposerSubmitting()
+    });
+    if (route === 'compactBusy') {
       showPluginToast(tr('compactBusy'), { status: 'info' });
       return;
     }
-    if (currentRunView) {
-      return queueComposerInput();
-    }
-    if (runSubmissionPending) return;
+    if (route === 'steer') return queueAndSteerComposerInput();
+    if (route === 'queue') return queueComposerInput();
+    if (route !== 'start') return;
     runSubmissionPending = true;
-    runTask(compact ? { operation: 'compact', consumeCompactDraft: options.consumeCompactDraft === true || submittedCompactCommand } : {}).catch(error => {
+    // Until a draft sent from the box leaves it, the button reads "Sending…" and
+    // further Enter/clicks/queueing are ignored (see runTask's composer clear).
+    // Compacting from the usage popover sends no draft, so it does not gate the box.
+    const sendHandoff = options.operation === 'compact' ? null : getComposerSubmitGate().begin(state?.activeSessionId);
+    if (sendHandoff) syncComposerSendAvailability();
+    runTask(compact
+      ? { operation: 'compact', consumeCompactDraft: options.consumeCompactDraft === true || submittedCompactCommand, sendHandoff }
+      : { sendHandoff }).catch(error => {
       if (!currentRunView) {
         setRunning(false);
         nativeChannel.clearActiveRequest();
@@ -3419,8 +3434,25 @@
         runCancellationController = null;
       }
       console.error('[codex-overleaf] failed to start task', error);
-      appendPlainLog(tx(`Could not start Codex task: ${localizeVisibleReason(error.message)}`, `无法启动 Codex 任务：${localizeVisibleReason(error.message)}`));
-    }).finally(() => { runSubmissionPending = false; });
+      appendPlainLog(tx(`Could not start Codex task: ${localizeVisibleReason(error.message)}`, `无法启动 Codex 任务：${localizeVisibleReason(error.message)}`), 'failed');
+    }).finally(() => {
+      runSubmissionPending = false;
+      if (endSendHandoff(sendHandoff)) syncComposerSendAvailability();
+    });
+  }
+
+  function getComposerSubmitGate() {
+    if (!composerSubmitGate) composerSubmitGate = ComposerPanel.createSubmitGate();
+    return composerSubmitGate;
+  }
+
+  // The hand-off of a draft sent from the visible session is still in progress.
+  function isComposerSubmitting() {
+    return composerSubmitGate?.blocks(state?.activeSessionId) === true;
+  }
+
+  function endSendHandoff(sendHandoff) {
+    return composerSubmitGate?.end(sendHandoff) === true;
   }
 
   const runGuidanceController = Modules.RunGuidanceController.create({
@@ -3548,7 +3580,8 @@
   }
 
   function queueComposerInput() {
-    if (sessionManager.isTransitioning()) return;
+    // A draft still being handed off to its own run must never be queued again.
+    if (sessionManager.isTransitioning() || isComposerSubmitting()) return;
     const antigravity = isAntigravityProvider(state?.providerId);
     const invocation = getComposerSkillInvocationForRun();
     if (state?.chatQuotes?.length && !hasCurrentChatQuoteHistory()) {
@@ -3577,6 +3610,22 @@
       return;
     }
     return runInputCoordinator?.queueComposerInput();
+  }
+
+  // Cmd/Ctrl+Enter during a run: queue the draft and steer that item into the
+  // running turn through the queue's Steer path. Not steerable yet: it stays queued.
+  function queueAndSteerComposerInput() {
+    return ComposerPanel.queueAndSteer({
+      readQueue: () => getActiveSession(state)?.pendingInputs,
+      queue: queueComposerInput,
+      // The Steer path reports unsupported providers itself.
+      canSteer: () => isAntigravityProvider(currentRunView?.executionSnapshot?.providerId || currentRunView?.providerId || state?.providerId)
+        || Boolean(currentRunView?.activeTurn?.turnId),
+      steer: itemId => runInputCoordinator?.guide(itemId)?.catch(error => {
+        showPluginToast(error?.message || tr('queuedInputGuideFailed'), { status: 'warning' });
+      }),
+      onNotReady: () => showPluginToast(tr('composerSteerNotReady'), { status: 'info' })
+    });
   }
 
   function refuseQuotedSkillInstaller(invocation, chatQuotes) {
@@ -4115,23 +4164,28 @@
       ? runningOverride
       : Boolean(currentRunView);
     const runningInActiveSession = running && (!currentRunView || currentRunView.sessionId === state?.activeSessionId);
-    const transitioning = sessionManager.isTransitioning();
-    const action = runningInActiveSession && (!hasInput || transitioning) ? 'cancel' : 'send';
-    const attachmentsLoading = composerAttachmentController.hasPendingReads();
-    const label = action === 'cancel'
-      ? tr('cancelRun')
-      : attachmentsLoading
-        ? tr('attachmentsLoading')
-        : running && hasInput
-          ? tr('queueNextInput')
-          : tr('send');
-    runButton.dataset.action = action;
-    runButton.disabled = action === 'cancel'
-      ? runCancellationRequested
-      : !hasInput || transitioning || attachmentsLoading;
-    runButton.title = label;
-    runButton.setAttribute('aria-label', label);
-    if (currentRunView?.writebackRetry && hasInput && action !== 'cancel') runButton.disabled = true;
+    // A hand-off also ends once its run is being stopped or has settled: the draft
+    // never left the box, so it may be sent again.
+    const sendHandoff = composerSubmitGate?.current();
+    if (sendHandoff?.runView && (sendHandoff.runView !== currentRunView || runCancellationRequested)) {
+      composerSubmitGate.end(sendHandoff);
+    }
+    const controls = ComposerPanel.resolveSendControls({
+      running, runningHere: runningInActiveSession, hasInput,
+      transitioning: sessionManager.isTransitioning(),
+      attachmentsLoading: composerAttachmentController.hasPendingReads(),
+      submitting: isComposerSubmitting(),
+      cancelling: runCancellationRequested,
+      writebackRetry: Boolean(currentRunView?.writebackRetry)
+    });
+    const label = tr(controls.labelKey);
+    // The queue button also names the steer shortcut when the visible session's run can take one.
+    const steerable = controls.labelKey === 'queueNextInput' && runningInActiveSession
+      && !isAntigravityProvider(currentRunView?.executionSnapshot?.providerId || currentRunView?.providerId || state?.providerId);
+    ComposerPanel.applySendControls(panel, controls, {
+      label,
+      title: steerable ? tr('queueNextInputShortcut', { modifier: ComposerPanel.steerShortcutModifier() }) : label
+    });
   }
 
   function handleTaskInputKeydown(event) {
@@ -4147,10 +4201,17 @@
     if (handleSlashMenuKeydown(event)) {
       return;
     }
-    if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) {
+    const enter = ComposerPanel.resolveEnterKey(event, {
+      runningHere: Boolean(currentRunView) && currentRunView.sessionId === state?.activeSessionId
+    });
+    if (!enter) {
       return;
     }
     event.preventDefault();
+    if (enter === 'steer') {
+      safeRunTask({ steer: true });
+      return;
+    }
     panel.querySelector('[data-composer-form]')?.requestSubmit();
   }
 

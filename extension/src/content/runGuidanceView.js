@@ -40,12 +40,13 @@
     row.dataset.status = event.status || 'completed';
     if (event.guidanceId) row.dataset.guidanceId = event.guidanceId;
     row.dataset.guidanceTimestamp = event.timestamp || '';
-    const label = tx('Follow-up guidance', '补充指令');
     const sending = (active || event.guidancePending === true) && ['queued', 'steering'].includes(event.status);
     const text = row.querySelector('.run-guidance-text');
     if (text.textContent !== guidanceText) text.textContent = guidanceText;
     const status = row.querySelector('.run-guidance-label');
-    const statusText = label + (sending ? tx(' · Sending…', ' · 发送中…') : '');
+    const statusText = sending
+      ? tx('Steering into this run…', '正在插入这一轮…')
+      : tx('Steered into this run', '已插入这一轮');
     if (status.textContent !== statusText) status.textContent = statusText;
     row.setAttribute('aria-label', statusText);
   }

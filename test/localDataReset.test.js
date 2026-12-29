@@ -1015,7 +1015,9 @@ test('runtime blocks Submit and Retry before admission while clearing and report
     return inert;
   } });
   const withInert = value => new Proxy(value, { get: (target, key) => target[key] || inert });
-  const callbacks = {}, mounted = new Error('composer mounted');
+  const callbacks = {}, mounted = new Error('composer mounted'), composerWindow = {};
+  // Keep the composer's pure submit helpers; only its DOM mount is substituted.
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/composerPanel'), 'utf8'), { window: composerWindow });
   const panel = { dataset: {}, querySelectorAll: () => [], querySelector: selector =>
     ['[data-reasoning]', '[data-task]', '[data-mode]', '[data-require-reviewing]'].includes(selector) ? { value: '' } : null };
   const document = { addEventListener() {}, querySelector: () => null };
@@ -1031,7 +1033,7 @@ test('runtime blocks Submit and Retry before admission while clearing and report
     RunTimelineView: { create(options) { callbacks.timeline = options; return inert; } },
     WritebackIntent: { normalize() { retries++; }, normalizeSaveCheck() {} },
     PanelRenderer: withInert({ create: () => ({ panelEl: panel }) }),
-    ComposerPanel: { create(options) { callbacks.composer = options.callbacks; throw mounted; } }
+    ComposerPanel: { ...composerWindow.CodexOverleafComposerPanel, create(options) { callbacks.composer = options.callbacks; throw mounted; } }
   });
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/src/content/contentRuntime'), 'utf8'), {
     window, document, chrome: { runtime: { id: 'fixture', getManifest: () => ({}), onMessage: { addListener() {} } } },
