@@ -1,8 +1,15 @@
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.CodexOverleafModuleRegistry.define('RunRecoveryActions', [], factory);
-})(typeof window !== 'undefined' ? window : globalThis, function () {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./runCompletionMeta'));
+  else root.CodexOverleafModuleRegistry.define('RunRecoveryActions', ['RunCompletionMeta'], factory);
+})(typeof window !== 'undefined' ? window : globalThis, function (RunCompletionMeta) {
   'use strict';
+
+  // Runs that this page saw blocked by a project lock. Only these can offer a
+  // live Force-release; a card restored from storage or history never does.
+  const liveBlockedRuns = new Set();
+  function markLiveBlockedRun(runId) {
+    if (typeof runId === 'string' && runId) liveBlockedRuns.add(runId);
+  }
 
   function formatForceCancelOutcome(response, tx) {
     if (response?.ok !== true) return tx('Release failed — refresh the tab, then try again.', '释放失败，请刷新页面后重试。');
@@ -16,7 +23,8 @@
 
   function create(deps = {}) {
     const { tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
-      openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject } = deps;
+      openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject,
+      retryWriteback, getCurrentRunView, getState } = deps;
     const document = deps.document || globalThis.document;
     const window = deps.window || globalThis.window;
 
@@ -29,7 +37,9 @@
     'target_editor_not_ready', 'write_timeout', 'partial_write_needs_review',
     'write_operation_failed',
     'antigravity_rate_limited', 'antigravity_prompt_too_large', 'antigravity_runtime_error',
-    'provider_rate_limited', 'provider_quota_exceeded', 'provider_connection_timeout'
+    'provider_rate_limited', 'provider_quota_exceeded', 'provider_connection_timeout',
+    // The task never started; once the other task ends, sending it again is the fix.
+    'codex_project_locked'
   ]);
   const NATIVE_SETUP_FAILURE_CODES = new Set([
     'native_bridge_unavailable', 'native_protocol_incompatible'
@@ -75,14 +85,86 @@
     report.append(retry);
   }
 
+  // Retry sync writes the run's skipped edits; Check save confirms a pending
+  // save without uploading again. Both use the run's own writeback recovery,
+  // with the same availability rules as the Next text (runCompletionMeta).
+  function appendWritebackAction(report, run) {
+    if (typeof retryWriteback !== 'function' || !run?.id) return '';
+    const count = RunCompletionMeta?.canRetrySync?.(run) ? run.retryWriteback.operations.length : 0;
+    if (!count && !RunCompletionMeta?.canCheckSave?.(run)) return '';
+    const button = count
+      ? buildRecoveryButton('retry_sync', tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`),
+        tx('Write the skipped edits to Overleaf again. Edits that were already written are not repeated.', '把跳过的修改重新写入 Overleaf，已写入的修改不会重复写入。'))
+      : buildRecoveryButton('save_check', tx('Check save', '检查保存状态'),
+        tx('Check whether Overleaf saved the written files. Nothing is uploaded again.', '检查 Overleaf 是否已保存写入的文件，不会重复上传。'));
+    button.dataset.recoveryAction = count ? 'retry-sync' : 'check-save';
+    button.disabled = Boolean(getCurrentRunView?.());
+    button.addEventListener('click', clickEvent => {
+      clickEvent.stopPropagation();
+      if (!getCurrentRunView?.()) void retryWriteback(run.id);
+    });
+    report.append(button);
+    return button.dataset.recoveryAction;
+  }
+
+  // Force-release cancels whatever holds this project's lock, in any tab. Offer
+  // it only on the newest run of the session, right after this page saw it
+  // blocked, and while no other run here is active.
+  function canOfferForceRelease(run) {
+    if (!run?.id || !liveBlockedRuns.has(run.id) || typeof forceCancelStuckTaskForCurrentProject !== 'function') return false;
+    const runs = getState?.()?.runs;
+    if (!Array.isArray(runs) || runs.at(-1)?.id !== run.id) return false;
+    const active = getCurrentRunView?.();
+    return !active || active.recordId === run.id;
+  }
+
+  function appendForceRelease(report, run, failureCode) {
+    const button = buildRecoveryButton(failureCode, tx('Force-release the stuck task', '强制释放卡住的任务'), tx(
+      'Stops any running task for this project, including one in another tab. A sent request does not confirm that the task has stopped.',
+      '停止此项目中正在运行的任何任务，包括其他标签页中的任务；请求已发送不代表任务已经停止。'
+    ));
+    button.dataset.recoveryAction = 'force-release';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      // A newer run or session event makes this card stale; never act from it.
+      if (!canOfferForceRelease(run)) {
+        button.hidden = true;
+        return;
+      }
+      button.disabled = true;
+      button.textContent = tx('Releasing…', '正在释放…');
+      forceCancelStuckTaskForCurrentProject().then(result => {
+        if (result?.reason === 'not_confirmed') {
+          button.disabled = false;
+          button.textContent = tx('Force-release the stuck task', '强制释放卡住的任务');
+          return;
+        }
+        button.textContent = formatForceCancelOutcome(result, tx);
+        button.disabled = result?.ok === true;
+      }).catch(() => {
+        button.disabled = false;
+        button.textContent = tx('Release failed — refresh the tab, then try again.', '释放失败，请刷新页面后重试。');
+      });
+    });
+    report.append(button);
+  }
+
   function appendRecoveryActionForFailure(report, event, run) {
     const recovery = failureNotice?.prepareRecovery(report, { openFile: openProjectFileForFailure });
     const failure = recovery?.failure || event?.failure;
     const failureCode = failure?.code || '';
-    if (recovery?.handled) return;
     report = recovery?.target || report;
+    // Retry sync replays only the skipped edits. Resending the task would ask
+    // Codex again and could repeat the written part, so it replaces Edit & resend.
+    const writebackAction = appendWritebackAction(report, run);
+    if (recovery?.handled) return;
+    if (failureCode === 'codex_project_locked') {
+      if (typeof refillComposerForRetry === 'function') appendEditAndResend(report, run, failureCode);
+      if (canOfferForceRelease(run)) appendForceRelease(report, run, failureCode);
+      return;
+    }
     if (RETRYABLE_FAILURE_CODES.has(failureCode) && typeof refillComposerForRetry === 'function') {
-      appendEditAndResend(report, run, failureCode);
+      if (writebackAction !== 'retry-sync') appendEditAndResend(report, run, failureCode);
       return;
     }
     if (NATIVE_SETUP_FAILURE_CODES.has(failureCode) && typeof showNativeSetupGuidance === 'function') {
@@ -138,32 +220,10 @@
       report.append(guide);
       return;
     }
-    if (failureCode !== 'codex_project_locked') return;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'run-final-answer__recovery-action';
-    button.dataset.recoveryFor = failureCode;
-    button.textContent = tx('Force-release the stuck task', '强制释放卡住的任务');
-    button.title = tx(
-      'Requests cancellation for this project. A sent request does not confirm that the task has stopped. Use this when refreshing the tab did not free the project.',
-      '请求取消当前项目的任务；请求已发送不代表任务已经停止。刷新页面仍未解除占用时使用。'
-    );
-    button.addEventListener('click', event => {
-      event.stopPropagation();
-      button.disabled = true;
-      button.textContent = tx('Releasing…', '正在释放…');
-      forceCancelStuckTaskForCurrentProject().then(result => {
-        button.textContent = formatForceCancelOutcome(result, tx);
-        button.disabled = result?.ok === true;
-      }).catch(() => {
-        button.disabled = false;
-        button.textContent = tx('Release failed — refresh the tab, then try again.', '释放失败，请刷新页面后重试。');
-      });
-    });
-    report.append(button);
   }
 
-    return { buildRecoveryButton, appendRecoveryActionForFailure };
+    return { buildRecoveryButton, appendRecoveryActionForFailure, canOfferForceRelease };
   }
-  return { create, formatForceCancelOutcome };
+  return { create, formatForceCancelOutcome, markLiveBlockedRun,
+    mergeRetryReport: (...args) => RunCompletionMeta.mergeRetryReport(...args) };
 });

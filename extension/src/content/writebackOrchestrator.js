@@ -513,8 +513,16 @@
         title: tx('No approved file changes remain to sync back to Overleaf.', '没有剩余已确认的文件改动需要同步回 Overleaf。'),
         status: 'completed'
       });
+      // When the user declined every remaining upload or deletion, the answer
+      // keeps a product writeback source like any other run with no writes, so
+      // the card can show the choice as a neutral outcome.
+      const declinedAnswer = assistantMessage && !options.assistantMessageKey && additionalSkippedEntries.length > 0
+        && additionalSkippedEntries.every(entry => ['delete_confirmation_rejected', 'binary_confirmation_rejected'].includes(entry?.result?.code));
       appendCompletionReport({ conclusionKey: options.assistantMessageKey || (!assistantMessage ? 'no_approved_changes' : undefined),
-        conclusion: assistantMessage || tx('No approved changes were written back to Overleaf.', '没有已确认的改动写回 Overleaf。'),
+        conclusion: declinedAnswer
+          ? `${assistantMessage}\n\n${tx('Sync note: no changes were written to Overleaf; every change was blocked before writing.', '同步提示：没有向 Overleaf 写入任何改动；所有改动都在写入前被拦下。')}`
+          : assistantMessage || tx('No approved changes were written back to Overleaf.', '没有已确认的改动写回 Overleaf。'),
+        conclusionSource: declinedAnswer ? { origin: 'product', key: 'writeback', outcome: 'blocked_sync', prefixLength: assistantMessage.length } : undefined,
         status: additionalSkippedEntries.length ? 'failed' : runMode === 'ask' ? tr('modeAsk') : 'completed',
         failure: approvalFailure,
         operations: [],
