@@ -81,6 +81,34 @@ test('the Skills search placeholder meets WCAG AA on its field in both themes', 
   }
 });
 
+test('Settings and embedded provider placeholders meet WCAG AA on their fields in both themes', () => {
+  const WORKBENCH = '.codex-settings-workbench';
+  const wbTokens = selector => rules.find(rule => rule.selectors.includes(selector) && '--wb-muted' in rule.decls).decls;
+  const themes = {
+    dark: { ...THEMES.dark, ...wbTokens(`${PANEL} ${WORKBENCH}`) },
+    light: { ...THEMES.light, ...wbTokens(`${PANEL} ${WORKBENCH}`), ...wbTokens(`${LIGHT} ${WORKBENCH}`) }
+  };
+  // The embedded fields' rule lists selectors with inner commas, which this
+  // flat reader cannot split; those fields paint var(--wb-surface).
+  const EMBEDDED = `${PANEL} .codex-provider-dialog-root[data-embedded="true"]`;
+  const settingsField = declaration(`${PANEL} ${WORKBENCH} .codex-custom-instructions-input`, 'background');
+  assert.equal(settingsField, 'var(--wb-surface)');
+  const cases = [
+    [settingsField, `${PANEL} ${WORKBENCH} textarea::placeholder`],
+    ['var(--wb-surface)', `${EMBEDDED} input::placeholder`],
+    ['var(--wb-surface)', `${EMBEDDED} textarea::placeholder`]
+  ];
+  for (const [background, placeholder] of cases) {
+    for (const [name, theme] of Object.entries(themes)) {
+      const surface = resolve(background, theme);
+      const opacity = parseFloat(declaration(placeholder, 'opacity') ?? '1');
+      const ink = composite(resolve(declaration(placeholder, 'color'), theme), surface, opacity);
+      const ratio = contrast(ink, surface);
+      assert.ok(ratio >= 4.5, `${placeholder} ${name}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
+
 test('the Send icon ink meets WCAG AA on the accent fill in both themes', () => {
   const selector = `${PANEL} .codex-composer-toolbar [data-run]`;
   for (const [name, theme] of Object.entries(THEMES)) {
