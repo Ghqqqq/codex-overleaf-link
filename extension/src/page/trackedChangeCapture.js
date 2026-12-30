@@ -240,7 +240,8 @@
           source: options.capture?.source || 'dom', sourceReason }
       };
     }
-    async function captureTrackedWrite({ trackedBefore, captureBaseline, operation, beforeContent, postContent, runProjectId, waitMs = 5000 }) {
+    async function captureTrackedWrite({ trackedBefore, captureBaseline, operation, beforeContent, postContent, runProjectId,
+      waitMs = 5000, deadlineAt = Infinity, onPending }) {
       if (beforeContent === postContent) return { trackedChanges: [], capture: null };
       const ranges = rangesFor(operation, beforeContent, postContent);
       const baseline = shiftedBaseline(trackedBefore, ranges);
@@ -261,7 +262,12 @@
         capture.reason = baseline.overlap ? 'preexisting_change_overlap' : 'capture_baseline_limit';
         return { trackedChanges: [], capture };
       }
-      return observe(capture, postContent, Math.min(35000, Math.max(5000, Number(waitMs) || 5000)));
+      onPending?.(capture);
+      const available = deadlineAt - now();
+      // A short RPC window cannot substitute for the minimum observation
+      // interval. Leave the fixed pre-write ledger for read-only recovery.
+      if (available < 5000) return { trackedChanges: [], capture };
+      return observe(capture, postContent, Math.min(available, 35000, Math.max(5000, Number(waitMs) || 5000)));
     }
     function validCapture(capture) {
       return capture?.version === 1 && typeof capture.path === 'string'

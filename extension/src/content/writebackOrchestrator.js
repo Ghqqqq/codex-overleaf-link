@@ -601,54 +601,48 @@
         // Welcome-panel + write-guard:
         // immutable per-run project id, checked by the page-side guard
         // against `_ide.project._id` before any mutation.
-        runProjectId: getCurrentRunView()?.runProjectId || '',
+        runProjectId: saveTarget.runProjectId,
         retryCreates: options.retryCreates === true
       }), { mayDispatch: true })
       : { ok: true, applied: [], skipped: [] };
     // A local skip cannot confirm that a sibling sent to Page received a reply.
-    const applied = mergeApplyResultSkipped(pageResult, additionalSkippedEntries);
+    let applied = mergeApplyResultSkipped(pageResult, additionalSkippedEntries);
     const hasConfirmedApplyResult = hasApplyResultEntries(transportSkips.length ? pageResult : applied);
     for (const change of withheld) {
       applied.skipped.push(buildWithheldEntry(change));
       applied.ok = false;
     }
-    // Record the apply result + undo checkpoint IMMEDIATELY, before any
-    // cancellable verify/mirror awaits below. A user-cancel during the
-    // post-write save-verify or mirror refresh throws codex_cancelled; if undo
-    // recording sat after those awaits (as it used to), a cancel skipped it and
-    // left the user no "Undo written parts" button for changes that already
-    // landed in Overleaf. The manual-confirm path already records undo right
-    // after its write — match that ordering here (v1.6.2).
-    appendApplyResult(applied);
-    const written = { ...applied, applied: (applied?.applied || []).filter(entry => entry?.result?.alreadyPresent !== true
-      && entry?.result?.changedDocument !== false) };
+    // Always checkpoint returned edits before a cancellable save read. Defer
+    // counts and warnings only for missing edits that the same read can settle.
+    const missingEdits = getSkippedEntries(applied).some(entry => entry.result?.missingResultProjectId);
+    if (!missingEdits) appendApplyResult(applied);
     await recordUndoFromApply(project, applied);
-    const skippedEntries = getSkippedEntries(applied);
-    if (skippedEntries.length) {
-      appendPartialWritebackWarning(written);
+    let appliedPaths = getAppliedOperationPaths(applied);
+    let written, writtenPaths, skippedEntries;
+    function publishWriteResult() {
+      written = { ...applied, applied: (applied?.applied || []).filter(entry => entry?.result?.alreadyPresent !== true
+        && entry?.result?.changedDocument !== false) };
+      writtenPaths = getAppliedOperationPaths(written);
+      skippedEntries = getSkippedEntries(applied);
+      if (skippedEntries.length) appendPartialWritebackWarning(written);
+      if (runMode === 'auto') renderReadOnlyDiffReview(getAppliedSyncChanges(syncChanges, written));
+      appendRunEvent({
+        title: tx('Overleaf writeback returned its result.', 'Overleaf 写回已返回结果。'),
+        status: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
+        activity: { v: 1, kind: 'sync', id: writebackActivityId,
+          state: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
+          paths: operations.map(operation => operation.path).filter(Boolean),
+          written: written.applied.length, skipped: skippedEntries.length }
+      });
     }
-    if (runMode === 'auto') {
-      renderReadOnlyDiffReview(getAppliedSyncChanges(syncChanges, written));
-    }
-    const appliedPaths = getAppliedOperationPaths(applied);
-    const writtenPaths = getAppliedOperationPaths(written);
-    appendRunEvent({
-      title: tx('Overleaf writeback returned its result.', 'Overleaf 写回已返回结果。'),
-      status: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
-      activity: { v: 1, kind: 'sync', id: writebackActivityId,
-        state: !hasConfirmedApplyResult || skippedEntries.length ? 'warning' : 'completed',
-        paths: operations.map(operation => operation.path).filter(Boolean),
-        written: written.applied.length, skipped: skippedEntries.length }
-    });
-    // Already-present text also needs independent save and mirror evidence.
-    // Skip the save probe only when every operation was skipped.
+    if (!missingEdits) publishWriteResult();
     let confirmation;
     try {
-      confirmation = appliedPaths.length
+      confirmation = appliedPaths.length || missingEdits
         ? await verifyPostWriteSaveState(applied, project, saveTarget)
         : { verification: { ok: false, state: 'not_checked', reason: 'No applied writeback operations were returned.' } };
     } catch (error) {
-      if (!appliedPaths.length || (error?.code !== 'codex_cancelled' && error?.name !== 'AbortError')) throw error;
+      if ((!appliedPaths.length && !missingEdits) || (error?.code !== 'codex_cancelled' && error?.name !== 'AbortError')) throw error;
       const saveVerification = { ok: false, state: 'unknown_timeout', signal: 'unavailable',
         reason: 'Save confirmation was cancelled.', recoveryReason: 'codex_cancelled', attempts: [] };
       // Cancellation cannot erase the returned writes or the recovery needed to
@@ -675,6 +669,17 @@
           title: tx('Writeback recovery persistence failed', '写回恢复信息保存失败'), detail: { reason: recoveryError.message } });
       }
       throw error;
+    }
+    if (missingEdits) {
+      applied = confirmation.applyResult || applied;
+      appliedPaths = getAppliedOperationPaths(applied);
+      if (confirmation.recoveredEdits?.length) {
+        // recordUndoFromApply composes with the existing checkpoint. Pass
+        // only newly confirmed paths and no Track evidence from a byte match.
+        await recordUndoFromApply(project, { applied: confirmation.recoveredEdits, skipped: applied.skipped });
+      }
+      appendApplyResult(applied);
+      publishWriteResult();
     }
     const saveVerification = confirmation.verification;
     await settleWritebackRecovery?.(applied, project, saveVerification, saveTarget, runRequireReviewing);
@@ -797,7 +802,10 @@
         if (!target.runProjectId || getCurrentProjectId() !== target.runProjectId) {
           throw Object.assign(new Error('The Overleaf project changed during save confirmation.'), { code: 'aborted_project_changed', changedDocument: true });
         }
-        if (target.recordId && getCurrentRunView()?.recordId !== target.recordId) {
+        const view = getCurrentRunView();
+        if ((target.recordId && view?.recordId !== target.recordId)
+          || (target.sessionId && view?.sessionId !== target.sessionId)
+          || (target.runAccountScopeId && getAccountScopeId?.() !== target.runAccountScopeId)) {
           throw Object.assign(new Error('The run stopped during save confirmation.'), { code: 'codex_cancelled', changedDocument: true });
         }
       },

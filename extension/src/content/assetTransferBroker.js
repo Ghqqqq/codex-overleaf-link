@@ -34,7 +34,7 @@
         result.receiptUnconfirmed = false;
         results.push(result);
       }
-      async function flushTextBatch() {
+      async function flushTextBatch(lastBatch = false) {
         if (!textBatch.length) return;
         const operations = textBatch;
         textBatch = [];
@@ -58,10 +58,10 @@
           response = { ok: false, code: 'codex_cancelled', error: error.message,
             requestId: error.requestId, changedDocument: error.changedDocument !== false };
         }
-        const recovered = ['page_bridge_timeout', 'codex_cancelled'].includes(response?.code) && response.requestId
-          ? await recoverTextReceipt(response, operations, input.runProjectId || '', deadlineAt)
+        const recovered = ['page_bridge_timeout', 'writeback_result_unconfirmed', 'codex_cancelled'].includes(response?.code) && response.requestId
+          ? await recoverTextReceipt(response, operations, input.runProjectId || '', deadlineAt, lastBatch)
           : response;
-        const result = normalizeTextResult(recovered, operations);
+        const result = normalizeTextResult(recovered, operations, input.runProjectId);
         if (response?.code === 'codex_cancelled' && response.changedDocument === false) result.receiptUnconfirmed = false;
         results.push(result);
         cancelled ||= hasCancellation(result);
@@ -87,11 +87,11 @@
         cancelled ||= hasCancellation(binaryResult);
         blocked = binaryResult.receiptUnconfirmed === true;
       }
-      await flushTextBatch();
+      await flushTextBatch(true);
       return mergeApplyResults(results);
     }
 
-    async function recoverTextReceipt(timeout, operations, runProjectId, deadlineAt = null) {
+    async function recoverTextReceipt(timeout, operations, runProjectId, deadlineAt, lastBatch) {
       const budget = Number.isFinite(deps.receiptTimeoutMs) ? Math.max(0, deps.receiptTimeoutMs)
         : Math.min(600000, Math.max(90000, operations.length * 60000));
       const deadline = deadlineAt ?? (now() + budget);
@@ -117,10 +117,13 @@
           if (receipt?.ok !== true) {
             recoveryError = receipt?.error?.message || receipt?.error || receipt?.reason
               || 'Writeback receipt could not be read.';
+            if (receipt?.code === 'writeback_receipt_scope_changed') state = 'identity_mismatch';
             if (!isTransientReceiptFailure(receipt)) break;
           } else {
-            if (receipt.requestId !== timeout.requestId || receipt.runProjectId !== runProjectId) {
+            if (receipt.requestId !== timeout.requestId || receipt.runProjectId !== runProjectId
+              || !matchesPartialReceipt(receipt.result, operations, runProjectId)) {
               recoveryError = 'Writeback receipt identity could not be confirmed.';
+              state = 'identity_mismatch';
               break;
             }
             state = receipt.state;
@@ -137,6 +140,15 @@
             if (state !== 'running') {
               recoveryError = 'The original writeback receipt is no longer available.';
               break;
+            }
+            // All edits can be verified while the last Track observation is
+            // still pending. Never use a running receipt to dispatch a tail.
+            if (lastBatch && timeout.code !== 'codex_cancelled' && partial.ok === true
+              && Array.isArray(partial.applied) && partial.applied.length === operations.length && !partial.skipped?.length
+              && partial.applied.some(entry => entry.result?.provisional)
+              && partial.applied.every(entry => entry.result?.ok === true && Number.isSafeInteger(entry.operationIndex))) {
+              return { ...partial, receiptRecovery: { requestId: timeout.requestId,
+                recovered: true, initialError: timeout.error, state } };
             }
           }
         }
@@ -304,7 +316,25 @@
     return { applyOperations };
   }
 
-  function normalizeTextResult(response, operations) {
+  function matchesPartialReceipt(result, operations, runProjectId) {
+    const indices = new Set();
+    for (const entry of Array.isArray(result?.applied) ? result.applied : []) {
+      const index = entry?.operationIndex;
+      if (index === undefined && !entry?.result?.provisional) continue; // Final and legacy receipts.
+      const planned = operations[index];
+      if (!Number.isSafeInteger(index) || indices.has(index) || !planned
+        || planned.path !== entry.operation?.path || planned.type !== entry.operation.type) return false;
+      indices.add(index);
+      if (entry.result?.provisional) {
+        const capture = entry.result.trackedChangeCapture;
+        if (planned.type !== 'edit' || entry.result.verified !== true || typeof entry.result.verifiedContent !== 'string'
+          || capture?.state !== 'pending' || capture.path !== planned.path || capture.runProjectId !== runProjectId) return false;
+      }
+    }
+    return true;
+  }
+
+  function normalizeTextResult(response, operations, runProjectId) {
     const result = response && typeof response === 'object' ? { ...response } : { ok: false };
     result.applied = Array.isArray(result.applied) ? result.applied : [];
     result.skipped = Array.isArray(result.skipped) ? result.skipped.slice() : [];
@@ -324,11 +354,20 @@
     const error = typeof result.error === 'string' ? result.error
       : result.error?.message || 'The page did not return a complete writeback result.';
     const changedDocument = result.changedDocument !== false;
+    const lostResult = result.receiptState !== 'identity_mismatch' && (
+      (['page_bridge_timeout', 'page_bridge_dispatch_failed'].includes(code) && result.requestId)
+      || (code === 'writeback_result_unconfirmed' && (result.requestId || result.receiptRecovery?.requestId
+        || Array.isArray(response?.applied) || Array.isArray(response?.skipped)))
+    );
     for (const operation of missing.length ? missing : [null]) {
       const reason = changedDocument
         ? 'Write status is unconfirmed; Overleaf may already contain changes. Check the project before retrying. ' + error
         : error;
+      // Only missing results of a dispatched edit are eligible for a server
+      // comparison. Never reinterpret an explicit refusal or an unsent tail.
+      const missingEdit = lostResult && changedDocument && operation?.type === 'edit' && runProjectId;
       result.skipped.push({ operation, path: operation?.path || '', result: {
+        ...(missingEdit ? { missingResultProjectId: runProjectId } : {}),
         ok: false, code, reason, changedDocument, failure: {
           code, stage: 'write', severity: 'warning', terminalState: 'needs_review', retryable: false,
           file: operation?.path || '', userMessage: reason,

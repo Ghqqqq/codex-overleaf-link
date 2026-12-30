@@ -9,6 +9,7 @@
 
   const TEXT_PATH_EXTENSION_PATTERN = '(?:tex|bib|sty|cls|bst|bbx|cbx|lbx|cfg|def|clo|ist|txt|md|latex)';
   const ACTIVE_EDITOR_STABILITY_MS = 300;
+  const INITIAL_MANAGER_WAIT_MS = 10000;
 
   function create({
     window: windowDep,
@@ -417,7 +418,9 @@
       let timer;
       try {
         const timeout = new Promise(resolve => {
-          timer = window.setTimeout(() => resolve(false), Math.max(0, deadlineAt - Date.now()));
+          const remaining = Math.max(0, deadlineAt - Date.now());
+          const wait = options.expandAncestors || deadlineAt === Infinity ? Math.min(remaining, INITIAL_MANAGER_WAIT_MS) : remaining;
+          timer = window.setTimeout(() => resolve(false), wait);
         });
         return await Promise.race([Promise.resolve(opening).then(() => true), timeout]);
       } finally {
@@ -428,8 +431,8 @@
     if (expired()) return failed();
     let node = findFileTreeNode(normalizedPath, { invalidateCache: true });
     diagnostics.initialDomNodeFound = Boolean(node);
-    if (!node && normalizedPath.includes('/') && deadlineAt === Infinity) {
-      diagnostics.ancestorFolders = await ensureAncestorFoldersVisible(normalizedPath);
+    if (!node && normalizedPath.includes('/') && (options.expandAncestors || deadlineAt === Infinity)) {
+      diagnostics.ancestorFolders = await ensureAncestorFoldersVisible(normalizedPath, deadlineAt);
       node = findFileTreeNode(normalizedPath, { invalidateCache: true });
       diagnostics.postExpandDomNodeFound = Boolean(node);
     }
@@ -485,7 +488,7 @@
         };
         try {
           const opening = method.call(manager, openArg.value);
-          if (deadlineAt === Infinity || typeof opening?.then !== 'function') await opening;
+          if (typeof opening?.then !== 'function') await opening;
           else if (!await managerSettled(opening)) return failed();
           if (expired()) return failed();
           const active = await waitForActivation(5000);
@@ -816,7 +819,7 @@
     return null;
   }
 
-  async function ensureAncestorFoldersVisible(filePath) {
+  async function ensureAncestorFoldersVisible(filePath, deadlineAt = Infinity) {
     const parts = String(filePath || '').split('/').filter(Boolean);
     const diagnostics = [];
     if (parts.length < 2) {
@@ -825,6 +828,7 @@
 
     let folderPath = '';
     for (const folderName of parts.slice(0, -1)) {
+      if (Date.now() >= deadlineAt) break;
       folderPath = folderPath ? `${folderPath}/${folderName}` : folderName;
       const folderNode = findFolderTreeNode(folderPath);
       const entry = {
@@ -840,9 +844,9 @@
       }
       dispatchFolderExpandClick(folderNode);
       invalidateDomProjectPathCache();
-      const visible = await waitForFolderVisible(folderPath, 2000);
+      const visible = await waitForFolderVisible(folderPath, Math.min(2000, deadlineAt - Date.now()));
       entry.visibleAfter = visible;
-      if (!visible) {
+      if (!visible && Date.now() < deadlineAt) {
         const refreshedFolderNode = findFolderTreeNode(folderPath) || folderNode;
         if (refreshedFolderNode && refreshedFolderNode !== folderNode) {
           dispatchFolderExpandClick(refreshedFolderNode);
@@ -850,7 +854,7 @@
           dispatchActivationSequence(folderNode);
         }
         invalidateDomProjectPathCache();
-        entry.visibleAfter = await waitForFolderVisible(folderPath, 2500);
+        entry.visibleAfter = await waitForFolderVisible(folderPath, Math.min(2500, deadlineAt - Date.now()));
       }
       diagnostics.push(entry);
     }
@@ -928,7 +932,7 @@
       if (!folderNode || isFolderExpanded(folderNode) || hasVisibleFolderDescendant(folderPath)) {
         return true;
       }
-      await delay(100);
+      await delay(Math.min(100, Math.max(0, deadline - Date.now())));
     }
     return hasVisibleFolderDescendant(folderPath);
   }

@@ -110,7 +110,7 @@ function harness(t, initial, options = {}) {
       || previous.state !== views.get(active).state || previous.doc !== views.get(active).state.doc,
     normalizeSafeProjectPath: Files.normalizeSafeProjectPath,
     readWriteCancellationSequence: options.readWriteCancellationSequence,
-    writebackOpenSettleMs: options.settleMs ?? 0, delay: async ms => { clock += ms; options.onDelay?.(api, ms); },
+    writebackOpenSettleMs: options.settleMs ?? 0, delay: async ms => { clock += ms; return options.onDelay?.(api, ms); },
     compileBridge: { markSourceEdited() {} },
     getReviewingState: () => { options.onReviewState?.(api); return { reviewing: { ok: reviewing } }; },
     isReviewingConfirmedForWrite: state => state.reviewing.ok,
@@ -628,6 +628,98 @@ test('combined inverses map across edits between successful entries or visibly w
       assert.equal(h.writes.length, count, 'withheld Undo cannot dispatch a shifted inverse');
     }
   }
+});
+
+test('two-file Track write reserves time for a slow switch and replies inside the real client budget', async t => {
+  const Contract = require('../extension/src/shared/pageRpcContract');
+  const Client = require('../extension/src/content/pageBridgeClient');
+  const initial = { 'main.tex': 'body', 'ref.bib': 'refs' };
+  let whileSwitching;
+  const editor = harness(t, initial, { onOpen(api, path) {
+    if (path === 'ref.bib') {
+      whileSwitching = journal.get({ requestId: 'track-batch', runProjectId: PROJECT });
+      api.advance(23000);
+    }
+  } });
+  const journal = Journal.create({ getProjectId: editor.identity.getProjectId, applyOperations: editor.router.applyOperations });
+  let listener, timeout, deadline;
+  const window = {
+    location: { origin: 'https://www.overleaf.com' },
+    addEventListener(_name, fn) { listener = fn; }, removeEventListener() {},
+    setTimeout(fn, ms) { timeout = fn; deadline = Date.now() + ms; return 1; }, clearTimeout() {},
+    async postMessage({ id, params }) {
+      const result = await journal.apply({ ...params, writebackRequestId: id });
+      if (Date.now() >= deadline) return timeout();
+      listener({ source: window, origin: window.location.origin, data: { id, result, source: 'codex-overleaf/page',
+        pageBridgeRevision: Contract.REVISION, pageBridgeVersion: 'fixture' } });
+    }
+  };
+  const client = Client.create({ window, contract: Contract, compatibility: { BUILD_TARGET_VERSION: 'fixture' },
+    crypto: { randomUUID: () => 'track-batch' } });
+  const project = editor.snapshot();
+  const operations = Writeback.buildSyncApplyOperations(project.files.map(({ path, content }) => ({
+    type: 'write', path, previousContent: content, content: content + '!'
+  })), project);
+  const result = await client.send('applyOperations', { runProjectId: PROJECT, requireReviewing: true,
+    operations, baseFiles: project.files });
+  assert.equal(result.ok, true, result.code);
+  assert.equal(whileSwitching.result.applied.length, 1, 'the first final entry replaces its provisional result');
+  assert.equal(whileSwitching.result.trackedChangeCaptures.length, 1);
+  assert.equal(whileSwitching.result.trackedChangeCaptures[0].state, 'needs_review');
+  assert.deepEqual(editor.writes, Object.keys(initial));
+  assert.deepEqual(result.applied.map(entry => entry.result.verifiedContent), ['body!', 'refs!']);
+  assert.equal(result.trackedChangeCaptures.at(-1).state, 'pending');
+  assert.deepEqual(result.trackedChanges, []);
+  assert.ok(Date.now() < deadline);
+});
+
+test('a running Track receipt exposes verified bytes and Undo while attribution is pending, without replay', async t => {
+  const Broker = require('../extension/src/content/assetTransferBroker');
+  let release, paused, work, dispatches = 0;
+  const entered = new Promise(resolve => { paused = resolve; });
+  const hold = new Promise(resolve => { release = resolve; });
+  const editor = harness(t, { 'main.tex': 'body' }, { onDelay(api, ms) {
+    if (ms === 180 && api.writes.length) { paused(); return hold; }
+  } });
+  const project = editor.snapshot(), operations = Writeback.buildSyncApplyOperations([
+    { type: 'write', path: 'main.tex', previousContent: 'body', content: 'body!' }
+  ], project);
+  const journal = Journal.create({ getProjectId: editor.identity.getProjectId, applyOperations: editor.router.applyOperations });
+  const requestId = 'capture-pending', runProjectId = PROJECT;
+  const broker = Broker.create({ receiptTimeoutMs: 0, async callPageBridge(method, params) {
+    if (method === 'getWritebackReceipt') return journal.get(params);
+    assert.equal(method, 'applyOperations');
+    dispatches++;
+    work = journal.apply({ ...params, writebackRequestId: requestId });
+    await entered;
+    return { ok: false, code: 'page_bridge_timeout', requestId };
+  } });
+  try {
+    const result = await broker.applyOperations({ operations, baseFiles: project.files, requireReviewing: true, runProjectId });
+    const receipt = journal.get({ requestId, runProjectId });
+    assert.equal(receipt.state, 'running');
+    assert.equal(receipt.result.applied.length, 1);
+    assert.equal(receipt.result.applied[0].operationIndex, 0);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.skipped, []);
+    assert.equal(result.trackedChangeCaptures[0].state, 'pending');
+    assert.deepEqual(result.trackedChanges, []);
+    const [entry] = result.applied;
+    assert.equal(entry.result.verifiedContent, 'body!');
+    assert.deepEqual(entry.result.appliedPatches, operations[0].patches);
+    const checkpoint = Undo.buildUndoCheckpoint(project, [Settlement.attachVerifiedContentToOperation(entry.operation, entry.result)]);
+    assert.equal(checkpoint.undoBaseFiles[0].content, 'body!');
+    const confirmation = await Writeback.confirmPostWriteSave({ applied: result, project, runProjectId, assertCurrent() {},
+      readSaveState: async () => ({ ok: false }), readSnapshot: async () => editor.snapshot() });
+    assert.equal(confirmation.verification.state, 'verified_saved');
+    assert.equal(dispatches, 1);
+  } finally { release(); await work; }
+  const final = journal.get({ requestId, runProjectId });
+  assert.equal(final.state, 'completed');
+  assert.equal(final.result.applied.length, 1);
+  assert.equal(final.result.trackedChangeCaptures.length, 1);
+  assert.equal(final.result.trackedChangeCaptures[0].state, 'needs_review');
+  assert.deepEqual(editor.writes, ['main.tex']);
 });
 
 test('two-file write, server save verification and persisted Undo restore and save-check all original bytes including an empty file', async t => {
@@ -1387,12 +1479,12 @@ test('a deadline stops follow-up tree activations and manager attempts without c
   assert.equal(managerAttempts, 2);
 });
 
-test('an unsettled tree manager cannot hold the retry receipt past its deadline or resume a late write', async context => {
-  for (const settlement of ['resolve', 'reject', 'never']) {
+test('an unsettled tree manager cannot hold the initial or retry receipt past its deadline or resume a late write', async context => {
+  for (const settlement of ['initial', 'resolve', 'reject', 'never']) {
     let finish, calls = 0;
     const timers = new Map();
     const editor = pendingNavigation(context, { onOpen(api, attempt, options) {
-      if (attempt === 2) return api.identity.openFileByPath(editor.target, options);
+      if (attempt === (settlement === 'initial' ? 1 : 2)) return api.identity.openFileByPath(editor.target, options);
     } });
     editor.win.setTimeout = (callback, ms) => { timers.set(callback, Date.now() + ms); return callback; };
     editor.win.clearTimeout = callback => timers.delete(callback);
@@ -1417,7 +1509,7 @@ test('an unsettled tree manager cannot hold the retry receipt past its deadline 
     assert.equal(result.skipped[0].result.failure.evidence.writeStarted, false);
     const next = await journal.apply({ writebackRequestId: 'next', runProjectId: PROJECT, operations: [] });
     assert.equal(next.ok, true);
-    if (settlement !== 'never') {
+    if (settlement !== 'never' && settlement !== 'initial') {
       editor.setActive(editor.target);
       finish(new Error('late settlement'));
       await new Promise(setImmediate);

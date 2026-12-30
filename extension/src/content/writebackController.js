@@ -1,10 +1,10 @@
 (function initCodexOverleafWritebackController(root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require('../shared/undoOperations'), require('../shared/failureReasons'));
   } else {
-    root.CodexOverleafWritebackController = factory();
+    root.CodexOverleafModuleRegistry.define('WritebackController', ['UndoOperations', 'FailureReasons'], factory);
   }
-})(typeof window !== 'undefined' ? window : globalThis, function writebackControllerFactory() {
+})(typeof window !== 'undefined' ? window : globalThis, function writebackControllerFactory(Undo, FailureReasons) {
   'use strict';
 
   function buildSyncApplyOperations(syncChanges = [], project = {}) {
@@ -353,8 +353,8 @@
   }
 
 
-  // Verify the server revision independently of editor overlays. No writes or retries
-  // of writes are performed here; a missing acknowledgement never becomes success.
+  // Verify the server revision independently of editor overlays, without
+  // replaying any mutation.
   function buildSavedWritebackExpectations(applied = {}, project = {}) {
     const expected = new Map();
     const original = new Map((project.files || []).map(file => [file.path, file]));
@@ -398,11 +398,72 @@
     return { expected, unsupported };
   }
 
+  function isServerSnapshot(snapshot, projectId) {
+    return Boolean(projectId && snapshot?.id === projectId && snapshot.ok !== false
+      && snapshot.capabilities?.method === 'overleaf-zip' && snapshot.capabilities.fullProjectSnapshot === true
+      && Array.isArray(snapshot.files) && snapshot.files.every(file => file?.source === 'overleaf-zip'));
+  }
+
+  // A ZIP can settle an independent edit with two distinct, exact images.
+  // It cannot tell which of several operations on the same path ran, or
+  // reconstruct the editor's rebased coordinates after concurrent changes.
+  function missingEditImages(applied, project, projectId) {
+    const skipped = applied?.skipped || [];
+    const targets = new Map();
+    if (project?.id !== projectId) return targets;
+    const entries = [...getAppliedEntries(applied), ...skipped];
+    for (const entry of skipped) {
+      const { operation, result } = entry;
+      if (result?.missingResultProjectId !== projectId || operation?.type !== 'edit' || !operation.path) continue;
+      const path = operation.path;
+      if (entries.some(other => other !== entry && (other.operation?.path === path || other.operation?.to === path))) continue;
+      const originals = (project.files || []).filter(file => file?.path === path);
+      const before = originals[0]?.content;
+      if (originals.length !== 1 || originals[0].kind === 'binary' || typeof before !== 'string') continue;
+      const after = operation.patches?.length ? Undo.applyTextPatches(before, operation.patches).text : operation.replaceAll;
+      if (typeof after === 'string' && after !== before) targets.set(entry, { before, after });
+    }
+    return targets;
+  }
+
+  function reconcileMissingEdits(applied, targets, snapshot) {
+    const recoveredEdits = [], skipped = [];
+    let resolved = 0;
+    for (const entry of applied.skipped) {
+      const images = targets.get(entry), operation = entry.operation;
+      const files = images && snapshot.files.filter(file => file.path === operation.path);
+      const file = files?.length === 1 && files[0].kind !== 'binary'
+        && !snapshot.capabilities.skipped?.some(item => item?.path === operation.path) ? files[0] : null;
+      if (!file || (file.content !== images.before && file.content !== images.after)) {
+        skipped.push(entry);
+        continue;
+      }
+      resolved++;
+      if (file.content === images.after) {
+        // Server bytes prove the saved text, never any Reviewing IDs.
+        recoveredEdits.push({ operation, result: { ok: true, changedDocument: true, verified: true,
+          verifiedContent: images.after, verification: 'overleaf-zip', trackedChanges: [] } });
+      } else {
+        const result = { ok: false, changedDocument: false, code: 'write_operation_failed',
+          evidence: { source: 'overleaf-zip', observedIsBefore: true } };
+        result.failure = FailureReasons.normalizeWritebackFailure(result, operation);
+        skipped.push({ operation, result });
+      }
+    }
+    if (!resolved) return null;
+    const applyResult = { ...applied, applied: [...getAppliedEntries(applied), ...recoveredEdits], skipped, ok: !skipped.length };
+    if (!skipped.some(entry => entry.result?.missingResultProjectId || entry.result?.changedDocument === true
+      || entry.result?.failure?.changedDocument === true || entry.result?.receiptUnconfirmed)) {
+      applyResult.receiptUnconfirmed = false;
+      if (['page_bridge_timeout', 'page_bridge_dispatch_failed', 'writeback_result_unconfirmed'].includes(applyResult.code)) {
+        for (const key of ['code', 'error', 'failure', 'receiptState', 'recoveryError']) delete applyResult[key];
+      }
+    }
+    return { applyResult, recoveredEdits };
+  }
+
   async function matchSavedWritebackSnapshot(snapshot, expectations, projectId) {
-    if (snapshot?.id !== projectId || snapshot?.ok === false
-      || snapshot?.capabilities?.method !== 'overleaf-zip'
-      || snapshot.capabilities.fullProjectSnapshot !== true || !Array.isArray(snapshot.files)
-      || snapshot.files.some(file => file?.source !== 'overleaf-zip')) {
+    if (!isServerSnapshot(snapshot, projectId)) {
       return { matched: false, reason: 'authoritative_snapshot_unavailable' };
     }
     if (!expectations.expected.size || expectations.unsupported.length) {
@@ -470,20 +531,21 @@
         return { ok: false, state: 'unavailable', signal: 'unavailable', reason: String(error?.message || error).slice(0, 800) };
       }
     };
-    const receiptExpectations = buildSavedWritebackExpectations(applied, project);
-    assertCurrent();
-    if (await receiptsConfirmExpectedFiles(applied, receiptExpectations, runProjectId)) {
-      assertCurrent();
-      return { verification: { ok: true, state: 'verified_saved', source: 'server-receipts' } };
-    }
-    const primary = await probe(1500);
-    if (primary.ok === true && primary.state === 'verified_saved') {
-      return { verification: { ...primary, source: 'save-indicator' } };
-    }
     const expectations = buildSavedWritebackExpectations(applied, project);
+    const targets = missingEditImages(applied, project, runProjectId);
+    assertCurrent();
+    if (!targets.size && !getAppliedEntries(applied).length) return { verification: { ok: false, state: 'not_checked' } };
+    const receiptsMatch = await receiptsConfirmExpectedFiles(applied, expectations, runProjectId);
+    assertCurrent();
+    const primary = receiptsMatch ? { ok: true, state: 'verified_saved', source: 'server-receipts' } : await probe(1500);
+    const confirmed = primary.ok === true && primary.state === 'verified_saved';
+    // An indicator or a sibling's receipt proves nothing about a missing edit.
+    // Reuse ordinary save reads, or perform just one read if none were needed.
+    const maxReads = !confirmed && expectations.expected.size && !expectations.unsupported.length ? 3 : targets.size ? 1 : 0;
+    let reconciliation;
     let lastReason = '';
-    if (primary.signal !== 'offline' && expectations.expected.size && !expectations.unsupported.length) {
-      for (let attempt = 0; attempt < 3 && deadline - now() > SAVE_CHECK_MIN_READ_MS; attempt++) {
+    if (primary.signal !== 'offline') {
+      for (let attempt = 0; attempt < maxReads && deadline - now() > SAVE_CHECK_MIN_READ_MS; attempt++) {
         const pauseMs = await pauseBeforeSaveRead(attempt, deadline, options);
         assertCurrent();
         // The read's ZIP timing, kept as returned for the diagnostics export,
@@ -501,14 +563,20 @@
             saveCheckId: String(now()) + '-' + attempt + '-' + Math.random().toString(36).slice(2, 8)
           });
           assertCurrent();
-          const match = await matchSavedWritebackSnapshot(snapshot, expectations, runProjectId);
+          // A later unavailable ZIP cannot erase files examined successfully.
+          // A newer authoritative ZIP supersedes the earlier comparison.
+          if (targets.size && isServerSnapshot(snapshot, runProjectId) && snapshot.capabilities.pathIdentityComplete !== false) {
+            reconciliation = reconcileMissingEdits(applied, targets, snapshot);
+          }
+          const combined = reconciliation ? buildSavedWritebackExpectations(reconciliation.applyResult, project) : expectations;
+          const match = await matchSavedWritebackSnapshot(snapshot, combined, runProjectId);
           assertCurrent();
           attempts.push({ attempt: attempt + 1, result: match.matched ? 'matched' : match.reason, path: match.path || '',
             pauseMs, ...timing() });
           if (match.matched) return {
             verification: { ok: true, state: 'verified_saved', source: 'overleaf-zip', recovered: true,
               primary: { state: primary.state, signal: primary.signal, reason: primary.reason }, attempts },
-            snapshot
+            snapshot, ...reconciliation
           };
           lastReason = match.reason;
         } catch (error) {
@@ -519,11 +587,16 @@
         }
       }
     }
+    if (targets.size && !getAppliedEntries(applied).length && !reconciliation?.recoveredEdits.length) {
+      return { verification: { ok: false, state: 'not_checked', attempts }, ...reconciliation };
+    }
+    if (confirmed) return { verification: { ...primary, source: receiptsMatch ? 'server-receipts' : 'save-indicator',
+      ...(attempts.length ? { attempts } : {}) }, ...reconciliation };
     const final = primary.signal === 'offline' ? primary : await probe(2000);
     if (final.ok === true && final.state === 'verified_saved') {
-      return { verification: { ...final, source: 'save-indicator', recovered: true, attempts } };
+      return { verification: { ...final, source: 'save-indicator', recovered: true, attempts }, ...reconciliation };
     }
-    return { verification: {
+    return { ...reconciliation, verification: {
       ok: false, state: final.state === 'unavailable' ? 'unavailable' : 'unknown_timeout',
       signal: final.signal || primary.signal || 'unavailable',
       reason: final.reason || primary.reason || 'No positive save evidence was available.',

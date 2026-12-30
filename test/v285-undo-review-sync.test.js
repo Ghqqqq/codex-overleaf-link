@@ -34,7 +34,7 @@ function page({ active = 'main.tex', changes = [{ id: 'c1', op: { p: 21, i: '% a
 }
 
 test('the Review-panel check is a read-only page RPC and the page revision is bumped', () => {
-  assert.equal(Contract.REVISION, '2026-12-29-v285-review-sync-2');
+  assert.equal(Contract.REVISION, '2026-12-30-v286-write-reconcile-1');
   const method = Contract.getMethod('checkTrackedChangePresence');
   assert.equal(method.mutation, 'read');
   assert.equal(method.retryClass, 'safe');

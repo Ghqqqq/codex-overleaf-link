@@ -10,7 +10,6 @@
     const receipts = new Map();
     let active = null;
     const clone = value => JSON.parse(JSON.stringify(value));
-    const empty = () => ({ applied: [], skipped: [], trackedChanges: [], trackedChangeCaptures: [] });
     function failure(code, error) { return { ok: false, code, error, changedDocument: false }; }
     function deadlineFailure(params) {
       return params.deadlineAt != null && (!Number.isFinite(params.deadlineAt) || now() >= params.deadlineAt)
@@ -26,13 +25,19 @@
         receipts.delete(oldest[0]);
       }
     }
+    function partialResult(receipt) {
+      const applied = [], skipped = [], trackedChanges = [], trackedChangeCaptures = [];
+      for (const entry of receipt.partial.values()) {
+        const { operation, result } = entry;
+        (result.ok ? applied : skipped).push(entry);
+        if (operation.type === 'edit' && result.ok && Array.isArray(result.trackedChanges)) trackedChanges.push(...result.trackedChanges);
+        if (result.trackedChangeCapture) trackedChangeCaptures.push(result.trackedChangeCapture);
+      }
+      return { ok: !skipped.length, applied, skipped, trackedChangeCaptures,
+        trackedChanges: trackedChangeCaptures.some(value => value.state !== 'observed') ? [] : trackedChanges };
+    }
     function snapshot(receipt) {
-      const result = receipt.result || {
-        ...receipt.partial,
-        ok: receipt.partial.skipped.length === 0,
-        trackedChanges: receipt.partial.trackedChangeCaptures.some(value => value.state !== 'observed')
-          ? [] : receipt.partial.trackedChanges
-      };
+      const result = receipt.result || partialResult(receipt);
       return clone({ ok: true, requestId: receipt.id, runProjectId: receipt.projectId,
         state: receipt.state, updatedAt: receipt.updatedAt, result });
     }
@@ -63,16 +68,15 @@
       if (expired) return expired;
       if (active) return failure('writeback_in_progress', 'An earlier writeback is still running. Wait for its result before writing again.');
       prune();
-      const receipt = { id, projectId, fingerprint, state: 'running', updatedAt: now(), partial: empty() };
+      const receipt = { id, projectId, fingerprint, state: 'running', updatedAt: now(), partial: new Map() };
       receipts.set(id, receipt);
       active = receipt;
-      const onOperationResult = ({ operation, result }) => {
-        const entry = clone({ operation, result });
-        (result.ok ? receipt.partial.applied : receipt.partial.skipped).push(entry);
-        if (operation.type === 'edit' && result.ok && Array.isArray(result.trackedChanges)) {
-          receipt.partial.trackedChanges.push(...clone(result.trackedChanges));
-        }
-        if (result.trackedChangeCapture) receipt.partial.trackedChangeCaptures.push(clone(result.trackedChangeCapture));
+      // A verified edit and its later attribution occupy the same request-local
+      // slot, including repeated edits to one path and out-of-order reopens.
+      const onOperationResult = ({ operation, result }, operationIndex = params.operations.indexOf(operation)) => {
+        const planned = params.operations[operationIndex];
+        if (!planned || planned.type !== operation.type || planned.path !== operation.path) return;
+        receipt.partial.set(operationIndex, clone({ operationIndex, operation, result }));
         receipt.updatedAt = now();
       };
       // Defer execution until the promise is assigned, including for immediately completed operations.
@@ -93,14 +97,17 @@
           retryCreates: params.retryCreates === true,
           runProjectId: projectId,
           ...(params.deadlineAt == null ? {} : { deadlineAt: params.deadlineAt }),
-          onOperationResult
+          onOperationResult,
+          onOperationVerified: onOperationResult
         });
       }).catch(error => ({
         ...snapshot(receipt).result, ok: false, code: error?.code || 'page_bridge_dispatch_failed',
         error: error?.message || String(error), requestId: id, changedDocument: true
       })).then(result => {
         receipt.result = clone(result && typeof result === 'object' ? result
-          : { ok: false, code: 'writeback_result_unconfirmed', error: 'The page returned no writeback result.' });
+          : { ...partialResult(receipt), ok: false, code: 'writeback_result_unconfirmed', requestId: id,
+            error: 'The page returned no writeback result.' });
+        receipt.partial.clear();
         receipt.state = 'completed';
         receipt.updatedAt = now();
         if (active === receipt) active = null;

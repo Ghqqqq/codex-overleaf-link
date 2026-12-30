@@ -204,6 +204,29 @@ async function retryWith(written) {
   return { h, saved, report: saved.events.filter(event => event.kind === 'report').at(-1), seen };
 }
 
+test('the runtime separates an uncertain write from a confirmed unwritten edit in the partial warning', async () => {
+  let warning;
+  const h = await runtime({ write: async runtime => {
+    const writeback = runtime.callbacks.writeback;
+    const skipped = ['unknown.tex', 'unchanged.tex'].map((path, index) => ({
+      operation: { type: 'edit', path },
+      result: index ? { ok: false, code: 'write_operation_failed', changedDocument: false }
+        : { ok: false, code: 'page_bridge_timeout', changedDocument: true,
+          failure: { code: 'page_bridge_timeout', stage: 'write', severity: 'warning', terminalState: 'needs_review',
+            changedDocument: true, retryable: false } }
+    }));
+    writeback.appendPartialWritebackWarning({ applied: [], skipped });
+    warning = runtime.run().events.at(-1);
+    return { applied: { skipped }, hasSkippedOperations: true };
+  } });
+  await h.retry();
+  assert.deepEqual(warning.title.match(/\d+/g), ['1', '1']);
+  const groups = Object.values(warning.detail).filter(value => Array.isArray(value) && value.length);
+  assert.deepEqual(groups.map(group => group.length), [1, 1]);
+  assert.match(JSON.stringify(groups[0]), /unchanged\.tex/);
+  assert.match(JSON.stringify(groups[1]), /unknown\.tex/);
+});
+
 test('a successful Retry sync keeps Codex\'s answer and Changes, and adds what the retry wrote', async () => {
   const { saved, report, seen } = await retryWith(true);
   const { conclusion, conclusionSource, body, meta } = report.detailStructured;

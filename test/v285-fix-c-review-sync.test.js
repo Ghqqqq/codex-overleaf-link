@@ -174,7 +174,7 @@ test('a render-time check never runs or lands while the run\'s own Accept or Und
 });
 
 test('History-OT ids and snapshot ranges are reported as unknown, never as absent', async () => {
-  assert.equal(Contract.REVISION, '2026-12-29-v285-review-sync-2');
+  assert.equal(Contract.REVISION, '2026-12-30-v286-write-reconcile-1');
   const historyRef = id => ({ key: 'native:' + JSON.stringify([id, 'insert', 21, 28, '7:1a:2b']), id, path: 'main.tex' });
   const unknown = { ok: true, files: [{ path: 'main.tex', state: 'unknown', reason: 'native_ids_unstable' }] };
   // A renumbered History-OT id looks absent although the suggestion is still there.

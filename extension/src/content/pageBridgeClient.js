@@ -79,13 +79,15 @@
         const requestTimeoutMs = Number.isFinite(Number(policy.timeoutMs))
           ? Number(policy.timeoutMs)
           : Contract.resolveTimeoutMs(method, timeoutOverrides, params);
-        // Review preparation and its nested writes share the transport budget.
-        if (Contract.getMethod(method)?.timeoutClass === 'lifecycle') {
-          params = { ...params, deadlineAt: params?.deadlineAt == null ? now() + requestTimeoutMs
-            : Number.isFinite(params.deadlineAt) ? Math.min(params.deadlineAt, now() + requestTimeoutMs) : params.deadlineAt };
+        // Let Page budget navigation and Track attribution against the timer
+        // actually armed for this batch, including an earlier caller deadline.
+        const startedAt = now();
+        if (method === 'applyOperations' || Contract.getMethod(method)?.timeoutClass === 'lifecycle') {
+          params = { ...params, deadlineAt: params?.deadlineAt == null ? startedAt + requestTimeoutMs
+            : Number.isFinite(params.deadlineAt) ? Math.min(params.deadlineAt, startedAt + requestTimeoutMs) : params.deadlineAt };
         }
         const remainingMs = params?.deadlineAt == null ? Infinity
-          : Number.isFinite(params.deadlineAt) ? params.deadlineAt - now() : 0;
+          : Number.isFinite(params.deadlineAt) ? params.deadlineAt - startedAt : 0;
         if (remainingMs <= 0) {
           resolve({ ok: false, code: 'writeback_deadline_exceeded', changedDocument: false,
             rpcMethod: method, error: 'The operation deadline expired before this request was sent.' });
@@ -136,7 +138,12 @@
             || event.data.id !== id) {
             return;
           }
-          resolveOnce(event.data.result);
+          const result = event.data.result;
+          if (method === 'applyOperations' && (!result || typeof result !== 'object')) {
+            resolveOnce({ ok: false, code: 'writeback_result_unconfirmed', requestId: id });
+            return;
+          }
+          resolveOnce(result);
         }
         if (cancellable) {
           activeCancellationHandlers.set(id, cancelRequest);

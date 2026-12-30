@@ -9675,8 +9675,24 @@
     }
     const record = currentRunView?.recordId ? findRunRecord(currentRunView.recordId, currentRunView.sessionId) : null;
     const undoLabel = writebackUndoLabel(record, applied.length > 0);
+    const uncertain = [], unwritten = [];
+    for (const item of skipped) {
+      const failure = FailureReasons.normalizeWritebackFailure(item.result, item.operation);
+      const unknown = item.result?.receiptUnconfirmed || failure?.mayHaveMutated || failure?.changedDocument === true
+        || (failure?.changedDocument !== false && FailureReasons.isUnconfirmedWriteFailure(failure));
+      (unknown ? uncertain : unwritten).push(item);
+    }
+    const detailFor = item => ({
+      [tr('detailAction')]: formatOperationType(item.operation?.type),
+      [tr('detailFile')]: item.operation?.path || item.operation?.to || tr('unknownFile'),
+      [tr('detailReason')]: formatApplyResultReason(item)
+    });
     appendRunEvent({
-      title: applied.length
+      title: uncertain.length ? [
+        applied.length && tx(`${applied.length} item(s) were written to Overleaf.`, `${applied.length} 项已写入 Overleaf。`),
+        unwritten.length && tx(`${unwritten.length} item(s) were not written.`, `${unwritten.length} 项没有写入。`),
+        tx(`Could not confirm the write for ${uncertain.length} item(s).`, `${uncertain.length} 项尚未确认是否写入。`)
+      ].filter(Boolean).join(' ') : applied.length
         ? tx(
           `Partial writeback completed: ${applied.length} item(s) were written to Overleaf, ${skipped.length} item(s) were not written.`,
           `部分写入已完成：${applied.length} 项已经进入 Overleaf，${skipped.length} 项没有写入。`
@@ -9695,11 +9711,8 @@
           [tr('detailAction')]: formatOperationType(item.operation?.type),
           [tr('detailFile')]: item.operation?.path || item.operation?.to || tr('unknownFile')
         })),
-        [tx('Not written; fix and retry', '没有写入，需要处理后重试')]: skipped.map(item => ({
-          [tr('detailAction')]: formatOperationType(item.operation?.type),
-          [tr('detailFile')]: item.operation?.path || item.operation?.to || tr('unknownFile'),
-          [tr('detailReason')]: formatApplyResultReason(item)
-        }))
+        ...(unwritten.length ? { [tx('Not written; fix and retry', '没有写入，需要处理后重试')]: unwritten.map(detailFor) } : {}),
+        ...(uncertain.length ? { [tx('Write unconfirmed', '写入结果尚未确认')]: uncertain.map(detailFor) } : {})
       }
     });
   }

@@ -9,6 +9,9 @@
   const { fileTreeMethodNames } = TreeOperations;
   const EDITOR_READY_MS = 9000;
   const REOPEN_ALLOWANCE_MS = 10000;
+  // Leave room for the next file's navigation/reopen and the final RPC reply.
+  const TRACK_REMAINING_OPERATION_MS = 30000;
+  const TRACK_REPLY_MARGIN_MS = 1000;
   // Overleaf can take several seconds to confirm a Reviewing/Editing switch.
   const MODE_SWITCH_CONFIRM_WAIT_MS = 5000;
 
@@ -515,6 +518,7 @@
       }
     };
     const plan = operations.map(normalizeOperationPaths);
+    const operationIndices = new Map(plan.map((operation, index) => [operation, index]));
     const createCandidates = plan.filter(operation => operation.type === 'create'
       && operations.filter(other => [other.path, other.to].includes(operation.path)).length === 1);
     const createBatch = createCandidates.length && typeof deps.beginTextCreateBatch === 'function'
@@ -536,6 +540,9 @@
       return code ? writeGuardSurface.abortDispatchResult(code, runProjectId || null, projectId).skipped[0].result : null;
     };
     const editOptions = navigation => ({ navigation, baseFileLookup, provenanceReferences, runProjectId, deadlineAt: options.deadlineAt,
+      captureDeadlineAt: Number.isFinite(options.deadlineAt) ? options.deadlineAt - TRACK_REPLY_MARGIN_MS
+        - (plan.length - applied.length - skipped.length - 1) * TRACK_REMAINING_OPERATION_MS : Infinity,
+      onVerified: (operation, result) => options.onOperationVerified?.({ operation, result }, operationIndices.get(operation)),
       retryReplay: options.retryReplay,
       reviewGuard: options.reviewGuard, reviewAwait: options.reviewAwait,
       recheckEditDispatch: () => {
@@ -557,7 +564,7 @@
         trackedChanges.push(...result.trackedChanges);
       }
       (result.ok ? applied : skipped).push({ operation, result });
-      options.onOperationResult?.({ operation, result });
+      options.onOperationResult?.({ operation, result }, operationIndices.get(operation));
     };
 
     const skipRemaining = (from, result) => {
@@ -691,7 +698,7 @@
       for (const entry of confirmed) {
         (entry.result.ok ? applied : skipped).push(entry);
         if (entry.result.ok) recordFileTreeOperationSuccess(entry.operation, baseFileLookup);
-        options.onOperationResult?.(entry);
+        options.onOperationResult?.(entry, operationIndices.get(entry.operation));
       }
     }
     if (applied.some(entry => entry.result?.changedDocument !== false)) {
@@ -1047,18 +1054,28 @@
       });
       return decorated;
     }
+    const sourceContent = intended?.ok ? intended.text : preparedPatches?.sourceContent ?? nextContent;
+    const verifiedResult = {
+      ...result,
+      verified: true,
+      verifiedContent: nextContent,
+      ...(sourceContent !== nextContent ? { sourceContent } : {}),
+      ...(preparedPatches ? { appliedPatches: preparedPatches.patches } : {})
+    };
     const trackedChanges = [];
     let trackedChangeCapture = null;
     if (observeTrackedChanges) {
       // Overleaf renders review markers asynchronously after the editor text
       // has already changed. A single 120 ms snapshot intermittently missed
       // those markers, leaving a Reviewing write with Undo but no Accept.
-      // Complete normal Track attribution while this file is still active.
-      // Slow batches are covered by request receipts; Accept replay retains
-      // its independent safety window proving that no new tracking was added.
+      // Publish the verified edit before waiting for attribution. Accept
+      // replay retains its independent no-new-changes safety window.
       const trackedDiff = trackReviewingChanges
         ? await captureTrackedWrite({ trackedBefore, captureBaseline, operation: { ...operation, patches: preparedPatches?.patches }, beforeContent: current,
-          postContent: nextContent, runProjectId: options.runProjectId, waitMs: deps.trackCaptureWaitMs ?? 35000 })
+          postContent: nextContent, runProjectId: options.runProjectId, waitMs: deps.trackCaptureWaitMs ?? 35000,
+          deadlineAt: options.captureDeadlineAt,
+          onPending: capture => options.onVerified?.(operation, { ...verifiedResult,
+            provisional: true, trackedChangeCapture: capture, trackedChanges: [] }) })
         : await waitForTrackedChangeDiff(trackedBefore, operationPaths, {
           waitMs: 3600, intervalMs: 180, stopOnFirst: true
         });
@@ -1092,18 +1109,13 @@
       }
     }
     if (replay) replay.confirmed = true;
-    const sourceContent = intended?.ok ? intended.text : preparedPatches?.sourceContent ?? nextContent;
     window.CodexOverleafStaleGuard?.updateExpectedFileContent(
       options.baseFileLookup,
       operation.path,
       sourceContent
     );
     return {
-      ...result,
-      verified: true,
-      verifiedContent: nextContent,
-      ...(sourceContent !== nextContent ? { sourceContent } : {}),
-      ...(preparedPatches ? { appliedPatches: preparedPatches.patches } : {}),
+      ...verifiedResult,
       trackedChangeCapture,
       trackedChanges: mergeTrackedChangeRefs(trackedChanges)
     };
@@ -1195,7 +1207,7 @@
     const initialProvenance = documentProvenance(filePath, currentText, provenanceReferences, identityContext);
 
     const opened = await openFileByPath(filePath, { force: initialActivePath === filePath,
-      ...(reopening ? { deadlineAt: navigationDeadline } : {}) });
+      deadlineAt: navigationDeadline, expandAncestors: !reopening });
     if (!opened.ok) {
       // A collapsed folder can make a real nested file temporarily invisible
       // to projectPathExists(). openFileByPath() owns the side-effecting
