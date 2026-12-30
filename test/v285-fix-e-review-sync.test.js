@@ -107,7 +107,8 @@ function setup(run, world) {
   view = { render() { timeline.configureAcceptButton(root, run); timeline.configureUndoButton(root, run); } };
   view.render();
   const actions = () => ({ accept: !root.querySelector('[data-run-accept]').hidden, undo: !root.querySelector('[data-run-undo]').hidden,
-    note: root.querySelector('[data-run-action-note]')?.hidden === false ? root.querySelector('[data-run-action-note]').dataset.kind : '' });
+    // As in v2.8.2, no note is added beside the actions.
+    note: Boolean(root.querySelector('[data-run-action-note]')) });
   return { review, appended, actions, restore: () => { globalThis.document = previous; } };
 }
 
@@ -120,18 +121,18 @@ test('a multi-file run is reviewed only while each file is proven absent, and a 
   const run = trackedRun(), stored = JSON.stringify(run), world = pageWorld(), h = setup(run, world);
   try {
     const sync = () => h.review.syncReviewedInOverleaf('r1', { force: true });
-    assert.deepEqual(h.actions(), { accept: true, undo: true, note: '' });
+    assert.deepEqual(h.actions(), { accept: true, undo: true, note: false });
     // main.tex is active and its suggestion was handled in Overleaf's Review panel.
     assert.equal(await sync(), false, 'intro.tex is not proven yet');
     // Switch to intro.tex (main.tex is now file_not_active) and handle its suggestion too.
     world.active = 'intro.tex';
     assert.equal(await sync(), true);
-    assert.deepEqual(h.actions(), { accept: false, undo: false, note: 'reviewed' });
+    assert.deepEqual(h.actions(), { accept: false, undo: false, note: false });
     // Back in main.tex the user restores the suggestion (Undo in the editor).
     world.active = 'main.tex';
     world.changes['main.tex'] = [change('c1')];
     assert.equal(await sync(), false);
-    assert.deepEqual(h.actions(), { accept: true, undo: true, note: '' }, 'Accept and Undo are offered again');
+    assert.deepEqual(h.actions(), { accept: true, undo: true, note: false }, 'Accept and Undo are offered again');
     // Rejecting it again does not revive intro.tex's earlier proof: it is read again first.
     world.changes['main.tex'] = [];
     assert.equal(await sync(), false, 'a present suggestion discarded every earlier proof');
@@ -171,7 +172,7 @@ test('a reviewed event saved by an earlier v2.8.5 build neither marks the run re
   try {
     assert.equal(h.review.isReviewedInOverleaf(run), false);
     assert.equal(await h.review.syncReviewedInOverleaf('r1', { force: true }), false);
-    assert.deepEqual(h.actions(), { accept: true, undo: true, note: '' });
+    assert.deepEqual(h.actions(), { accept: true, undo: true, note: false });
     world.changes['main.tex'] = [];
     await h.review.syncReviewedInOverleaf('r1', { force: true });
     world.active = 'intro.tex';

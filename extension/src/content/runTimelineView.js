@@ -118,7 +118,7 @@
     window: typeof window === 'undefined' ? undefined : window,
     tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
     openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject,
-    retryWriteback, getCurrentRunView, getState
+    getCurrentRunView, getState
   });
   const presence = RunPresence?.create({ tx: baseTx, getLocale, formatElapsed });
   const getNotStartedRun = run => RunResultActions.projectNotStartedRun?.(run, getLocale());
@@ -1146,19 +1146,14 @@
     const count = run?.retryWriteback?.operations?.length || 0;
     const available = !run?.forkSnapshot && (count || run?.saveCheck?.files?.length)
       && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected' && typeof retryWriteback === 'function';
-    const running = typeof options.running === 'boolean' ? options.running : Boolean(getCurrentRunView?.());
-    // The card's labelled Retry sync / Check save is the one entry point; the
-    // icon remains only for a card that could not render it.
-    const cardActions = root.querySelectorAll('[data-recovery-action="retry-sync"], [data-recovery-action="check-save"]');
-    for (const action of cardActions) action.disabled = running;
     // A newer run or active task makes a blocked card's Force-release stale.
     for (const action of root.querySelectorAll('[data-recovery-action="force-release"]')) {
       if (!canOfferForceRelease?.(run)) action.hidden = true;
     }
-    button.hidden = !available || cardActions.length > 0;
-    if (button.hidden) return;
-    button.disabled = running;
-    // The same count as the labelled Retry sync: only the edits the retry will send.
+    button.hidden = !available;
+    if (!available) return;
+    button.disabled = typeof options.running === 'boolean' ? options.running : Boolean(getCurrentRunView?.());
+    // Count only the edits the retry will send (writebackIntent.partitionRetry).
     const edits = count ? RunRecoveryActions.retrySyncEditCount?.(run) ?? count : 0;
     button.title = count
       ? (edits ? tx(`Retry sync (${edits} edit${edits === 1 ? '' : 's'})`, `重试同步（${edits} 处修改）`) : tx('Retry sync', '重试同步'))
@@ -1177,8 +1172,6 @@
     const button = existing.cloneNode(true);
     existing.replaceWith(button);
     configureUndoButtonState(button, run);
-    // Every render path configures Undo after Accept; the shared note sits after Undo.
-    configureActionNote(root, run, button);
     requestReviewSync?.(run);
   }
 
@@ -1297,10 +1290,11 @@
     }
 
     if (!isTrackedChangeLifecycleRun(run)) {
-      const captures = unconfirmedCaptures(run);
+      const captures = run.undoStatus !== 'applied' && Array.isArray(run.trackedChangeCaptures) ? run.trackedChangeCaptures.filter(c => c && c.state !== 'observed') : [];
       button.hidden = !captures.length; button.disabled = true;
       button.textContent = tr('runAcceptTracked');
-      button.title = captures.length ? describeUnconfirmedCaptures(run, captures) : tr('runAcceptTrackedTitle');
+      button.title = captures.length ? tx('Tracked-change ownership is unconfirmed. Check the reasons below.', '本轮留痕归属尚未确认，请先核对下方原因。')
+        + '\n' + captures.map(c => c.path + ': ' + (c.reason || c.state) + (c.diagnostics?.sourceReason ? ' / ' + c.diagnostics.sourceReason : '')).join('\n') : tr('runAcceptTrackedTitle');
       return;
     }
 
@@ -1354,110 +1348,6 @@
     button.textContent = tr('runAcceptTracked');
     button.title = tr('runAcceptTrackedTitle');
     wireAcceptInlineConfirm(button, run.id);
-  }
-
-  const unconfirmedCaptures = run => run.undoStatus !== 'applied' && Array.isArray(run.trackedChangeCaptures)
-    ? run.trackedChangeCaptures.filter(capture => capture && capture.state !== 'observed') : [];
-
-  // Capture reasons come from trackedChangeCaptureController and the Page capture.
-  function describeCaptureReason(run, reason) {
-    const text = String(reason || '');
-    if (['capture_expired', 'capture_timeout'].includes(text)) return runTx(run, 'Overleaf did not show the tracked changes in time.', 'Overleaf 没有及时显示留痕改动。');
-    if (text === 'capture_superseded') return runTx(run, 'A newer run started before the changes were confirmed.', '确认完成前已开始了更新的一轮。');
-    if (text === 'capture_cancelled') return runTx(run, 'The run was cancelled before the changes were confirmed.', '确认完成前本轮已被取消。');
-    if (text === 'capture_bridge_unavailable') return runTx(run, 'The connection to the Overleaf page was unavailable.', '与 Overleaf 页面的连接不可用。');
-    if (text === 'capture_context_changed') return runTx(run, 'The file changed or was closed during the check.', '检查期间文件已改动或被关闭。');
-    if (text === 'preexisting_change_overlap') return runTx(run, 'The changes overlap earlier tracked changes.', '这些改动与之前的留痕改动重叠。');
-    if (text === 'capture_merged_scope_unavailable') return runTx(run, 'The changes merged with an earlier tracked change.', '这些改动与之前的留痕改动合并在了一起。');
-    if (text === 'capture_view_not_active') return runTx(run, 'The file is not open in the editor.', '该文件没有在编辑器中打开。');
-    if (/^capture_(?:baseline|invalid)/.test(text)) return runTx(run, 'Codex could not compare the file with its content before this run.', 'Codex 无法将文件与本轮之前的内容比对。');
-    if (/^native_/.test(text)) return runTx(run, 'Overleaf\'s change list was not ready.', 'Overleaf 的改动列表尚未就绪。');
-    return runTx(run, 'The changes could not be matched to this run.', '无法将这些改动与本轮对应。');
-  }
-
-  function describeUnconfirmedCaptures(run, captures) {
-    if (captures.every(capture => capture.state === 'pending')) {
-      return runTx(run, 'Confirming which tracked changes belong to this run…', '正在确认哪些留痕改动属于本轮…');
-    }
-    const lines = captures.filter(capture => capture.state !== 'pending')
-      .map(capture => (capture.path ? capture.path + ': ' : '') + describeCaptureReason(run, capture.reason));
-    return [runTx(run, 'Accept is unavailable: Codex could not confirm which tracked changes belong to this run. Review them in Overleaf\'s Review panel.',
-      '无法在此接受：Codex 未能确认哪些留痕改动属于本轮。请在 Overleaf 的审阅面板中处理。'), ...new Set(lines)].join('\n');
-  }
-
-  // A copied run keeps no undo material; only stored write evidence shows that
-  // the original run had actions worth pointing to.
-  function copiedRunHadActions(run) {
-    const effect = run.settlement?.documentEffect || run.settlementFacts?.documentEffect;
-    if (run.changedDocument === true || ['changed', 'possibly-changed'].includes(effect)
-      || run.retryWriteback?.operations?.length || run.saveCheck?.files?.length) return true;
-    return (run.events || []).some(event => event?.kind === 'report' && (event.detailStructured?.meta || []).some(row =>
-      row?.key === 'writeResult' && /wrote [1-9]\d* items?|已写入 [1-9]\d* 项/.test(String(row.value || ''))));
-  }
-
-  // One muted note beside the actions: why they are missing (copied run,
-  // reviewed in Overleaf) or why Accept is disabled. The note is a disclosure,
-  // so the full explanation is reachable by keyboard and screen readers, not
-  // only by hovering; a disabled Accept is described by the same text.
-  function configureActionNote(root, run, anchor) {
-    let note = root.querySelector('[data-run-action-note]');
-    let detail = root.querySelector('[data-run-action-note-detail]');
-    const accept = root.querySelector('[data-run-accept]');
-    let kind = '', text = '', title = '';
-    if (run.forkSnapshot === true) {
-      if (copiedRunHadActions(run)) {
-        kind = 'copied'; text = runTr(run, 'runForkActionsNote'); title = runTr(run, 'runForkActionsNoteTitle');
-      }
-    } else if (reviewedInOverleaf(run)) {
-      kind = 'reviewed'; text = runTr(run, 'runReviewedInOverleaf'); title = runTr(run, 'runReviewedInOverleafTitle');
-    } else if (!isTrackedChangeLifecycleRun(run)) {
-      const captures = unconfirmedCaptures(run);
-      if (captures.length && captures.every(capture => capture.state === 'needs_review')) {
-        kind = 'unconfirmed';
-        text = runTx(run, 'Accept unavailable — review in Overleaf', '无法在此接受，请在 Overleaf 中审阅');
-        title = describeUnconfirmedCaptures(run, captures);
-      }
-    }
-    if (!kind) {
-      if (note) note.hidden = true;
-      if (detail) detail.hidden = true;
-      accept?.removeAttribute?.('aria-describedby');
-      return;
-    }
-    if (!note) {
-      note = document.createElement('button');
-      note.type = 'button';
-      note.className = 'run-action-note';
-      note.dataset.runActionNote = '';
-      note.dataset.expanded = 'false';
-      note.addEventListener('click', event => {
-        event.stopPropagation();
-        const open = note.dataset.expanded !== 'true';
-        note.dataset.expanded = String(open);
-        note.setAttribute('aria-expanded', String(open));
-        const shown = root.querySelector('[data-run-action-note-detail]');
-        if (shown) shown.hidden = !open;
-      });
-      anchor.parentElement?.insertBefore(note, anchor.nextSibling);
-    }
-    if (!detail) {
-      detail = document.createElement('span');
-      detail.className = 'run-action-note-detail';
-      detail.dataset.runActionNoteDetail = '';
-      detail.id = `codex-run-action-note-${String(run.id || 'run').replace(/[^a-zA-Z0-9_-]/g, '-')}`;
-      note.parentElement?.insertBefore(detail, note.nextSibling);
-    }
-    note.hidden = false;
-    note.dataset.kind = kind;
-    note.textContent = text;
-    note.title = title;
-    note.setAttribute('aria-expanded', note.dataset.expanded === 'true' ? 'true' : 'false');
-    note.setAttribute('aria-controls', detail.id);
-    detail.textContent = title;
-    detail.hidden = note.dataset.expanded !== 'true';
-    // A cloned Accept keeps its attributes; describe it only while it is disabled for this reason.
-    if (kind === 'unconfirmed' && accept && !accept.hidden) accept.setAttribute('aria-describedby', detail.id);
-    else accept?.removeAttribute?.('aria-describedby');
   }
 
   // The inline confirm flow: the first click swaps Accept All for an inline

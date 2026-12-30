@@ -25,16 +25,10 @@
     return out;
   }
 
-  // The run card's labelled recovery actions (runRecoveryActions.js) and the
-  // Next text share these availability rules, so the text names only buttons
-  // that are rendered.
+  // Same availability as the run's Retry sync button (runTimelineView.configureWritebackButton).
   function canRetrySync(run) {
     return Boolean(run) && !run.forkSnapshot && run.retryWriteback?.operations?.length > 0
       && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
-  }
-  function canCheckSave(run) {
-    return Boolean(run) && !run.forkSnapshot && !(run.retryWriteback?.operations?.length > 0)
-      && run.saveCheck?.files?.length > 0 && run.undoStatus !== 'applied' && run.trackedChangeStatus !== 'rejected';
   }
   // The label of an actionable Undo button, or '' when none is rendered. Mirrors
   // runTimelineView.configureUndoButton: Track runs show "Undo changes"; only an
@@ -251,16 +245,14 @@
         }
         return result;
       });
-      // The card renders a labelled Retry sync exactly when canRetrySync holds,
-      // and names Undo only by the label its button actually shows.
+      // Names Undo only by the label its button actually shows.
       const undoLabel = undoActionLabel(run, t, projectRunSettlement, reviewedInOverleaf);
       return { ...base, kind: 'partly-written', tone: 'warning', status: t('runOutcomePartial'),
         title: t('runOutcomePartialTitle', { wrote, total: wrote + skipped }), body: '',
         files: entries.sort((a, b) => Number(b.written) - Number(a.written)),
         nextStep: retryStale(failure) || failure?.code === 'ambiguous_retry_history' ? base.nextStep
           : joinSentences(locale, t(canRetrySync(run) ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'),
-            undoLabel ? t('runOutcomePartialUndoNext', { undo: undoLabel }) : '',
-            canCheckSave(run) ? t('runOutcomeSaveCheckNext') : '') };
+            undoLabel ? t('runOutcomePartialUndoNext', { undo: undoLabel }) : '') };
     }
     if (wrote === 0 && skipped > 0 && retryStale(failure)) return { ...base, kind: 'not-written', tone: 'warning',
       status: t('runOutcomeIncomplete'), title: t('retrySourceChanged', { file }), body: '' };
@@ -268,22 +260,16 @@
       return { ...base, kind: 'not-written', tone: 'warning', status: t('runOutcomeNotWritten'),
         title: shortTitle || t('runOutcomeNotWritten'),
         body: shortTitle ? t('runOutcomeNotWrittenBody') : display?.userMessage || t('runOutcomeNotWrittenBody'),
-        // A retryable skip is replayed by Retry sync, not by waiting and sending again.
-        nextStep: failure.code === 'stale_source_changed' ? t('runOutcomeStaleNext')
-          : canRetrySync(run) ? t('runOutcomePartialRetryNext') : base.nextStep };
+        nextStep: failure.code === 'stale_source_changed' ? t('runOutcomeStaleNext') : base.nextStep };
     }
     if (noWrites && ['cancelled', 'rejected'].includes(run.status)) return { ...base, kind: 'cancelled', tone: 'neutral' };
     if (noWrites && (event.status === 'failed' || run.status === 'failed') && failure) {
-      const locked = failure.code === 'codex_project_locked';
       const body = zipBlock && source.key === 'warm_mirror_stale' ? projectCompletionConclusion(event, run, locale)
         : shortTitle ? t('runOutcomeNoWrites') : display?.userMessage || t('runOutcomeNoWrites');
       return { ...base, kind: 'didnt-finish', tone: 'warning', status: t('runOutcomeIncomplete'),
-        title: shortTitle || t('runOutcomeIncomplete'),
-        // The blocked send records whether the shared session store already showed another tab running.
-        body: locked && failure.evidence?.runningElsewhere === true ? joinSentences(locale, t('runOutcomeLockedOtherTab'), body) : body,
+        title: shortTitle || t('runOutcomeIncomplete'), body,
         nextStep: failure.code === 'codex_context_limit' ? t('runOutcomeContextNext')
-          : failure.code === 'native_request_failed' && failure.source !== 'panel_reload' ? t('runOutcomeNativeNext')
-            : locked ? t('runOutcomeLockedNext') : base.nextStep };
+          : failure.code === 'native_request_failed' && failure.source !== 'panel_reload' ? t('runOutcomeNativeNext') : base.nextStep };
     }
     if (source.key === 'writeback' && source.outcome === 'synced' && source.hasCompile && source.errorCount > 0
       && !['failed', 'cancelled', 'rejected'].includes(run.status)) {
@@ -367,9 +353,20 @@
         undo ? trForRun(locale, 'codex', 'runOutcomePartialUndoNext', { undo: I18n.t(locale, undo) }) : '')));
     }
   }
-  for (const key of ['runOutcomeDeclinedNext', 'runOutcomeSaveCheckNext', 'runOutcomeLockedNext']) {
+  for (const key of ['runOutcomeDeclinedNext', 'runOutcomeLockedNext']) {
     META_COPY.nextStep.push(['en', 'zh'].map(locale => I18n.t(locale, key)));
   }
+  // Skipped-write next steps saved by v2.8.5 used other wording. They still
+  // relocalize and are re-projected below in the current wording.
+  const V285_PARTIAL_NEXT = [];
+  for (const first of [['Use "Retry sync" to write the skipped edits.', '点击“重试同步”写入跳过的修改。'],
+    ['Review the skipped files, then send again.', '请检查跳过的文件后重新发送。']]) {
+    for (const undo of ['', 'undoRun', 'undoPartialRun']) {
+      V285_PARTIAL_NEXT.push(['en', 'zh'].map((locale, index) => joinSentences(locale, first[index], undo
+        ? [`To roll back what was written, use "${I18n.t('en', undo)}".`, `如需回退已写入的部分，请点击“${I18n.t('zh', undo)}”。`][index] : '')));
+    }
+  }
+  META_COPY.nextStep.push(...V285_PARTIAL_NEXT);
 
   let errorNextSteps;
   const errorNextStepTemplates = [];
@@ -504,16 +501,14 @@
   // the buttons the card renders now; other product and model text stays.
   const LEGACY_PARTIAL_NEXT = ['Review the skipped reasons. You can use "Undo written parts" to roll back what already reached Overleaf, then fix conflicts and retry.',
     '请查看跳过原因。已写入的部分可以点击“撤销已写入部分”回退，处理冲突后再重试。'];
-  const PARTIAL_NEXT_VARIANTS = [LEGACY_PARTIAL_NEXT, ...META_COPY.nextStep.filter(pair =>
+  const PARTIAL_NEXT_VARIANTS = [LEGACY_PARTIAL_NEXT, ...V285_PARTIAL_NEXT, ...META_COPY.nextStep.filter(pair =>
     pair[0].startsWith(I18n.t('en', 'runOutcomePartialRetryNext')) || pair[0].startsWith(I18n.t('en', 'runOutcomePartialNext')))];
-  const SYNCED_NEXT = ['Review the synced file in Overleaf.', '请在 Overleaf 中查看同步后的文件。'];
   function projectRecoveryNextStep(row, run, { tx, tr, locale, projectRunSettlement, reviewed = false }) {
     if (row?.key !== 'nextStep' || run.forkSnapshot) return row;
-    if (canCheckSave(run) && row.value === tx(...SYNCED_NEXT)) return { ...row, value: tr('runOutcomeSaveCheckNext') };
     if (!PARTIAL_NEXT_VARIANTS.some(pair => tx(...pair) === row.value)) return row;
     const undo = undoActionLabel(run, tr, projectRunSettlement, reviewed);
     return { ...row, value: joinSentences(locale, tr(canRetrySync(run) ? 'runOutcomePartialRetryNext' : 'runOutcomePartialNext'),
-      undo ? tr('runOutcomePartialUndoNext', { undo }) : '', canCheckSave(run) ? tr('runOutcomeSaveCheckNext') : '') };
+      undo ? tr('runOutcomePartialUndoNext', { undo }) : '') };
   }
 
   // A successful Retry sync adds one product line after the original body.
@@ -868,5 +863,5 @@
   }
 
   return { splitFlatCompletionReport, projectNotStartedRun, projectFinishedRun, projectCompletionConclusion, projectCompletionBody, projectCompletionMeta, summarizeCompletionMeta,
-    canRetrySync, canCheckSave, mergeRetryReport, formatMergedReportText };
+    canRetrySync, mergeRetryReport, formatMergedReportText };
 });

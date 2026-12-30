@@ -3997,35 +3997,6 @@
   padding: 0;
 }
 
-/* Why Accept/Undo are missing or disabled (copied run, reviewed in Overleaf). Theme tokens keep it muted in both themes.
-   The note is a disclosure; its explanation opens on its own line under the actions. */
-#codex-overleaf-panel .run-turn-meta .run-action-note {
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--tl-fg-3);
-  font-size: var(--tl-text-xs, 11px);
-  line-height: 1.4;
-  text-align: right;
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-#codex-overleaf-panel .run-turn-meta .run-action-note:hover { background: none; color: var(--tl-fg-2); }
-#codex-overleaf-panel .run-turn-meta:has(> .run-action-note-detail:not([hidden])) { flex-wrap: wrap; }
-#codex-overleaf-panel .run-turn-meta .run-action-note-detail {
-  flex: 1 0 100%;
-  color: var(--tl-fg-3);
-  font-size: var(--tl-text-xs, 11px);
-  line-height: 1.4;
-  text-align: right;
-  white-space: pre-line;
-  overflow-wrap: anywhere;
-}
-#codex-overleaf-panel .run-turn-meta .run-action-note-detail[hidden] { display: none; }
-
 /* Finished-run actions (Copy, Fork) always sit bottom right. */
 #codex-overleaf-panel .run-result-actions {
   display: flex;
@@ -8424,7 +8395,6 @@ button.codex-quote-action:focus-visible { outline: 2px solid var(--tl-accent, #2
 #codex-overleaf-panel .run-status[data-presence="declined"] { color: var(--tl-fg-2) !important; }
 #codex-overleaf-panel .run-card[data-outcome-tone="neutral"] .run-status { color: var(--tl-fg-2) !important; }
 #codex-overleaf-panel .run-card:has(.run-outcome [data-recovery-action="edit-resend"]) [data-run-edit] { display: none; }
-#codex-overleaf-panel .run-card:has(.run-completion-report :is([data-recovery-action="retry-sync"], [data-recovery-action="check-save"])) [data-run-sync-retry] { display: none; }
 #codex-overleaf-panel .run-outcome { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--tl-border); border-radius: 8px; display: grid; gap: 6px; }
 #codex-overleaf-panel .run-outcome > * { min-width: 0; }
 /* A finished run shows its report right under the collapsed process row, so

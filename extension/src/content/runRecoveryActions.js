@@ -10,8 +10,8 @@
   // has it.
   let liveBlockedRun = null;
   function markLiveBlockedRun(runId, lockOwnerToken) {
-    // An older host cannot identify the lock. Keep Edit & resend only, and
-    // supersede any previous card even when this block has no token.
+    // An older host cannot identify the lock: no live release, and any
+    // previous card is superseded even when this block has no token.
     liveBlockedRun = typeof runId === 'string' && runId && typeof lockOwnerToken === 'string' && lockOwnerToken.trim()
       ? { runId, lockOwnerToken } : null;
   }
@@ -51,7 +51,7 @@
   function create(deps = {}) {
     const { tx, failureNotice, refillComposerForRetry, openProjectFileForFailure, showNativeSetupGuidance,
       openStorageSettings, openProviderSettings, forceCancelStuckTaskForCurrentProject,
-      retryWriteback, getCurrentRunView, getState } = deps;
+      getCurrentRunView, getState } = deps;
     const document = deps.document || globalThis.document;
     const window = deps.window || globalThis.window;
 
@@ -65,8 +65,6 @@
     'write_operation_failed',
     'antigravity_rate_limited', 'antigravity_prompt_too_large', 'antigravity_runtime_error',
     'provider_rate_limited', 'provider_quota_exceeded', 'provider_connection_timeout',
-    // The task never started; once the other task ends, sending it again is the fix.
-    'codex_project_locked',
     // Nothing was sent and nothing was found; sending again reruns the check.
     'sensitive_scan_unavailable'
   ]);
@@ -114,32 +112,6 @@
     report.append(retry);
   }
 
-  // Retry sync writes the run's skipped edits; Check save confirms a pending
-  // save without uploading again. Both use the run's own writeback recovery,
-  // with the same availability rules as the Next text (runCompletionMeta).
-  function appendWritebackAction(report, run) {
-    if (typeof retryWriteback !== 'function' || !run?.id) return '';
-    const retry = Boolean(RunCompletionMeta?.canRetrySync?.(run));
-    if (!retry && !RunCompletionMeta?.canCheckSave?.(run)) return '';
-    // The label counts only the edits the retry will send; when every saved
-    // edit is withheld, the retry only records that and the label has no count.
-    const count = retry ? retrySyncEditCount(run) : 0;
-    const button = retry
-      ? buildRecoveryButton('retry_sync', count
-        ? tx(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`) : tx('Retry sync', '重试同步'),
-        tx('Write the skipped edits to Overleaf again. Edits that were already written are not repeated.', '把跳过的修改重新写入 Overleaf，已写入的修改不会重复写入。'))
-      : buildRecoveryButton('save_check', tx('Check save', '检查保存状态'),
-        tx('Check whether Overleaf saved the written files. Nothing is uploaded again.', '检查 Overleaf 是否已保存写入的文件，不会重复上传。'));
-    button.dataset.recoveryAction = retry ? 'retry-sync' : 'check-save';
-    button.disabled = Boolean(getCurrentRunView?.());
-    button.addEventListener('click', clickEvent => {
-      clickEvent.stopPropagation();
-      if (!getCurrentRunView?.()) void retryWriteback(run.id);
-    });
-    report.append(button);
-    return button.dataset.recoveryAction;
-  }
-
   // Offer recovery only for the newest run of the session, when it is the
   // run this page most recently saw blocked and no other run here is active.
   function canOfferForceRelease(run) {
@@ -154,8 +126,8 @@
     const blocked = liveBlockedRun;
     const isStillEligible = () => liveBlockedRun === blocked && canOfferForceRelease(run);
     const button = buildRecoveryButton(failureCode, tx('Force-release the stuck task', '强制释放卡住的任务'), tx(
-      'Requests cancellation of the task that blocked this run, even if it is in another tab.',
-      '请求取消阻止本轮运行的任务，即使该任务在其他标签页中。'
+      'Requests cancellation for this project. A sent request does not confirm that the task has stopped. Use this when refreshing the tab did not free the project.',
+      '请求取消当前项目的任务；请求已发送不代表任务已经停止。刷新页面仍未解除占用时使用。'
     ));
     button.dataset.recoveryAction = 'force-release';
     // A stale card hides the button. Focus on it (or already lost to <body>
@@ -211,18 +183,16 @@
     const recovery = failureNotice?.prepareRecovery(report, { openFile: openProjectFileForFailure });
     const failure = recovery?.failure || event?.failure;
     const failureCode = failure?.code || '';
-    report = recovery?.target || report;
-    // Retry sync replays only the skipped edits. Resending the task would ask
-    // Codex again and could repeat the written part, so it replaces Edit & resend.
-    const writebackAction = appendWritebackAction(report, run);
     if (recovery?.handled) return;
+    report = recovery?.target || report;
+    // Force-release stays bound to the lock this page saw block the run: a
+    // stored or superseded card offers no live release.
     if (failureCode === 'codex_project_locked') {
-      if (typeof refillComposerForRetry === 'function') appendEditAndResend(report, run, failureCode);
       if (canOfferForceRelease(run)) appendForceRelease(report, run, failureCode);
       return;
     }
     if (RETRYABLE_FAILURE_CODES.has(failureCode) && typeof refillComposerForRetry === 'function') {
-      if (writebackAction !== 'retry-sync') appendEditAndResend(report, run, failureCode);
+      appendEditAndResend(report, run, failureCode);
       return;
     }
     if (NATIVE_SETUP_FAILURE_CODES.has(failureCode) && typeof showNativeSetupGuidance === 'function') {

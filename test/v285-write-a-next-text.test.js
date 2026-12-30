@@ -1,7 +1,8 @@
 'use strict';
-// v2.8.5 WRITE-A: the outcome and Next text after a partial, pending, declined
-// or blocked write name only the recovery buttons the card renders, and a
-// Retry sync keeps Codex's original answer in one merged report.
+// v2.8.5 WRITE-A: the outcome and Next text after a partial or declined write
+// name the Undo button the card renders, and a Retry sync keeps Codex's
+// original answer in one merged report. Not-written, save-pending and blocked
+// cards keep their v2.8.2 copy.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Transcript = require('../extension/src/shared/agentTranscript');
@@ -84,7 +85,7 @@ test('partial Next names Retry sync only when it is offered and Undo by the labe
   }
 });
 
-test('a retryable skip with nothing written advises Retry sync instead of resending', () => {
+test('a retryable skip with nothing written keeps the v2.8.2 Next, with or without Retry sync', () => {
   for (const locale of LOCALES) {
     const op = { type: 'edit', path: 'main.tex', replaceAll: after };
     const failure = Failures.normalizeWritebackFailure({ ok: false, code: 'write_operation_failed', changedDocument: false }, op);
@@ -95,9 +96,9 @@ test('a retryable skip with nothing written advises Retry sync instead of resend
         conclusion: productText('partial_sync', locale), conclusionSource: { origin: 'product', key: 'writeback', outcome: 'partial_sync', prefixLength: 0 } })] });
     const plain = outcomeOf(run, locale);
     assert.equal(plain.kind, 'not-written');
-    assert.equal(plain.nextStep.includes(label(locale, 'runOutcomePartialRetryNext')), false);
+    assert.equal(plain.nextStep, label(locale, 'failureReason_write_operation_failed_next'));
     const retry = outcomeOf({ ...run, retryWriteback: { operations: [op] } }, locale);
-    assert.equal(retry.nextStep, label(locale, 'runOutcomePartialRetryNext'));
+    assert.equal(retry.nextStep, plain.nextStep, 'the toolbar icon is the Retry sync entry point; Next is unchanged');
   }
 });
 
@@ -118,7 +119,28 @@ test('a stored skipped-write Next is re-projected for the buttons the run shows 
   }
 });
 
-test('a save-pending run says to use Check save, and stops once the save is confirmed', () => {
+test('a skipped-write Next saved by v2.8.5 is re-projected in the v2.8.2 wording', () => {
+  const saved = [['Review the skipped files, then send again. To roll back what was written, use "Undo written parts".',
+    '请检查跳过的文件后重新发送。如需回退已写入的部分，请点击“撤销已写入部分”。'],
+  ['Use "Retry sync" to write the skipped edits.', '点击“重试同步”写入跳过的修改。']];
+  for (const [index, locale] of LOCALES.entries()) {
+    for (const pair of saved) {
+      const { run } = partialRun({ locale });
+      run.events[0].detailStructured.meta.find(row => row.key === 'nextStep').value = pair[index];
+      for (const viewLocale of LOCALES) {
+        assert.equal(metaOf({ ...run, ...tracked }, viewLocale).find(row => row.key === 'nextStep').value,
+          viewLocale === 'zh' ? '请检查跳过的文件后重新发送。也可以点击上方的“撤销改动”。'
+            : 'Review the skipped files, then send again. You can also use "Undo changes" above.');
+        assert.equal(metaOf(run, viewLocale).find(row => row.key === 'nextStep').value,
+          viewLocale === 'zh' ? '请检查跳过的文件后重新发送。也可以点击上方的“撤销已写入部分”。'
+            : 'Review the skipped files, then send again. You can also use "Undo written parts" above.');
+      }
+    }
+  }
+});
+
+test('a save-pending run keeps its stored Next and shows the pending Save row, as in v2.8.2', () => {
+  assert.equal(Completion.canCheckSave, undefined, 'no labelled Check save action is offered');
   for (const locale of LOCALES) {
     const op = { type: 'edit', path: 'main.tex', replaceAll: after };
     const applyResult = { ok: true, applied: [{ operation: op, result: { ok: true, changedDocument: true, verified: true } }], skipped: [] };
@@ -129,15 +151,12 @@ test('a save-pending run says to use Check save, and stops once the save is conf
     const saveCheck = { v: 1, files: [{ path: 'main.tex' }] };
     const run = { id: 'save', mode: 'auto', status: 'completed', events: [event], saveCheck,
       settlement: Settlement.settle({ operations: [op], applyResult }).facts };
-    assert.equal(Completion.canCheckSave(run), true);
     for (const viewLocale of LOCALES) {
-      assert.equal(metaOf(run, viewLocale).find(row => row.key === 'nextStep').value, label(viewLocale, 'runOutcomeSaveCheckNext'));
-      const saved = { ...run, saveCheck: undefined, saveConfirmedAt: new Date().toISOString() };
-      assert.equal(Completion.canCheckSave(saved), false);
-      assert.notEqual(metaOf(saved, viewLocale).find(row => row.key === 'nextStep').value, label(viewLocale, 'runOutcomeSaveCheckNext'));
+      const meta = metaOf(run, viewLocale);
+      assert.equal(meta.find(row => row.key === 'nextStep').value,
+        viewLocale === 'zh' ? '请在 Overleaf 中查看同步后的文件。' : 'Review the synced file in Overleaf.');
+      assert.equal(meta.find(row => row.key === 'saveState').value, viewLocale === 'zh' ? '待确认' : 'Pending confirmation');
     }
-    // Retry sync takes precedence: the same button checks the save after writing.
-    assert.equal(Completion.canCheckSave({ ...run, retryWriteback: { operations: [op] } }), false);
   }
 });
 
@@ -225,16 +244,15 @@ function lockedRun({ locale = 'en', runningElsewhere }) {
   return roundtrip({ id: 'locked', mode: 'auto', status: 'failed', events: [event] });
 }
 
-test('a project-locked run says when another tab is running and points to Edit & resend', () => {
+test('a project-locked run keeps the v2.8.2 Didn\'t finish card', () => {
   for (const locale of LOCALES) {
-    const elsewhere = outcomeOf(lockedRun({ locale, runningElsewhere: true }), locale);
-    assert.equal(elsewhere.kind, 'didnt-finish');
-    assert.equal(elsewhere.title, label(locale, 'runOutcomeCause_codex_project_locked'));
-    assert.ok(elsewhere.body.startsWith(label(locale, 'runOutcomeLockedOtherTab')), elsewhere.body);
-    assert.equal(elsewhere.nextStep, label(locale, 'runOutcomeLockedNext'));
-    const unknown = outcomeOf(lockedRun({ locale, runningElsewhere: false }), locale);
-    assert.equal(unknown.body.includes(label(locale, 'runOutcomeLockedOtherTab')), false);
-    assert.equal(unknown.nextStep, label(locale, 'runOutcomeLockedNext'));
+    for (const runningElsewhere of [true, false]) {
+      const outcome = outcomeOf(lockedRun({ locale, runningElsewhere }), locale);
+      assert.equal(outcome.kind, 'didnt-finish');
+      assert.equal(outcome.title, label(locale, 'runOutcomeIncomplete'));
+      assert.equal(outcome.body, label(locale, 'failureReason_codex_project_locked_user'));
+      assert.equal(outcome.nextStep, label(locale, 'failureReason_codex_project_locked_next'));
+    }
   }
 });
 

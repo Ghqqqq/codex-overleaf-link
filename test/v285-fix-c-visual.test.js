@@ -57,14 +57,14 @@ function assertContrast(selector, minimum) {
   }
 }
 
-// Text a reader needs: counts, hints, plan state, timings and the explanation notes.
+// Text a reader needs: counts, hints, plan state and timings.
 const INFORMATIVE_TEXT = [
   '.run-history-truncated', '.codex-session-empty-hint', '.empty-runs-hint',
   '.run-peek-row[data-state="failed"][data-muted="true"] :is(.run-peek-glyph, .run-peek-result)',
   '.run-peek-row[data-kind="thought"] .run-peek-lead', '.run-peek-more',
   '.run-workflow-plan-step[data-status="completed"]', '.run-final-answer__facts-more',
   '.codex-context-usage[data-unknown="true"] .codex-context-usage-percent', '.codex-diff-hunk-location',
-  '.run-compaction-time', '.run-turn-meta .run-action-note', '.run-turn-meta .run-action-note-detail'
+  '.run-compaction-time'
 ];
 
 test('informative muted text uses the AA token (4.5:1) on every panel surface in both themes', () => {
@@ -97,9 +97,12 @@ test('the model popover divider is visible against the popover in both themes', 
   }
 });
 
-test('a declined run\'s header and the action note keep neutral, focusable styles', () => {
+test('a declined run\'s header stays neutral and the action row keeps its v2.8.2 styles', () => {
   assert.equal(declaration('.run-status[data-presence="declined"]', 'color'), 'var(--tl-fg-2) !important');
-  assert.equal(declaration('.run-turn-meta .run-action-note', 'cursor'), 'pointer');
-  assert.equal(declaration('.run-turn-meta .run-action-note', 'border'), '0');
-  assert.equal(declaration('.run-turn-meta .run-action-note-detail[hidden]', 'display'), 'none');
+  // No note beside Accept and Undo, and the buttons are the v2.8.2 accent and review fills.
+  assert.doesNotMatch(css, /run-action-note/);
+  assert.equal(declaration('.run-turn-meta [data-run-accept]', 'background'), 'var(--tl-accent)');
+  assert.equal(declaration('.run-turn-meta [data-run-accept]', 'min-height'), '30px');
+  assert.equal(declaration('[data-run-undo]', 'background'), 'var(--tl-review)');
+  assert.equal(declaration('[data-run-undo]', 'min-height'), '30px');
 });
