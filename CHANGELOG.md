@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.8.6 - 2026-12-30
+
+### Fixed
+
+- In Auto mode with Track changes on, a run that edited two or more files, one of them not open in the editor, could end after about four minutes as "Couldn't confirm the write" or "Partial writeback: … not written", although every edit had reached Overleaf. The Overleaf page now reserves time for each remaining file, stops waiting for a file tree that does not respond after 10 seconds, and replies within the panel's time limit. If a reply is still lost, the panel keeps each edit the page had already checked, and compares any edit without a result with the project saved on Overleaf's server: the new text marks it written, the original text marks it not written, and anything else is reported as unconfirmed for that file.
+- In a file with more than 128 tracked changes, the panel no longer waits 35 seconds per file to find which suggestions belong to the run. When they cannot be matched it stops after about 7 seconds. Accept stays unavailable for such a run, as before; Undo is not affected.
+- The partial-write warning lists files whose write could not be confirmed separately from files that were not written.
+
+### Changed
+
+- The run card's result area works as in v2.8.2 again. The note "Accept unavailable — review in Overleaf" next to Accept and Undo is gone; a disabled Accept explains why in its tooltip. The labelled "Retry sync (N edits)" and "Check save" buttons are replaced by the Retry sync icon next to Undo, and a card with a retryable failure offers Edit & resend again. A run blocked by another task shows "Didn't finish" and offers only Force-release. Kept from v2.8.5: Accept and Undo disappear once every suggestion was handled in Overleaf's Review panel, the Retry sync tooltip counts edits instead of files, and the next-step text names the Undo button the card actually shows.
+
 ## v2.8.5 - 2026-12-30
 
 v2.8.3 was not released separately. Its changes are listed here and ship in v2.8.5.
