@@ -33,15 +33,23 @@ function browser(t) {
   return network;
 }
 
+// Node 24's EventTarget does not remove a listener when the capture flag is
+// passed as a boolean, as the renderer does; Chrome and Node 26 do.
+class PageEventTarget extends EventTarget {
+  removeEventListener(type, listener, options) {
+    super.removeEventListener(type, listener, typeof options === 'boolean' ? { capture: options } : options);
+  }
+}
+
 // Drive the renderer's real drag/reset listeners with a minimal DOM.
 function mountPanel(Renderer, state, edit) {
-  const handle = new EventTarget(), document = new EventTarget(), window = new EventTarget();
+  const handle = new PageEventTarget(), document = new PageEventTarget(), window = new PageEventTarget();
   const classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
   let displayedWidth, write;
   window.innerWidth = 1600;
   document.documentElement = { classList, append() {},
     style: { setProperty(_name, value) { displayedWidth = parseFloat(value); } } };
-  document.createElement = () => Object.assign(new EventTarget(), {
+  document.createElement = () => Object.assign(new PageEventTarget(), {
     classList, dataset: {}, setAttribute() {},
     getBoundingClientRect: () => ({ width: displayedWidth }),
     querySelector: selector => selector === '[data-panel-resize-handle]' ? handle : null
