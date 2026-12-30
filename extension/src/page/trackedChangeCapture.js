@@ -129,7 +129,8 @@
     const mergedPrefix = 'native-merge:';
     const nativeKey = tuple => 'native:' + JSON.stringify(tuple);
     const ledgerKeys = refs => refs.map(ref => ref.key).sort();
-    const { mergedInsertionScope, prepareMergedInsertionReview, nativeOwned, rangesFor, shiftedBaseline, scopeCovered, reviewNodeMatches } = Ownership.create({
+    const { exceedsMergedInsertionLimit, mergedInsertionScope, prepareMergedInsertionReview,
+      nativeOwned, rangesFor, shiftedBaseline, scopeCovered, reviewNodeMatches } = Ownership.create({
       fingerprint, readActiveEditorText, mergedPrefix, nativeKey, ledgerKeys
     });
 
@@ -218,12 +219,19 @@
         const merged = native && lastSnapshotReady
           ? mergedInsertionScope(options.capture, after, readActiveEditorText()) : null;
         if (merged) { found.clear(); found.set(identity(merged.ref), merged.ref); }
-        const nextSignature = after.map(ref => native ? ref.key : identity(ref)).sort().join('\n');
+        const nextSignature = native && !lastSnapshotReady ? null
+          : after.map(ref => native ? ref.key : identity(ref)).sort().join('\n');
         if (nextSignature !== signature) { signature = nextSignature; lastChange = now(); }
         if (options.stopOnFirst && found.size) { reason = 'observed'; break; }
-        if (options.capture && now() - start >= 5000 && lastSnapshotReady && found.size
-          && now() - lastChange >= stableMs && scopeCovered(Array.from(found.values()), options.capture)
-          && afterCount < limit) { reason = 'observed'; break; }
+        if (options.capture && now() - start >= 5000 && lastSnapshotReady && afterCount < limit
+          && now() - lastChange >= stableMs) {
+          if (found.size && scopeCovered(Array.from(found.values()), options.capture)) { reason = 'observed'; break; }
+          // Give late IDs a longer quiet window before giving up on an incomplete scope.
+          if (native && now() - lastChange >= 2000 && exceedsMergedInsertionLimit(options.capture.before, after)) {
+            reason = 'capture_scope_unprovable';
+            break;
+          }
+        }
         if (now() >= deadline) break;
         await delay(Math.min(intervalMs, deadline - now()));
       }
@@ -306,7 +314,7 @@
       capture.diagnostics = result.diagnostics;
       capture.reason = result.reason;
       capture.state = result.reason === 'observed' ? 'observed'
-        : result.reason === 'capture_context_changed' ? 'needs_review' : 'pending';
+        : ['capture_context_changed', 'capture_scope_unprovable'].includes(result.reason) ? 'needs_review' : 'pending';
       if (now() >= capture.expiresAt && capture.state === 'pending') capture.state = 'needs_review';
       return { ok: capture.state === 'observed', trackedChanges: capture.state === 'observed' ? capture.refs : [], capture };
     }

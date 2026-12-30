@@ -6,6 +6,10 @@
   'use strict';
 
   function create({ fingerprint, readActiveEditorText, mergedPrefix, nativeKey, ledgerKeys }) {
+    const mergedInsertionLedgerLimit = 128;
+    const exceedsMergedInsertionLimit = (before, after) =>
+      before.length > mergedInsertionLedgerLimit || after.length > mergedInsertionLedgerLimit;
+
     function parseNativeRef(ref) {
       try {
         if (!ref?.key?.startsWith('native:') || ref.key.length > 1024) return null;
@@ -28,8 +32,8 @@
     function mergedInsertionScope(capture, after, postContent) {
       if (capture?.source !== 'native' || !capture.nativeDocId || !capture.runProjectId
         || typeof postContent !== 'string' || fingerprint(postContent) !== capture.expected
-        || !Array.isArray(capture.before) || !capture.before.length || capture.before.length > 128
-        || !Array.isArray(after) || !after.length || after.length > 128
+        || !Array.isArray(capture.before) || !capture.before.length
+        || !Array.isArray(after) || !after.length || exceedsMergedInsertionLimit(capture.before, after)
         || !Array.isArray(capture.ranges) || !capture.ranges.length || capture.ranges.length > 64) return null;
       const ranges = capture.ranges;
       let delta = 0, previousFrom = -1;
@@ -118,7 +122,7 @@
         if (target.key.length > 32768) return blocked('native_merged_review_invalid');
         const proof = JSON.parse(target.key.slice(mergedPrefix.length));
         if (!Array.isArray(proof) || proof.length !== 8 || proof[0] !== 1
-          || proof[2] !== snapshot.nativeDocId || !Array.isArray(proof[5]) || proof[5].length > 128
+          || proof[2] !== snapshot.nativeDocId || !Array.isArray(proof[5]) || proof[5].length > mergedInsertionLedgerLimit
           || !Array.isArray(proof[6]) || proof[6].length > 64) return blocked('native_merged_review_invalid');
         const before = proof[5].map(key => {
           const tuple = JSON.parse(key.slice(7));
@@ -209,7 +213,7 @@
       return true;
     }
 
-    return { mergedInsertionScope, prepareMergedInsertionReview, nativeOwned, rangesFor, shiftedBaseline, scopeCovered, reviewNodeMatches };
+    return { exceedsMergedInsertionLimit, mergedInsertionScope, prepareMergedInsertionReview, nativeOwned, rangesFor, shiftedBaseline, scopeCovered, reviewNodeMatches };
   }
 
   return { create };
