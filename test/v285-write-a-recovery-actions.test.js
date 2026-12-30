@@ -1,7 +1,8 @@
 'use strict';
-// v2.8.5 WRITE-A: labelled recovery actions on the run card. Retry sync and
-// Check save are card buttons, a blocked run offers Edit & resend, and only a
-// live, newest blocked run offers Force-release.
+// v2.8.5 WRITE-A: recovery actions on the run card. The card keeps the v2.8.2
+// layout (the toolbar icon is the Retry sync / Check save entry point, and a
+// blocked run offers Force-release only), while the v2.8.5 safety fix stays:
+// only a live, newest blocked run offers Force-release.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Transcript = require('../extension/src/shared/agentTranscript');
@@ -226,34 +227,34 @@ function recoveryHarness({ locale = 'en', runs = [], current = null, forceResult
   return harness;
 }
 
-test('a project-locked card offers Edit & resend as its first action', () => {
+test('a project-locked card offers no Edit & resend, as in v2.8.2', () => {
   const run = { id: 'locked-edit', status: 'failed', task: 'Fix the intro' };
   const h = recoveryHarness({ runs: [run] });
   const report = h.render(run, { code: 'codex_project_locked' });
-  assert.equal(actionsOf(report)[0], 'edit-resend');
-  actionButton(report, 'edit-resend').dispatchEvent({ type: 'click', stopPropagation() {} });
-  assert.deepEqual(h.calls.refill, ['locked-edit']);
+  assert.equal(actionButton(report, 'edit-resend'), undefined);
+  assert.deepEqual(actionsOf(report), []);
+  assert.deepEqual(h.calls.refill, []);
 });
 
 test('a stored or re-rendered blocked card never offers a live Force-release', async () => {
   const run = { id: 'locked-stored', status: 'failed' };
   // Restored from storage or history: this page never saw the block.
-  assert.deepEqual(actionsOf(recoveryHarness({ runs: [run] }).render(run, { code: 'codex_project_locked' })), ['edit-resend']);
+  assert.deepEqual(actionsOf(recoveryHarness({ runs: [run] }).render(run, { code: 'codex_project_locked' })), []);
 
   const live = { id: 'locked-live', status: 'failed' };
   RunRecoveryActions.markLiveBlockedRun(live.id, 'owner-token');
   const h = recoveryHarness({ runs: [{ id: 'older' }, live] });
-  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), ['edit-resend', 'force-release']);
+  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), ['force-release']);
   // While its own run view finishes, the card is still the live one.
   h.current = { recordId: live.id };
   assert.ok(actionsOf(h.render(live, { code: 'codex_project_locked' })).includes('force-release'));
   // Another task active on this page, or a newer run, makes it stale.
   h.current = { recordId: 'other-run' };
-  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), ['edit-resend']);
+  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), []);
   h.current = null;
   const card = h.render(live, { code: 'codex_project_locked' });
   h.state = { runs: [live, { id: 'newer' }] };
-  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), ['edit-resend']);
+  assert.deepEqual(actionsOf(h.render(live, { code: 'codex_project_locked' })), []);
   // A card rendered while live does nothing once it is stale.
   const stale = actionButton(card, 'force-release');
   stale.dispatchEvent({ type: 'click', stopPropagation() {} });
@@ -293,45 +294,40 @@ function partialRun({ retryOps = 0, fields = {} } = {}) {
   return { run, event, failure };
 }
 
-test('retryable skipped edits get a labelled Retry sync instead of Edit & resend', () => {
+test('retryable skipped edits keep Edit & resend and the card adds no labelled Retry sync, as in v2.8.2', () => {
   for (const locale of ['en', 'zh']) {
-    for (const count of [1, 2]) {
-      const { run, failure } = partialRun({ retryOps: count });
+    for (const retryOps of [0, 1, 2]) {
+      const { run, failure } = partialRun({ retryOps });
       const h = recoveryHarness({ locale, runs: [run] });
       const report = h.render(run, failure);
-      assert.deepEqual(actionsOf(report), ['retry-sync']);
-      const label = actionButton(report, 'retry-sync').textContent;
-      assert.equal(label, txFor(locale)(`Retry sync (${count} edit${count === 1 ? '' : 's'})`, `重试同步（${count} 处修改）`));
-      actionButton(report, 'retry-sync').dispatchEvent({ type: 'click', stopPropagation() {} });
-      assert.deepEqual(h.calls.retry, [run.id]);
-      // A running task disables it, and a click then does nothing.
-      h.current = { recordId: 'busy' };
-      const busy = actionButton(h.render(run, failure), 'retry-sync');
-      assert.equal(busy.disabled, true);
-      busy.dispatchEvent({ type: 'click', stopPropagation() {} });
-      assert.deepEqual(h.calls.retry, [run.id]);
-    }
-    // Without replayable edits, resending stays the recovery.
-    const { run, failure } = partialRun();
-    assert.deepEqual(actionsOf(recoveryHarness({ locale, runs: [run] }).render(run, failure)), ['edit-resend']);
-    for (const unavailable of [{ undoStatus: 'applied' }, { forkSnapshot: true }, { trackedChangeStatus: 'rejected' }]) {
-      const blocked = partialRun({ retryOps: 1, fields: unavailable });
-      assert.equal(actionsOf(recoveryHarness({ locale }).render(blocked.run, blocked.failure)).includes('retry-sync'), false);
+      assert.deepEqual(actionsOf(report), ['edit-resend']);
+      actionButton(report, 'edit-resend').dispatchEvent({ type: 'click', stopPropagation() {} });
+      assert.deepEqual(h.calls.refill, [run.id]);
+      assert.deepEqual(h.calls.retry, []);
     }
   }
 });
 
-test('a save-pending run offers an inline Check save', () => {
+test('a save-pending run adds no card action; the toolbar icon checks the save', () => {
   const run = { id: 'save-pending', mode: 'auto', status: 'completed', saveCheck: { v: 1, files: [{ path: 'main.tex' }] } };
   for (const locale of ['en', 'zh']) {
-    const h = recoveryHarness({ locale, runs: [run] });
-    const report = h.render(run, undefined);
-    assert.deepEqual(actionsOf(report), ['check-save']);
-    assert.equal(actionButton(report, 'check-save').textContent, txFor(locale)('Check save', '检查保存状态'));
-    actionButton(report, 'check-save').dispatchEvent({ type: 'click', stopPropagation() {} });
-    assert.deepEqual(h.calls.retry, [run.id]);
+    assert.deepEqual(actionsOf(recoveryHarness({ locale, runs: [run] }).render(run, undefined)), []);
   }
-  assert.deepEqual(actionsOf(recoveryHarness().render({ ...run, saveCheck: undefined }, undefined)), []);
+  const h = timelineHarness({ runs: [run] });
+  try {
+    const root = h.doc.createElement('article');
+    const toolbar = h.doc.createElement('button');
+    toolbar.setAttribute('data-run-sync-retry', '');
+    root.append(toolbar);
+    h.timeline.configureWritebackButton(root, run);
+    const icon = root.querySelector('[data-run-sync-retry]');
+    assert.equal(icon.hidden, false);
+    assert.equal(icon.title, 'Check save status');
+    icon.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.deepEqual(h.calls.retry, [run.id]);
+    h.timeline.configureWritebackButton(root, { ...run, saveCheck: undefined });
+    assert.equal(root.querySelector('[data-run-sync-retry]').hidden, true);
+  } finally { h.restore(); }
 });
 
 function timelineHarness({ runs = [] } = {}) {
@@ -367,7 +363,7 @@ function timelineHarness({ runs = [] } = {}) {
   return h;
 }
 
-test('the rendered Next names exactly the recovery buttons the card shows, in Track and untracked runs', () => {
+test('the rendered Next names Retry sync only when its toolbar icon shows, and Undo by its label, in Track and untracked runs', () => {
   const tracked = { trackedChangeStatus: 'pending', undoTrackedChanges: [{ key: 'native:doc:c1', id: 'c1', path: 'intro.tex' }] };
   const h = timelineHarness();
   const seen = new Set();
@@ -378,13 +374,13 @@ test('the rendered Next names exactly the recovery buttons the card shows, in Tr
         h.state = { runs: [run] };
         const root = h.card(run, event);
         const next = root.querySelector('.run-outcome-next').querySelector('dd').textContent;
-        const shown = actionsOf(root);
+        const icon = !root.querySelector('[data-run-sync-retry]').hidden;
         const undo = root.querySelector('[data-run-undo]');
         const undoLabel = !undo.hidden && !undo.disabled ? undo.textContent : '';
         const where = `${JSON.stringify(fields)} retry=${retryOps}: ${next}`;
-        seen.add(`undo:${undoLabel}`).add(`retry:${shown.includes('retry-sync')}`);
-        assert.equal(next.includes('Retry sync'), shown.includes('retry-sync'), where);
-        assert.equal(shown.includes('edit-resend'), !shown.includes('retry-sync'), where);
+        seen.add(`undo:${undoLabel}`).add(`retry:${icon}`);
+        assert.equal(next.includes('Retry sync'), icon, where);
+        assert.deepEqual(actionsOf(root), ['edit-resend'], where);
         for (const key of ['undoRun', 'undoPartialRun']) {
           assert.equal(next.includes(I18n.t('en', key)), I18n.t('en', key) === undoLabel, where);
         }
@@ -396,26 +392,20 @@ test('the rendered Next names exactly the recovery buttons the card shows, in Tr
   } finally { h.restore(); }
 });
 
-test('the toolbar icon steps aside for the labelled card action and follows the running state', () => {
+test('the toolbar icon is the Retry sync entry point, counts edits and follows the running state', () => {
   const h = timelineHarness();
   try {
     const { run, event } = partialRun({ retryOps: 2 });
     h.state = { runs: [run] };
     const root = h.card(run, event);
-    assert.equal(root.querySelector('[data-run-sync-retry]').hidden, true);
+    const icon = () => root.querySelector('[data-run-sync-retry]');
+    assert.equal(icon().hidden, false);
+    assert.equal(icon().title, 'Retry sync (2 edits)');
+    assert.equal(actionButton(root, 'retry-sync'), undefined, 'the outcome card adds no labelled Retry sync');
     h.timeline.configureWritebackButton(root, run, { running: true });
-    assert.equal(actionButton(root, 'retry-sync').disabled, true);
+    assert.equal(icon().disabled, true);
     h.timeline.configureWritebackButton(root, run, { running: false });
-    assert.equal(actionButton(root, 'retry-sync').disabled, false);
-    // A card without the labelled action keeps the icon, which counts edits.
-    const bare = h.doc.createElement('article');
-    const toolbar = h.doc.createElement('button');
-    toolbar.setAttribute('data-run-sync-retry', '');
-    bare.append(toolbar);
-    h.timeline.configureWritebackButton(bare, run);
-    const icon = bare.querySelector('[data-run-sync-retry]');
-    assert.equal(icon.hidden, false);
-    assert.equal(icon.title, 'Retry sync (2 edits)');
+    assert.equal(icon().disabled, false);
   } finally { h.restore(); }
 });
 
@@ -430,7 +420,7 @@ test('a live Force-release is hidden once a newer run starts', () => {
     RunRecoveryActions.markLiveBlockedRun(run.id, 'owner-token');
     h.state = { runs: [run] };
     const root = h.card(run, event);
-    assert.deepEqual(actionsOf(root), ['edit-resend', 'force-release']);
+    assert.deepEqual(actionsOf(root), ['force-release']);
     h.state = { runs: [run, { id: 'next-run' }] };
     h.current = { recordId: 'next-run' };
     h.timeline.configureWritebackButton(root, run, { running: true });

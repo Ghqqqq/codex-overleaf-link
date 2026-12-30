@@ -4090,7 +4090,7 @@
   async function forceCancelStuckTaskForCurrentProject(options = {}) {
     const { lockOwnerToken } = options;
     if (typeof lockOwnerToken !== 'string' || !lockOwnerToken.trim()) {
-      appendPlainLog(tr('runOutcomeLockedNext'), 'warning');
+      appendPlainLog(tr('failureReason_codex_project_locked_next'), 'warning');
       return { ok: false, reason: 'stale' };
     }
     const projectKey = currentRunView?.runProjectId || getCurrentProjectId() || '';
@@ -4134,7 +4134,7 @@
     }
     const code = response?.error?.code;
     if (code === 'codex_project_lock_owner_changed' || code === 'codex_project_lock_owner_unavailable') {
-      appendPlainLog(tr(code === 'codex_project_lock_owner_changed' ? 'forceReleaseOwnerChanged' : 'runOutcomeLockedNext'), 'warning');
+      appendPlainLog(tr(code === 'codex_project_lock_owner_changed' ? 'forceReleaseOwnerChanged' : 'failureReason_codex_project_locked_next'), 'warning');
       return { ...response, reason: 'stale' };
     }
     appendPlainLog(Modules.RunRecoveryActions.formatForceCancelOutcome(response, tx),

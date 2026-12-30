@@ -1,7 +1,8 @@
 'use strict';
-// v2.8.5 fix-j, item 2: the toolbar's fallback Retry sync icon counts the
-// edits that partitionRetry will send, like the labelled card button, instead
-// of every saved operation. Older (v1) intents withhold ambiguous repeated edits.
+// v2.8.5 fix-j, item 2: the toolbar's Retry sync icon counts the edits that
+// partitionRetry will send instead of every saved operation. Older (v1)
+// intents withhold ambiguous repeated edits. As in v2.8.2 the icon is the
+// card's only Retry sync entry point.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const RunRecoveryActions = require('../extension/src/content/runRecoveryActions');
@@ -16,7 +17,7 @@ function partialRun(operations) {
       createdAt: '2026-12-29T10:00:00.000Z', operations, baseFiles } };
 }
 
-// A card without the labelled action: only the toolbar icon is configured.
+// Only the toolbar icon is configured.
 function fakeButton() {
   return {
     hidden: true, disabled: false, title: '', innerHTML: '', attributes: {}, listeners: {},
@@ -43,25 +44,26 @@ function iconTitle(run) {
   return card.icon.title;
 }
 
-function labelledTitle(run) {
+function labelledAction(run) {
   const dom = createDom();
   const actions = RunRecoveryActions.create({ document: dom.document, window: {}, tx: en => en,
-    retryWriteback() {}, getCurrentRunView: () => null, getState: () => ({ runs: [run] }) });
+    getCurrentRunView: () => null, getState: () => ({ runs: [run] }) });
   const report = dom.document.createElement('section');
   actions.appendRecoveryActionForFailure(report, { failure: { code: 'write_operation_failed' } }, run);
-  return report.querySelector('[data-recovery-action="retry-sync"]')?.textContent ?? null;
+  return report.querySelector('[data-recovery-action="retry-sync"]');
 }
 
-test('the fallback icon counts the edits the retry will send, matching the labelled Retry sync', () => {
+test('the toolbar icon counts the edits the retry will send', () => {
   // main.tex returns to an earlier payload, so the retry withholds all three of its edits.
   const run = partialRun([edit('main.tex', 'A\n'), edit('main.tex', 'B\n'), edit('main.tex', 'A\n'), edit('intro.tex', 'C\n')]);
   assert.equal(run.retryWriteback.operations.length, 4);
   assert.equal(iconTitle(run), 'Retry sync (1 edit)');
-  assert.equal(iconTitle(run), labelledTitle(run));
+  assert.equal(RunRecoveryActions.retrySyncEditCount(run), 1);
+  assert.equal(labelledAction(run), null, 'the outcome card adds no labelled Retry sync');
 });
 
-test('with every saved edit withheld the icon has no count, like the labelled button', () => {
+test('with every saved edit withheld the icon has no count', () => {
   const run = partialRun([edit('main.tex', 'A\n'), edit('main.tex', 'B\n'), edit('main.tex', 'A\n')]);
   assert.equal(iconTitle(run), 'Retry sync');
-  assert.equal(iconTitle(run), labelledTitle(run));
+  assert.equal(labelledAction(run), null);
 });

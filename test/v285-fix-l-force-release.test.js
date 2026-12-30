@@ -141,7 +141,8 @@ async function blockedCard(t, connection, locale = 'en') {
   function render() {
     const card = document.createElement('section');
     actions.appendRecoveryActionForFailure(card, { failure: { code: 'codex_project_locked' } }, run);
-    assert.ok(card.querySelector('[data-recovery-action="edit-resend"]'));
+    // As in v2.8.2, a blocked card offers Force-release only.
+    assert.equal(card.querySelector('[data-recovery-action="edit-resend"]'), null);
     return card.querySelector('[data-recovery-action="force-release"]');
   }
   return { render, runtime, blocked, confirm: async () => { confirm(true); return outcome; } };

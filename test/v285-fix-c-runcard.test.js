@@ -1,9 +1,10 @@
 'use strict';
 // v2.8.5 FIX-C: run card display. The facts line and the Details say
-// "Reviewed in Overleaf", a file chip that cannot open warns, the action note
-// is a keyboard disclosure, Copy announces itself, a declined upload is a
-// neutral outcome, and the integration glue (binary reasons, the scan-failed
-// status and its catalog entry, the shared check glyph) is wired.
+// "Reviewed in Overleaf", a file chip that cannot open warns, the action row
+// keeps the v2.8.2 presentation (no action note), Copy announces itself, a
+// declined upload is a neutral outcome, and the integration glue (binary
+// reasons, the scan-failed status and its catalog entry, the shared check
+// glyph) is wired.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -330,57 +331,45 @@ function actionCard(doc, run, locale) {
   const view = timeline(doc, locale, { getState: () => ({ runs: [run] }), acceptRun() {}, undoRun() {}, isRunReviewedInOverleaf: () => false });
   const render = () => { view.configureAcceptButton(root, run); view.configureUndoButton(root, run); };
   render();
-  return { root, render, parts: () => ({ accept: root.querySelector('[data-run-accept]'),
-    note: root.querySelector('[data-run-action-note]'), detail: root.querySelector('[data-run-action-note-detail]') }) };
+  return { root, render, parts: () => ({ accept: root.querySelector('[data-run-accept]'), undo: root.querySelector('[data-run-undo]') }) };
 }
 
-test('#6 the action note is a keyboard disclosure and describes the disabled Accept', () => {
+test('#6 an unconfirmed Track run keeps the v2.8.2 disabled Accept and tooltip, with no action note', () => {
   const captures = [{ path: 'main.tex', state: 'needs_review', reason: 'capture_expired' }];
   for (const locale of ['en', 'zh']) {
     const doc = createDocument();
     withDocument(doc, () => {
       const run = { id: 'r 2', status: 'completed', events: [], trackedChangeCaptures: captures.map(capture => ({ ...capture })) };
       const card = actionCard(doc, run, locale);
-      let { accept, note, detail } = card.parts();
-      assert.equal(note.localName, 'button', 'the note is focusable');
-      assert.equal(note.type, 'button');
-      assert.equal(note.getAttribute('aria-expanded'), 'false');
-      assert.equal(note.getAttribute('aria-controls'), detail.id);
-      assert.match(detail.id, /^codex-run-action-note-[\w-]+$/);
-      assert.equal(detail.hidden, true);
-      assert.equal(detail.textContent, accept.title, 'the explanation is the same text as the tooltip');
-      assert.match(detail.textContent, locale === 'zh' ? /^无法在此接受/ : /^Accept is unavailable/);
-      assert.equal(accept.getAttribute('aria-describedby'), detail.id);
-      // Opening and closing by click (Enter and Space activate a button).
-      note.dispatch('click');
-      assert.equal(note.getAttribute('aria-expanded'), 'true');
-      assert.equal(detail.hidden, false);
-      // A re-render keeps the choice and a single explanation.
-      card.render();
-      ({ accept, note, detail } = card.parts());
-      assert.equal(note.getAttribute('aria-expanded'), 'true');
-      assert.equal(detail.hidden, false);
-      assert.equal(card.root.querySelectorAll('[data-run-action-note-detail]').length, 1);
-      note.dispatch('click');
-      assert.equal(detail.hidden, true);
+      let { accept } = card.parts();
+      assert.equal(accept.hidden, false);
+      assert.equal(accept.disabled, true);
+      assert.equal(accept.textContent, I18n.t(locale, 'runAcceptTracked'));
+      assert.equal(accept.title, (locale === 'zh' ? '本轮留痕归属尚未确认，请先核对下方原因。' : 'Tracked-change ownership is unconfirmed. Check the reasons below.')
+        + '\nmain.tex: capture_expired');
+      assert.equal(accept.getAttribute('aria-describedby'), null);
+      // The action row holds only Accept and Undo: no note, no disclosure.
+      assert.equal(card.root.querySelector('[data-run-action-note]'), null);
+      assert.equal(card.root.querySelector('[data-run-action-note-detail]'), null);
+      assert.deepEqual(card.root.firstElementChild.children.map(child => child.localName), ['button', 'button']);
 
-      // Once nothing needs explaining, the note and the description go away.
+      // Once every capture is observed, Accept goes away.
       run.trackedChangeCaptures = [];
       card.render();
-      ({ accept, note, detail } = card.parts());
-      assert.equal(note.hidden, true);
-      assert.equal(detail.hidden, true);
-      assert.equal(accept.getAttribute('aria-describedby'), null);
+      ({ accept } = card.parts());
+      assert.equal(accept.hidden, true);
+      assert.equal(card.root.querySelector('[data-run-action-note]'), null);
     });
   }
-  // A copied run's note explains where its actions are without describing a hidden Accept.
+  // A copied run hides Accept and Undo and adds no note.
   const doc = createDocument();
   withDocument(doc, () => {
     const copied = { id: 'fork', forkSnapshot: true, status: 'completed', changedDocument: true, events: [] };
-    const { note, detail, accept } = actionCard(doc, copied, 'en').parts();
-    assert.equal(note.dataset.kind, 'copied');
-    assert.equal(detail.textContent, I18n.t('en', 'runForkActionsNoteTitle'));
-    assert.equal(accept.getAttribute('aria-describedby'), null);
+    const card = actionCard(doc, copied, 'en');
+    const { accept, undo } = card.parts();
+    assert.equal(accept.hidden, true);
+    assert.equal(undo.hidden, true);
+    assert.equal(card.root.querySelector('[data-run-action-note]'), null);
   });
 });
 

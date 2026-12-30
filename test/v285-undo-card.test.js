@@ -76,8 +76,8 @@ const ref = { key: 'native:' + JSON.stringify(['c1', 'insert', 21, 28, '7:1a:2b'
 const trackedRun = () => ({ id: 'r1', task: 'Polish', mode: 'auto', status: 'completed', runProjectId: 'p1', trackedChangeStatus: 'pending',
   undoTrackedChanges: [ref], undoExpectedFiles: [{ path: 'main.tex', content: 'x' }], appliedOperations: [], undoOperations: [], undoBaseFiles: [], events: [] });
 
-test('a run whose suggestions were handled in Overleaf shows "Reviewed in Overleaf" instead of Accept and Undo', async () => {
-  for (const [locale, label] of [['en', 'Reviewed in Overleaf'], ['zh', '已在 Overleaf 中处理']]) {
+test('a run whose suggestions were handled in Overleaf hides Accept and Undo, as in v2.8.2 with no extra note', async () => {
+  for (const locale of ['en', 'zh']) {
     const run = trackedRun(), checks = [];
     let view = null;
     const review = Review.create({
@@ -98,15 +98,12 @@ test('a run whose suggestions were handled in Overleaf shows "Reviewed in Overle
     ({ accept, undo, note } = view.parts());
     assert.equal(accept.hidden, true, locale);
     assert.equal(undo.hidden, true, locale);
-    assert.equal(note.hidden, false);
-    assert.equal(note.dataset.kind, 'reviewed');
-    assert.equal(note.textContent, label);
-    assert.equal(undo.nextSibling, note, 'the note sits where the actions were');
+    assert.equal(note, null, 'the action row adds no note');
     assert.equal(run.trackedChangeStatus, 'pending');
   }
 });
 
-test('disabled Accept explains unconfirmed captures in the user\'s language and the card says so', () => {
+test('disabled Accept keeps the v2.8.2 tooltip for unconfirmed captures and the card adds no note', () => {
   const captures = [{ path: 'main.tex', state: 'needs_review', reason: 'capture_expired' },
     { path: 'intro.tex', state: 'needs_review', reason: 'preexisting_change_overlap' }];
   for (const locale of ['en', 'zh']) {
@@ -114,34 +111,27 @@ test('disabled Accept explains unconfirmed captures in the user\'s language and 
     const { accept, note } = card(run, { locale }).parts();
     assert.equal(accept.hidden, false);
     assert.equal(accept.disabled, true);
-    assert.doesNotMatch(accept.title, /capture_|preexisting_|needs_review|below|下方|下面/, locale);
-    assert.match(accept.title, locale === 'en' ? /^Accept is unavailable: .*Review panel\.\nmain\.tex: Overleaf did not show the tracked changes in time\.\nintro\.tex: The changes overlap earlier tracked changes\.$/s
-      : /^无法在此接受：.*审阅面板中处理。\nmain\.tex: Overleaf 没有及时显示留痕改动。\nintro\.tex: 这些改动与之前的留痕改动重叠。$/s);
-    assert.equal(note.hidden, false);
-    assert.equal(note.dataset.kind, 'unconfirmed');
-    assert.equal(note.textContent, locale === 'en' ? 'Accept unavailable — review in Overleaf' : '无法在此接受，请在 Overleaf 中审阅');
-    assert.equal(note.title, accept.title);
+    assert.equal(accept.title, (locale === 'en' ? 'Tracked-change ownership is unconfirmed. Check the reasons below.' : '本轮留痕归属尚未确认，请先核对下方原因。')
+      + '\nmain.tex: capture_expired\nintro.tex: preexisting_change_overlap');
+    assert.equal(note, null);
   }
   const pending = { id: 'r3', status: 'completed', events: [], trackedChangeCaptures: [{ path: 'main.tex', state: 'pending' }] };
   const parts = card(pending).parts();
-  assert.equal(parts.accept.title, 'Confirming which tracked changes belong to this run…');
+  assert.equal(parts.accept.disabled, true);
+  assert.equal(parts.accept.title, 'Tracked-change ownership is unconfirmed. Check the reasons below.\nmain.tex: pending');
   assert.equal(parts.note, null);
 });
 
-test('a copied run says where its actions are, and only when the original run had any', () => {
-  for (const [locale, label] of [['en', 'Actions are available in the original session'], ['zh', '可在原会话中操作']]) {
+test('a copied run hides its Accept and Undo with no note', () => {
+  for (const locale of ['en', 'zh']) {
     const copied = { ...trackedRun(), id: 'fork', forkSnapshot: true, changedDocument: true };
     const { accept, undo, note } = card(copied, { locale }).parts();
     assert.equal(accept.hidden, true);
     assert.equal(undo.hidden, true);
-    assert.equal(note.dataset.kind, 'copied');
-    assert.equal(note.textContent, label);
-    assert.doesNotMatch(note.title, /plugin|插件/i);
+    assert.equal(note, null);
   }
   const report = { kind: 'report', detailStructured: { meta: [{ key: 'writeResult', value: 'wrote 2 items, skipped 0 items' }] } };
-  assert.equal(card({ id: 'fork2', forkSnapshot: true, status: 'completed', events: [report] }).parts().note.dataset.kind, 'copied');
-  const noWrites = { kind: 'report', detailStructured: { meta: [{ key: 'writeResult', value: 'wrote 0 items, skipped 0 items' }] } };
-  assert.equal(card({ id: 'fork3', forkSnapshot: true, status: 'completed', events: [noWrites] }).parts().note, null);
+  assert.equal(card({ id: 'fork2', forkSnapshot: true, status: 'completed', events: [report] }).parts().note, null);
 });
 
 test('stored undo history from earlier versions still re-localizes after the wording change', () => {
