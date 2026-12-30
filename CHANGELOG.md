@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.8.5 - 2026-12-29
+## v2.8.5 - 2026-12-30
 
 v2.8.3 was not released separately. Its changes are listed here and ship in v2.8.5.
 
